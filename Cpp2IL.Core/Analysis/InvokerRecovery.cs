@@ -179,8 +179,12 @@ public static class InvokerRecovery
         if (listType.GenericArguments.Count == 1 && listType.GenericArguments[0].IsValueType)
             return false;
 
-        var resolved = listType.Methods.FirstOrDefault(m => m is { Name: "get_Item", Parameters.Count: 1 });
-        if (resolved == null || cc.ReturnsViaHiddenBuffer(resolved))
+        var baseMethod = listType.GenericType.Methods.FirstOrDefault(m => m is { Name: "get_Item", Parameters.Count: 1 });
+        if (baseMethod == null)
+            return false;
+
+        var resolved = new ConcreteGenericMethodAnalysisContext(baseMethod, listType.GenericArguments, []);
+        if (cc.ReturnsViaHiddenBuffer(resolved))
             return false;
 
         if (!cc.RemapWrapperArguments(call, resolved, prefixSlots: 0))
