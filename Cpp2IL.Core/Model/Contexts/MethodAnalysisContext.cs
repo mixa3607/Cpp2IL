@@ -432,6 +432,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         while (MetadataResolver.ResolveFieldOffsets(this))
             LocalVariables.PropagateTypesSweep(this);
 
+        InlinedIsInstRecovery.Run(this);
+
         InternalCallGuardRemover.Run(this);
         KeyFunctionRecovery.Run(this);
 
