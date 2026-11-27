@@ -454,6 +454,7 @@ public static class LocalVariables
             {
                 FloatLiteral => method.AppContext.SystemTypes.SystemSingleType,
                 DoubleLiteral => method.AppContext.SystemTypes.SystemDoubleType,
+                StringLiteral => method.AppContext.SystemTypes.SystemStringType,
                 _ => destination.Type,
             };
         }

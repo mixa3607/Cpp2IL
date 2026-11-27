@@ -146,14 +146,59 @@ public static class MetadataInitGuardRemover
 
     private static bool TryExcise(ISILControlFlowGraph cfg, Block guard, Block initEntry, Block merge, bool initialisedFlagTest)
     {
-        if (merge == cfg.EntryBlock || merge == cfg.ExitBlock)
+        if (merge == cfg.EntryBlock)
             return false;
+
+        if (merge == cfg.ExitBlock)
+        {
+            // Tail-call class-init guard at method exit: `if (cctor_finished == 0) il2cpp_runtime_class_init(...)`
+            // where the init block immediately returns void after calling class init.
+            if (initEntry != guard
+                && initEntry.Predecessors.Count == 1
+                && initEntry.Successors is [var exitSucc] && exitSucc == cfg.ExitBlock
+                && TryClassifyTailClassInitBlock(initEntry, initialisedFlagTest))
+            {
+                Excise(cfg, guard, initEntry, merge, [initEntry]);
+                return true;
+            }
+            return false;
+        }
 
         if (!TryCollectRegion(cfg, guard, initEntry, merge, initialisedFlagTest, out var region))
             return false;
 
         Excise(cfg, guard, initEntry, merge, region);
         return true;
+    }
+
+    private static bool TryClassifyTailClassInitBlock(Block block, bool initialisedFlagTest)
+    {
+        var sawClassInit = false;
+        var sawReturn = false;
+
+        foreach (var instruction in block.Instructions)
+        {
+            switch (instruction.OpCode)
+            {
+                case OpCode.Call or OpCode.CallVoid when initialisedFlagTest:
+                    sawClassInit = true;
+                    break;
+                case OpCode.Call or OpCode.CallVoid:
+                    if (instruction.Operands is not [StringLiteral { Value: ClassInitExport or ClassInitActual or ClassInitCodegen }, ..])
+                        return false;
+                    sawClassInit = true;
+                    break;
+                case OpCode.Return when instruction.Operands.Count == 0:
+                    sawReturn = true;
+                    break;
+                default:
+                    if (!IsSideEffectFree(instruction))
+                        return false;
+                    break;
+            }
+        }
+
+        return sawClassInit && sawReturn;
     }
 
     private static bool TryCollectRegion(ISILControlFlowGraph cfg, Block guard, Block initEntry, Block merge,

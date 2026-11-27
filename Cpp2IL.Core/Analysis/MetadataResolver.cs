@@ -159,11 +159,7 @@ public static class MetadataResolver
                 if (genericOwner != null && staticOwner == null)
                 {
                     // metadata has all-0 offsets for generic definitions, so recompute layout
-                    // TODO support user-defined value types
-                    if (genericOwner.GenericArguments.Any(a => a.IsValueType))
-                        continue;
-
-                    field = GenericInstanceFieldLayout.FindFieldAtOffset(genericOwner.GenericType, memory.Addend);
+                    field = GenericInstanceFieldLayout.FindFieldAtOffset(genericOwner, memory.Addend);
                 }
                 else if (staticOwner == null && owner.GenericParameters.Count > 0)
                 {
