@@ -205,6 +205,7 @@ public static class KeyFunctionRecovery
         {
             RuntimeClassTypeAnalysisContext { RepresentedType: var t } => t,
             LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var t } } => t,
+            TypeAnalysisContext t when IsConcreteTypeMetadata(t) => t,
             _ => null,
         };
 

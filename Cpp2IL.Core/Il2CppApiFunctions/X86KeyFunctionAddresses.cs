@@ -94,10 +94,11 @@ public class X86KeyFunctionAddresses : BaseKeyFunctionAddresses
         var runtimeTypeIsInstance = ReflectionCache.GetType("RuntimeType", "System")?.Methods?.FirstOrDefault(m => m.Name == "IsInstanceOfType");
         if (runtimeTypeIsInstance != null && runtimeTypeIsInstance.MethodPointer != 0)
         {
-            var rtInsns = X86Utils.GetMethodBodyAtVirtAddressNew(runtimeTypeIsInstance.MethodPointer, true, _appContext);
+            var rtInsns = X86Utils.GetMethodBodyAtVirtAddressNew(runtimeTypeIsInstance.MethodPointer, false, _appContext);
             var calls = rtInsns.Where(i => i.Mnemonic == Mnemonic.Call && i.Op0Kind == OpKind.NearBranch64).ToList();
             if (calls.Count == 2
-                && rtInsns.LastOrDefault().Mnemonic == Mnemonic.Ret
+                && rtInsns.Any(i => i.Mnemonic == Mnemonic.Ret)
+                && !rtInsns.Any(i => i.Mnemonic == Mnemonic.Jmp && i.Op0Kind == OpKind.Register)
                 && calls[1].NearBranchTarget != il2cpp_vm_reflection_get_type_object
                 && calls[1].NearBranchTarget != il2cpp_type_get_object)
             {
