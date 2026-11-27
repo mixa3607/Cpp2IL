@@ -255,6 +255,7 @@ public static class LocalVariables
 
             changed = false;
             changed |= MetadataResolver.ResolveCallsViaMethodInfo(method);
+            changed |= InvokerRecovery.Run(method);
             changed |= MetadataResolver.ResolveAmbiguousCalls(method);
             changed |= MetadataResolver.ResolveVirtualCalls(method);
             changed |= PropagateFromCallParameters(method);

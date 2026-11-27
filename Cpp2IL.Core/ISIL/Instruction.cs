@@ -81,6 +81,8 @@ public class Instruction : IOperand
         ResetSources();
     }
 
+    public bool IsVirtualCall { get; set; }
+
     public IOperand? Destination
     {
         get => GetOrSetDestination();

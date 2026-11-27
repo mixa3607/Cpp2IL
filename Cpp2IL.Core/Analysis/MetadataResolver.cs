@@ -589,6 +589,7 @@ public static class MetadataResolver
             var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
 
             instruction.OpCode = OpCode.Call; // same operand layout as IndirectCall, and we've resolved it now
+            instruction.IsVirtualCall = true;
             instruction.SetOperand(0, resolved);
             resolved.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, resolved);
 

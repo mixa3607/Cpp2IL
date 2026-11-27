@@ -104,6 +104,59 @@ public abstract class BaseCallingConventionResolver
         call.SetOperands(operands);
     }
 
+    // Same as RemapRawArguments, but skips `prefixSlots` wrapper prefix registers (e.g., MethodInfo* or (slot, iface))
+    // before the managed receiver/parameters, and drops the trailing MethodInfo* slot (not passed in managed IL).
+    public bool RemapWrapperArguments(Instruction call, MethodAnalysisContext resolved, int prefixSlots)
+    {
+        var app = resolved.AppContext;
+
+        if (!HasRawArgumentLayout(call, app))
+            return false;
+
+        var (integerRegisters, floatRegisters) = RawRegisters(app);
+        var argBase = ArgBase(call);
+
+        var slots = new List<(bool IsFloat, bool Emit)>();
+        for (var p = 0; p < prefixSlots; p++)
+            slots.Add((false, false));
+        if (ReturnsViaHiddenBuffer(resolved) && HiddenBufferConsumesArgumentSlot)
+            slots.Add((false, false));
+        if (!resolved.IsStatic)
+            slots.Add((false, true));
+        foreach (var parameter in resolved.Parameters)
+            slots.Add((IsFloatingPoint(parameter), true));
+
+        if (slots.Count > integerRegisters.Length)
+            return false;
+
+        var operands = new List<IOperand>(argBase + slots.Count);
+        for (var i = 0; i < argBase; i++)
+            operands.Add(call.Operands[i]);
+
+        if (UsesShadowedArgumentSlots(app))
+        {
+            for (var slot = 0; slot < slots.Count && slot < integerRegisters.Length; slot++)
+                if (slots[slot].Emit)
+                    operands.Add(call.Operands[argBase + (slots[slot].IsFloat ? integerRegisters.Length + slot : slot)]);
+        }
+        else
+        {
+            var (integer, floating) = (0, 0);
+            foreach (var (isFloat, emit) in slots)
+            {
+                if (isFloat ? floating >= floatRegisters.Length : integer >= integerRegisters.Length)
+                    return false;
+
+                var operand = call.Operands[argBase + (isFloat ? integerRegisters.Length + floating++ : integer++)];
+                if (emit)
+                    operands.Add(operand);
+            }
+        }
+
+        call.SetOperands(operands);
+        return true;
+    }
+
     protected static int ArgBase(Instruction call) => call.OpCode is OpCode.CallVoid ? 1 : 2;
 
     private static string? RegisterName(IOperand operand) => operand switch
