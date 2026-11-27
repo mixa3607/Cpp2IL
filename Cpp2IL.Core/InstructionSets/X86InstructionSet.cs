@@ -239,8 +239,13 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             case Mnemonic.Movdqa: // Movaps but multiple integers at once in theory
             case Mnemonic.Cvtdq2ps: // Technically a convert double to single, but for analysis purposes we can just treat it as a move
             case Mnemonic.Cvtps2pd: // same, but float to double
+            case Mnemonic.Cvtss2sd: // scalar float to double
             case Mnemonic.Cvtdq2pd: // int to double
+            case Mnemonic.Cvtsi2ss: // int to scalar float
+            case Mnemonic.Cvtsi2sd: // int to scalar double
             case Mnemonic.Cvtpd2ps: // double to float
+            case Mnemonic.Cvtsd2ss: // scalar double to float
+            case Mnemonic.Cvttss2si: // scalar float to int
             case Mnemonic.Cvttsd2si: // same, but double to integer
             case Mnemonic.Movdqu: // DEST[127:0] := SRC[127:0]
                 Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
@@ -458,20 +463,27 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 }
             case Mnemonic.Mulss:
             case Mnemonic.Vmulss:
-                if (instruction.OpCount == 3)
-                    Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, true, context), ConvertScalarFloatOperand(instruction, 2, true, context));
-                else if (instruction.OpCount == 2)
-                    Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, true, context));
-                else
-                    goto default;
+            case Mnemonic.Mulsd:
+            case Mnemonic.Vmulsd:
+                {
+                    var isSingle = instruction.Mnemonic is Mnemonic.Mulss or Mnemonic.Vmulss;
+                    if (instruction.OpCount == 3)
+                        Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, isSingle, context), ConvertScalarFloatOperand(instruction, 2, isSingle, context));
+                    else if (instruction.OpCount == 2)
+                        Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, isSingle, context));
+                    else
+                        goto default;
 
-                break;
+                    break;
+                }
 
             case Mnemonic.Divss: // Divide Scalar Single Precision Floating-Point Values. DEST[31:0] = DEST[31:0] / SRC[31:0]
-                Add(instruction.IP, ISIL.OpCode.Divide, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, true, context));
+            case Mnemonic.Divsd:
+                Add(instruction.IP, ISIL.OpCode.Divide, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic == Mnemonic.Divss, context));
                 break;
             case Mnemonic.Vdivss: // VEX Divide Scalar Single Precision Floating-Point Values. DEST[31:0] = SRC1[31:0] / SRC2[31:0]
-                Add(instruction.IP, ISIL.OpCode.Divide, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, true, context), ConvertScalarFloatOperand(instruction, 2, true, context));
+            case Mnemonic.Vdivsd:
+                Add(instruction.IP, ISIL.OpCode.Divide, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic == Mnemonic.Vdivss, context), ConvertScalarFloatOperand(instruction, 2, instruction.Mnemonic == Mnemonic.Vdivss, context));
                 break;
 
             case Mnemonic.Ret:
@@ -520,7 +532,11 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 break;
             case Mnemonic.Addss:
             case Mnemonic.Subss:
+            case Mnemonic.Addsd:
+            case Mnemonic.Subsd:
                 {
+                    var isSingle = instruction.Mnemonic is Mnemonic.Addss or Mnemonic.Subss;
+                    var isSub = instruction.Mnemonic is Mnemonic.Subss or Mnemonic.Subsd;
                     // Addss and subss are just floating point add/sub, but we don't need to handle the stack stuff
                     // But we do need to handle 2 vs 3 operand forms
                     ISIL.IOperand dest;
@@ -531,23 +547,39 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     {
                         //dest, src1, src2
                         dest = ConvertOperand(instruction, 0);
-                        src1 = ConvertScalarFloatOperand(instruction, 1, true, context);
-                        src2 = ConvertScalarFloatOperand(instruction, 2, true, context);
+                        src1 = ConvertScalarFloatOperand(instruction, 1, isSingle, context);
+                        src2 = ConvertScalarFloatOperand(instruction, 2, isSingle, context);
                     }
                     else if (instruction.OpCount == 2)
                     {
                         //DestAndSrc1, Src2
                         dest = ConvertOperand(instruction, 0);
                         src1 = dest;
-                        src2 = ConvertScalarFloatOperand(instruction, 1, true, context);
+                        src2 = ConvertScalarFloatOperand(instruction, 1, isSingle, context);
                     }
                     else
                         goto default;
 
-                    if (instruction.Mnemonic == Mnemonic.Subss)
+                    if (isSub)
                         Add(instruction.IP, ISIL.OpCode.Subtract, dest, src1, src2);
                     else
                         Add(instruction.IP, ISIL.OpCode.Add, dest, src1, src2);
+                    break;
+                }
+            case Mnemonic.Sbb:
+                {
+                    var cf = new ISIL.Register(null, "CF");
+                    var dest = ConvertOperand(instruction, 0);
+                    if (instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register && instruction.Op0Register == instruction.Op1Register)
+                    {
+                        Add(instruction.IP, ISIL.OpCode.Subtract, dest, Imm(0), cf);
+                    }
+                    else
+                    {
+                        var temp = new ISIL.Register(null, "TEMP");
+                        Add(instruction.IP, ISIL.OpCode.Subtract, temp, dest, ConvertOperand(instruction, 1));
+                        Add(instruction.IP, ISIL.OpCode.Subtract, dest, temp, cf);
+                    }
                     break;
                 }
             // The following pair of instructions does not update the Carry Flag (CF):
@@ -716,7 +748,9 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 break;
             case Mnemonic.Comiss: //comiss is just a floating point compare dest[31:0] == src[31:0]
             case Mnemonic.Ucomiss: // same, but unsigned
-                AddCompareInstruction(instruction.IP, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, true, context));
+            case Mnemonic.Comisd:
+            case Mnemonic.Ucomisd:
+                AddCompareInstruction(instruction.IP, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic is Mnemonic.Comiss or Mnemonic.Ucomiss, context));
                 break;
 
             case Mnemonic.Cmove: // move if condition
