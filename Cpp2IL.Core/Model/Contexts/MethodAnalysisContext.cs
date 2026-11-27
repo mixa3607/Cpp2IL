@@ -426,6 +426,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         for (var i = 0; i < 8 && ConstantFolder.Run(this); i++)
             SsaSimplifier.Run(this);
 
+        // SsaSimplifier can forward a typed local into a previously-untyped MemoryOperand.Base
+        // (e.g., cross-register copy r9 = rax; [r9+0x10] -> [rax+0x10]), so resolve any newly
+        // exposed field accesses before SSA is destroyed.
+        while (MetadataResolver.ResolveFieldOffsets(this))
+            LocalVariables.PropagateTypesSweep(this);
+
         InternalCallGuardRemover.Run(this);
         KeyFunctionRecovery.Run(this);
 

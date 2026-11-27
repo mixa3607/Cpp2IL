@@ -412,6 +412,8 @@ public static class LocalVariables
     }
 
     // A single propagation sweep over every move and phi. Returns whether it filled in any type.
+    public static bool PropagateTypesSweep(MethodAnalysisContext method) => PropagateTypesOnce(method);
+
     private static bool PropagateTypesOnce(MethodAnalysisContext method)
     {
         var changed = false;
