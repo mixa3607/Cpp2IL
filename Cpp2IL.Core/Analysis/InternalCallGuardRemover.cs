@@ -35,16 +35,29 @@ public static class InternalCallGuardRemover
     private static bool IsResolveCall(Instruction instruction) =>
         instruction is { OpCode: OpCode.Call, Operands: [StringLiteral { Value: Resolve }, _, _, ..] };
 
-    private static ulong? NameAddress(ISILControlFlowGraph cfg, IOperand operand) => operand switch
+    private static ulong? NameAddress(ISILControlFlowGraph cfg, IOperand operand)
     {
-        Immediate immediate => immediate.UnsignedValue,
-        LocalVariable local => cfg.Instructions
-            .Where(i => i is { OpCode: OpCode.Move, Operands: [LocalVariable, Immediate] })
-            .Where(i => ReferenceEquals(i.Operands[0], local))
-            .Select(i => (ulong?)((Immediate)i.Operands[1]).UnsignedValue)
-            .FirstOrDefault(),
-        _ => null,
-    };
+        var defs = new Dictionary<LocalVariable, IOperand>();
+        foreach (var i in cfg.Instructions)
+        {
+            if (i is { OpCode: OpCode.Move, Operands: [LocalVariable dest, var src] } && !defs.ContainsKey(dest))
+                defs[dest] = src;
+        }
+
+        var visited = new HashSet<LocalVariable>();
+        var cur = operand;
+        while (true)
+        {
+            if (cur is Immediate imm)
+                return imm.UnsignedValue;
+            if (cur is LocalVariable local && visited.Add(local) && defs.TryGetValue(local, out var next))
+            {
+                cur = next;
+                continue;
+            }
+            return null;
+        }
+    }
 
     private static bool TryRemove(MethodAnalysisContext method, ISILControlFlowGraph cfg, Block resolveBlock, Instruction resolve)
     {

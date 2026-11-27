@@ -143,7 +143,7 @@ public static class KeyFunctionRecovery
         if (separator < 0)
             return null;
 
-        var typeName = name[..separator];
+        var typeName = name[..separator].Replace('/', '+');
         var signature = name[(separator + 2)..];
         var parenthesis = signature.IndexOf('(');
         var methodName = parenthesis < 0 ? signature : signature[..parenthesis];
@@ -159,12 +159,57 @@ public static class KeyFunctionRecovery
 
         // Overloaded, so fall back on the parameter list in the name
         var parameters = parenthesis < 0 ? "" : signature[(parenthesis + 1)..].TrimEnd(')');
-        var count = parameters.Length == 0 ? 0 : parameters.Split(',').Length;
+        var paramNames = SplitTopLevelArgs(parameters);
 
-        var byParameterCount = candidates.Where(m => m.Parameters.Count == count).ToList();
+        var byParameterCount = candidates.Where(m => m.Parameters.Count == paramNames.Count).ToList();
+        if (byParameterCount.Count <= 1)
+            return byParameterCount.FirstOrDefault();
 
-        return byParameterCount.Count == 1 ? byParameterCount[0] : null;
+        var exact = byParameterCount.Where(m =>
+        {
+            for (var i = 0; i < paramNames.Count; i++)
+            {
+                var expected = paramNames[i].Replace('/', '+');
+                var actual = FormatIcallTypeName(m.Parameters[i].ParameterType);
+                if (!string.Equals(expected, actual, StringComparison.Ordinal))
+                    return false;
+            }
+            return true;
+        }).ToList();
+
+        return exact.Count == 1 ? exact[0] : null;
     }
+
+    private static List<string> SplitTopLevelArgs(string args)
+    {
+        if (string.IsNullOrEmpty(args))
+            return [];
+
+        var result = new List<string>();
+        var depth = 0;
+        var start = 0;
+        for (var i = 0; i < args.Length; i++)
+        {
+            var c = args[i];
+            if (c is '<' or '[' or '(') depth++;
+            else if (c is '>' or ']' or ')') depth--;
+            else if (c == ',' && depth == 0)
+            {
+                result.Add(args[start..i].Trim());
+                start = i + 1;
+            }
+        }
+        result.Add(args[start..].Trim());
+        return result;
+    }
+
+    private static string FormatIcallTypeName(TypeAnalysisContext t) => t switch
+    {
+        ByRefTypeAnalysisContext b => $"{FormatIcallTypeName(b.ElementType)}&",
+        SzArrayTypeAnalysisContext a => $"{FormatIcallTypeName(a.ElementType)}[]",
+        PointerTypeAnalysisContext p => $"{FormatIcallTypeName(p.ElementType)}*",
+        _ => t.Definition?.FullName ?? t.FullName,
+    };
 
     private static void RewriteObjectNew(Instruction instruction)
     {
