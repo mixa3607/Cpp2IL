@@ -29,6 +29,8 @@ public abstract class BaseKeyFunctionAddresses
     public ulong SzArrayNew; //Thunked TO above.
     public ulong il2cpp_type_get_object; //Api function (exported)
     public ulong il2cpp_vm_reflection_get_type_object; //Thunked from above
+    public ulong il2cpp_class_from_il2cpp_type; //Api function (exported)
+    public ulong il2cpp_vm_class_from_il2cpp_type; //Thunked from above
     public ulong il2cpp_resolve_icall; //Api function (exported)
     public ulong InternalCalls_Resolve; //Thunked from above.
 
@@ -91,6 +93,9 @@ public abstract class BaseKeyFunctionAddresses
         //Type => Object
         FindExport("il2cpp_type_get_object", out il2cpp_type_get_object);
 
+        //Il2CppType => Il2CppClass
+        FindExport("il2cpp_class_from_il2cpp_type", out il2cpp_class_from_il2cpp_type);
+
         //Resolve ICall
         FindExport("il2cpp_resolve_icall", out il2cpp_resolve_icall);
 
@@ -115,15 +120,16 @@ public abstract class BaseKeyFunctionAddresses
         //New array of fixed size
         FindExport("il2cpp_array_new_specific", out il2cpp_array_new_specific);
 
-        //Object IsInst
-        il2cpp_vm_object_is_inst = GetObjectIsInstFromSystemType();
-
         //GC write barrier
         il2cpp_codegen_write_barrier = GetWriteBarrier();
 
         AttemptInstructionAnalysisToFillGaps();
 
         FindThunks();
+
+        //Object IsInst (runs after FindThunks so il2cpp_vm_class_from_il2cpp_type and il2cpp_vm_reflection_get_type_object are known)
+        il2cpp_vm_object_is_inst = GetObjectIsInstFromSystemType();
+
         InitializeResolvedAddresses();
     }
 
@@ -200,6 +206,13 @@ public abstract class BaseKeyFunctionAddresses
             Logger.Verbose("\tMapping il2cpp_resolve_icall to Reflection::GetTypeObject...");
             il2cpp_vm_reflection_get_type_object = FindFunctionThisIsAThunkOf(il2cpp_type_get_object);
             Logger.VerboseNewline($"Found at 0x{il2cpp_vm_reflection_get_type_object:X}");
+        }
+
+        if (il2cpp_class_from_il2cpp_type != 0)
+        {
+            Logger.Verbose("\tMapping il2cpp_class_from_il2cpp_type to Class::FromIl2CppType...");
+            il2cpp_vm_class_from_il2cpp_type = FindFunctionThisIsAThunkOf(il2cpp_class_from_il2cpp_type);
+            Logger.VerboseNewline($"Found at 0x{il2cpp_vm_class_from_il2cpp_type:X}");
         }
 
         if (il2cpp_resolve_icall != 0)
@@ -357,6 +370,8 @@ public abstract class BaseKeyFunctionAddresses
         AddResolved(SzArrayNew);
         AddResolved(il2cpp_type_get_object);
         AddResolved(il2cpp_vm_reflection_get_type_object);
+        AddResolved(il2cpp_class_from_il2cpp_type);
+        AddResolved(il2cpp_vm_class_from_il2cpp_type);
         AddResolved(il2cpp_resolve_icall);
         AddResolved(InternalCalls_Resolve);
 

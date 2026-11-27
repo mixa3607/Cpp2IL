@@ -90,7 +90,22 @@ public class X86KeyFunctionAddresses : BaseKeyFunctionAddresses
 
     protected override ulong GetObjectIsInstFromSystemType()
     {
-        Logger.Verbose("\tTrying to use System.Type::IsInstanceOfType to find il2cpp::vm::Object::IsInst...");
+        Logger.Verbose("\tTrying to use System.RuntimeType::IsInstanceOfType / System.Type::IsInstanceOfType to find il2cpp::vm::Object::IsInst...");
+        var runtimeTypeIsInstance = ReflectionCache.GetType("RuntimeType", "System")?.Methods?.FirstOrDefault(m => m.Name == "IsInstanceOfType");
+        if (runtimeTypeIsInstance != null && runtimeTypeIsInstance.MethodPointer != 0)
+        {
+            var rtInsns = X86Utils.GetMethodBodyAtVirtAddressNew(runtimeTypeIsInstance.MethodPointer, true, _appContext);
+            var calls = rtInsns.Where(i => i.Mnemonic == Mnemonic.Call && i.Op0Kind == OpKind.NearBranch64).ToList();
+            if (calls.Count == 2
+                && rtInsns.LastOrDefault().Mnemonic == Mnemonic.Ret
+                && calls[1].NearBranchTarget != il2cpp_vm_reflection_get_type_object
+                && calls[1].NearBranchTarget != il2cpp_type_get_object)
+            {
+                Logger.VerboseNewline($"Success via RuntimeType. IsInst found at 0x{calls[1].NearBranchTarget:X}");
+                return calls[1].NearBranchTarget;
+            }
+        }
+
         var typeIsInstanceOfType = ReflectionCache.GetType("Type", "System")?.Methods?.FirstOrDefault(m => m.Name == "IsInstanceOfType");
         if (typeIsInstanceOfType == null)
         {
@@ -98,17 +113,21 @@ public class X86KeyFunctionAddresses : BaseKeyFunctionAddresses
             return 0;
         }
 
-        //IsInstanceOfType is a very simple ICall, that looks like this:
-        //  Il2CppClass* klass = vm::Class::FromIl2CppType(type->type.type);
-        //  return il2cpp::vm::Object::IsInst(obj, klass) != NULL;
-        //The last call is to Object::IsInst
-
         Logger.Verbose($"IsInstanceOfType found at 0x{typeIsInstanceOfType.MethodPointer:X}...");
         var instructions = X86Utils.GetMethodBodyAtVirtAddressNew(typeIsInstanceOfType.MethodPointer, true, _appContext);
 
+        // On newer Unity versions System.Type::IsInstanceOfType dispatches virtually via indirect jmp after calling reflection.
+        if (instructions.LastOrDefault().Mnemonic != Mnemonic.Ret)
+        {
+            Logger.VerboseNewline("Method does not return directly (virtual dispatch). Aborting.");
+            return 0;
+        }
+
         var lastCall = instructions.LastOrDefault(i => i.Mnemonic == Mnemonic.Call);
 
-        if (lastCall.Mnemonic == Mnemonic.INVALID)
+        if (lastCall.Mnemonic == Mnemonic.INVALID
+            || lastCall.NearBranchTarget == il2cpp_vm_reflection_get_type_object
+            || lastCall.NearBranchTarget == il2cpp_type_get_object)
         {
             Logger.VerboseNewline("Method does not match expected signature. Aborting.");
             return 0;

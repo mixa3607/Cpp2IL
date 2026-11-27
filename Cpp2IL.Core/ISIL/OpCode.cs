@@ -123,6 +123,11 @@ public enum OpCode
     Box,
 
     /// <summary>
+    /// Tests/casts the object reference at op 3 as the type described by op 2 (CIL isinst), storing the result or null into op 1.
+    /// </summary>
+    IsInst,
+
+    /// <summary>
     /// Throws a new instance of the exception type described by op 1.
     /// </summary>
     Throw

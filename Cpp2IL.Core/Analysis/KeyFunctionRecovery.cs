@@ -36,9 +36,33 @@ public static class KeyFunctionRecovery
         nameof(BaseKeyFunctionAddresses.il2cpp_vm_object_box),
     ];
 
+    private static readonly HashSet<string> TypeObjectFunctions =
+    [
+        nameof(BaseKeyFunctionAddresses.il2cpp_vm_reflection_get_type_object),
+        nameof(BaseKeyFunctionAddresses.il2cpp_type_get_object),
+    ];
+
+    private static readonly HashSet<string> ClassFromTypeFunctions =
+    [
+        nameof(BaseKeyFunctionAddresses.il2cpp_class_from_il2cpp_type),
+        nameof(BaseKeyFunctionAddresses.il2cpp_vm_class_from_il2cpp_type),
+    ];
+
     public static void Run(MethodAnalysisContext method)
     {
-        foreach (var instruction in method.ControlFlowGraph!.Blocks.SelectMany(block => block.Instructions))
+        var instructions = method.ControlFlowGraph!.Blocks.SelectMany(block => block.Instructions).ToList();
+        var defs = new Dictionary<LocalVariable, Instruction>();
+        foreach (var insn in instructions)
+        {
+            if (insn.Destination is LocalVariable dest)
+                defs[dest] = insn;
+        }
+
+        // Tracks locals produced by Add(byvalLocal, klass, Immediate(byvalOffset)) after Class::FromIl2CppType.
+        var byvalArgTypes = new Dictionary<LocalVariable, TypeAnalysisContext>();
+        var byvalOffset = method.AppContext.Binary.PointerSizeBytes == 8 ? 0x20L : 0x10L;
+
+        foreach (var instruction in instructions)
         {
             if (instruction.Operands is not [StringLiteral { Value: var keyFunction }, ..])
                 continue;
@@ -51,8 +75,12 @@ public static class KeyFunctionRecovery
                 RewriteRaiseException(instruction);
             else if (BoxFunctions.Contains(keyFunction))
                 RewriteBox(instruction);
-            else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_vm_reflection_get_type_object))
-                RewriteTypeObject(instruction);
+            else if (ClassFromTypeFunctions.Contains(keyFunction))
+                RewriteClassFromIl2CppType(instruction, method, defs, instructions, byvalOffset, byvalArgTypes);
+            else if (TypeObjectFunctions.Contains(keyFunction))
+                RewriteTypeObject(instruction, method, byvalArgTypes);
+            else if (keyFunction == nameof(BaseKeyFunctionAddresses.il2cpp_vm_object_is_inst))
+                RewriteIsInst(instruction, method);
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.InternalCalls_Resolve))
                 RewriteInternalCallResolve(instruction, method);
         }
@@ -88,14 +116,111 @@ public static class KeyFunctionRecovery
         instruction.SetOperands(result, boxedType, value);
     }
 
-    private static void RewriteTypeObject(Instruction instruction)
+    private static bool IsConcreteTypeMetadata(TypeAnalysisContext type) =>
+        type is not (RuntimeClassTypeAnalysisContext or RgctxTableTypeAnalysisContext
+            or MethodRgctxTableTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
+            or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext);
+
+    private static TypeAnalysisContext? ResolveProvenTypeMetadata(IOperand operand, Dictionary<LocalVariable, Instruction> defs)
     {
-        if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, TypeAnalysisContext type, ..])
+        var visited = new HashSet<LocalVariable>();
+        var cur = operand;
+        while (true)
+        {
+            if (cur is TypeAnalysisContext direct)
+                return IsConcreteTypeMetadata(direct) ? direct : null;
+
+            if (cur is LocalVariable local && visited.Add(local) && defs.TryGetValue(local, out var def)
+                && def is { OpCode: OpCode.Move, Operands: [_, var src] })
+            {
+                cur = src;
+                continue;
+            }
+            return null;
+        }
+    }
+
+    private static void RewriteClassFromIl2CppType(
+        Instruction instruction,
+        MethodAnalysisContext method,
+        Dictionary<LocalVariable, Instruction> defs,
+        List<Instruction> allInstructions,
+        long byvalOffset,
+        Dictionary<LocalVariable, TypeAnalysisContext> byvalArgTypes)
+    {
+        if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, LocalVariable result, var typeArg, ..])
+            return;
+
+        if (ResolveProvenTypeMetadata(typeArg, defs) is not { } provenType)
+            return;
+
+        var runtimeClass = new RuntimeClassTypeAnalysisContext(provenType, provenType.DeclaringAssembly);
+        instruction.OpCode = OpCode.Move;
+        instruction.SetOperands(result, runtimeClass);
+        result.Type = runtimeClass;
+
+        // Also record &klass->byval_arg additions so downstream reflection_get_type_object resolves to typeof(T).
+        foreach (var insn in allInstructions)
+        {
+            if (insn is { OpCode: OpCode.Add, Operands: [LocalVariable byvalDest, LocalVariable baseLocal, Immediate { Value: var addend }] }
+                && ReferenceEquals(baseLocal, result)
+                && addend == byvalOffset)
+            {
+                byvalArgTypes[byvalDest] = provenType;
+            }
+        }
+    }
+
+    private static void RewriteTypeObject(
+        Instruction instruction,
+        MethodAnalysisContext method,
+        Dictionary<LocalVariable, TypeAnalysisContext> byvalArgTypes)
+    {
+        if (instruction.OpCode != OpCode.Call || instruction.Operands.Count < 3)
+            return;
+
+        var result = instruction.Operands[1];
+        var type = instruction.Operands[2] switch
+        {
+            TypeAnalysisContext t when IsConcreteTypeMetadata(t) => t,
+            LocalVariable local when byvalArgTypes.TryGetValue(local, out var bt) => bt,
+            _ => null,
+        };
+
+        if (type == null)
             return;
 
         instruction.OpCode = OpCode.Move;
         instruction.SetOperands(result, type);
+        if (result is LocalVariable resultLocal)
+            resultLocal.Type = method.AppContext.SystemTypes.SystemTypeType;
     }
+
+    private static void RewriteIsInst(Instruction instruction, MethodAnalysisContext method)
+    {
+        if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, var obj, var klass, ..])
+            return;
+
+        var targetType = klass switch
+        {
+            RuntimeClassTypeAnalysisContext { RepresentedType: var t } => t,
+            LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var t } } => t,
+            _ => null,
+        };
+
+        if (targetType == null || !IsValidIsInstTarget(targetType))
+            return;
+
+        instruction.OpCode = OpCode.IsInst;
+        instruction.SetOperands(result, targetType, obj);
+
+        if (result is LocalVariable resultLocal)
+            resultLocal.Type = targetType.IsValueType ? method.AppContext.SystemTypes.SystemObjectType : targetType;
+    }
+
+    private static bool IsValidIsInstTarget(TypeAnalysisContext t) =>
+        IsConcreteTypeMetadata(t)
+        && t is not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or PinnedTypeAnalysisContext or BoxedTypeAnalysisContext);
 
     private static void RewriteInternalCallResolve(Instruction instruction, MethodAnalysisContext method)
     {
