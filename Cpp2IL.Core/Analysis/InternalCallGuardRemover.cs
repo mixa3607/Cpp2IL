@@ -25,7 +25,7 @@ public static class InternalCallGuardRemover
                 removedAny |= TryRemove(method, cfg, block, resolve);
         }
 
-        if (BindCallsToResolvedPointers(cfg))
+        if (BindCallsToResolvedPointers(method, cfg))
             removedAny = true;
 
         if (removedAny)
@@ -143,9 +143,10 @@ public static class InternalCallGuardRemover
         return true;
     }
 
-    private static bool BindCallsToResolvedPointers(ISILControlFlowGraph cfg)
+    private static bool BindCallsToResolvedPointers(MethodAnalysisContext method, ISILControlFlowGraph cfg)
     {
         var pointers = new Dictionary<LocalVariable, MethodAnalysisContext>();
+        var poisoned = new HashSet<LocalVariable>();
 
         bool Learn()
         {
@@ -153,21 +154,64 @@ public static class InternalCallGuardRemover
 
             foreach (var instruction in cfg.Instructions)
             {
-                if (instruction.Destination is not LocalVariable destination || pointers.ContainsKey(destination))
+                if (instruction.Destination is not LocalVariable destination || poisoned.Contains(destination))
                     continue;
 
-                var source = instruction switch
+                if (instruction is { OpCode: OpCode.Move, Operands: [_, RuntimeMethodInfoAnalysisContext { RepresentedMethod: { } represented }] })
                 {
-                    { OpCode: OpCode.Move, Operands: [_, RuntimeMethodInfoAnalysisContext { RepresentedMethod: { } represented }] } => represented,
-                    { OpCode: OpCode.Move or OpCode.Phi, Operands: [_, LocalVariable copied] } when pointers.TryGetValue(copied, out var known) => known,
-                    _ => null,
-                };
-
-                if (source == null)
+                    if (!pointers.TryGetValue(destination, out var existing))
+                    {
+                        pointers[destination] = represented;
+                        learned = true;
+                    }
+                    else if (!ReferenceEquals(existing, represented))
+                    {
+                        pointers.Remove(destination);
+                        poisoned.Add(destination);
+                    }
                     continue;
+                }
 
-                pointers[destination] = source;
-                learned = true;
+                if (instruction is { OpCode: OpCode.Move, Operands: [_, LocalVariable copied] } && pointers.TryGetValue(copied, out var known))
+                {
+                    if (!pointers.TryGetValue(destination, out var existing))
+                    {
+                        pointers[destination] = known;
+                        learned = true;
+                    }
+                    else if (!ReferenceEquals(existing, known))
+                    {
+                        pointers.Remove(destination);
+                        poisoned.Add(destination);
+                    }
+                    continue;
+                }
+
+                if (instruction.OpCode == OpCode.Phi && instruction.Operands.Count >= 2)
+                {
+                    MethodAnalysisContext? merged = null;
+                    var allMatch = true;
+                    for (var i = 1; i < instruction.Operands.Count; i++)
+                    {
+                        if (instruction.Operands[i] is not LocalVariable phiInput || !pointers.TryGetValue(phiInput, out var inputMethod))
+                        {
+                            allMatch = false;
+                            break;
+                        }
+                        merged ??= inputMethod;
+                        if (!ReferenceEquals(merged, inputMethod))
+                        {
+                            allMatch = false;
+                            break;
+                        }
+                    }
+
+                    if (allMatch && merged != null && !pointers.ContainsKey(destination))
+                    {
+                        pointers[destination] = merged;
+                        learned = true;
+                    }
+                }
             }
 
             return learned;
@@ -177,25 +221,62 @@ public static class InternalCallGuardRemover
 
         var changed = false;
 
-        foreach (var instruction in cfg.Instructions)
+        foreach (var block in cfg.Blocks.ToList())
         {
-            if (instruction.OpCode != OpCode.IndirectCall)
-                continue;
-
-            var resolved = instruction.Operands[0] switch
+            foreach (var instruction in block.Instructions.ToList())
             {
-                LocalVariable target when pointers.TryGetValue(target, out var known) => known,
-                RuntimeMethodInfoAnalysisContext { RepresentedMethod: { } direct } => direct,
-                _ => null,
-            };
+                if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
+                    continue;
 
-            if (resolved == null)
-                continue;
+                var resolved = instruction.Operands[0] switch
+                {
+                    LocalVariable target when pointers.TryGetValue(target, out var known) => known,
+                    RuntimeMethodInfoAnalysisContext { RepresentedMethod: { } direct } => direct,
+                    _ => null,
+                };
 
-            instruction.OpCode = OpCode.Call; // same operand layout, and the target is known now
-            instruction.SetOperand(0, resolved);
-            resolved.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, resolved);
-            changed = true;
+                if (resolved == null)
+                    continue;
+
+                var cc = resolved.AppContext.InstructionSet.CallingConventionResolver;
+
+                if (instruction.OpCode == OpCode.IndirectJump)
+                {
+                    // Guard against stack-arg or hidden-return-buffer mismatches on tail jumps.
+                    var regSlotsNeeded = resolved.Parameters.Count + (resolved.IsStatic ? 0 : 1);
+                    if (cc?.ReturnsViaHiddenBuffer(resolved) == true || regSlotsNeeded > 4)
+                        continue;
+
+                    var operands = new List<IOperand> { resolved };
+                    if (!resolved.IsVoid)
+                    {
+                        var retLocal = new LocalVariable($"icallTail_{method.Locals.Count}", cc?.ReturnRegister(resolved) ?? new Register(null, "rax"))
+                        {
+                            Type = resolved.ReturnType,
+                        };
+                        method.Locals.Add(retLocal);
+                        operands.Add(retLocal);
+                    }
+                    operands.AddRange(instruction.Operands.Skip(2));
+
+                    instruction.OpCode = resolved.IsVoid ? OpCode.CallVoid : OpCode.Call;
+                    instruction.SetOperands(operands);
+                    cc?.RemapRawArguments(instruction, resolved);
+
+                    var returnOperands = !method.IsVoid && !resolved.IsVoid
+                        ? new List<IOperand> { instruction.Operands[1] }
+                        : [];
+                    block.AddInstruction(new Instruction(-1, OpCode.Return, returnOperands));
+                    block.CalculateBlockType();
+                    changed = true;
+                    continue;
+                }
+
+                instruction.OpCode = OpCode.Call; // same operand layout, and the target is known now
+                instruction.SetOperand(0, resolved);
+                cc?.RemapRawArguments(instruction, resolved);
+                changed = true;
+            }
         }
 
         return changed;

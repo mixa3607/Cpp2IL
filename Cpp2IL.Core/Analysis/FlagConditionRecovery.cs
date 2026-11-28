@@ -34,20 +34,32 @@ public static class FlagConditionRecovery
         {
             foreach (var instruction in block.Instructions)
             {
-                if (instruction.OpCode != OpCode.ConditionalJump)
-                    continue;
+                if (instruction.OpCode == OpCode.ConditionalJump && instruction.Operands[1] is LocalVariable condition)
+                {
+                    if (!TryClassify(condition, defOf, out var relop, out var op0, out var op1))
+                        continue;
 
-                if (instruction.Operands[1] is not LocalVariable condition)
-                    continue;
-
-                if (!TryClassify(condition, defOf, out var relop, out var op0, out var op1))
-                    continue;
-
-                // Rewrite the condition's defining instruction in place into a single comparison.
-                // Its destination (the condition local the branch reads) is preserved.
-                var definition = defOf[condition];
-                definition.OpCode = relop;
-                definition.SetOperands(definition.Operands[0], op0!, op1!);
+                    // Rewrite the condition's defining instruction in place into a single comparison.
+                    // Its destination (the condition local the branch reads) is preserved.
+                    var definition = defOf[condition];
+                    definition.OpCode = relop;
+                    definition.SetOperands(definition.Operands[0], op0!, op1!);
+                }
+                else if (instruction.OpCode == OpCode.Move
+                         && instruction.Operands is [LocalVariable moveDest, LocalVariable { Register.Name: "ZF" } zfMove]
+                         && IsZeroFlag(zfMove, defOf, out var eqOp0, out var eqOp1))
+                {
+                    instruction.OpCode = OpCode.CheckEqual;
+                    instruction.SetOperands(moveDest, eqOp0!, eqOp1!);
+                }
+                else if (instruction.OpCode == OpCode.CheckEqual
+                         && instruction.Operands is [LocalVariable cmpDest, LocalVariable { Register.Name: "ZF" } zfCmp, var zeroOp]
+                         && IsZeroConstant(zeroOp)
+                         && IsZeroFlag(zfCmp, defOf, out var neqOp0, out var neqOp1))
+                {
+                    instruction.OpCode = OpCode.CheckNotEqual;
+                    instruction.SetOperands(cmpDest, neqOp0!, neqOp1!);
+                }
             }
         }
     }

@@ -22,16 +22,23 @@ public static class InlinedIsInstRecovery
 
         var cfg = method.ControlFlowGraph!;
         var changed = false;
+        var provenOnOkBlocks = new List<(Block OkBlock, LocalVariable ObjLocal, TypeAnalysisContext TargetType)>();
 
         // Iterate until no more inlined fast-path checks remain (methods often have multiple casts).
-        while (TryRewriteOnce(cfg, method))
+        while (TryRewriteOnce(cfg, method, provenOnOkBlocks))
+            changed = true;
+
+        if (FoldDominatedHierarchyChecks(cfg, provenOnOkBlocks))
             changed = true;
 
         if (changed)
             DeadCodeEliminator.Run(cfg);
     }
 
-    private static bool TryRewriteOnce(ISILControlFlowGraph cfg, MethodAnalysisContext method)
+    private static bool TryRewriteOnce(
+        ISILControlFlowGraph cfg,
+        MethodAnalysisContext method,
+        List<(Block OkBlock, LocalVariable ObjLocal, TypeAnalysisContext TargetType)> provenOnOkBlocks)
     {
         var defs = new Dictionary<LocalVariable, Instruction>();
         var homeBlock = new Dictionary<Instruction, Block>();
@@ -120,16 +127,21 @@ public static class InlinedIsInstRecovery
                 || !IsKlassForTargetType(targetKlassLocal, targetType, defs))
                 continue;
 
-            // Verify depthGuard condition tests [objKlass + 0x130] vs [targetKlass + 0x130] (CheckLess or CheckGreaterOrEqual)
-            if (!IsDepthComparisonFor(depthCondLocal, objKlassLocal, targetKlassLocal, defs))
+            // Verify depthGuard condition checks objectDepth >= targetDepth along the hierarchyBlock branch
+            if (!IsDepthComparisonFor(depthCondLocal, takenFromDepth == hierarchyBlock, objKlassLocal, targetKlassLocal, defs))
                 continue;
 
             // Ensure hierarchyBlock contains only side-effect-free ops + Jump/ConditionalJump and no local defined in hierarchyBlock escapes.
             if (!IsCleanHierarchyBlock(cfg, hierarchyBlock))
                 continue;
 
+            if (!FailPhisCompatible(failFromHierarchy, depthGuard, hierarchyBlock))
+                continue;
+
             // Rewrite depthGuard to: IsInst(isInstRes, targetType, objLocal); CheckNotEqual(isMatch, isInstRes, 0); ConditionalJump(okBlock, isMatch);
             RewriteBlocks(cfg, method, depthGuard, hierarchyBlock, okBlock, failFromHierarchy, objLocal, targetType);
+            if (okBlock.Predecessors.Count == 1 && okBlock.Predecessors[0] == depthGuard)
+                provenOnOkBlocks.Add((okBlock, objLocal, targetType));
             return true;
         }
 
@@ -216,6 +228,7 @@ public static class InlinedIsInstRecovery
 
     private static bool IsDepthComparisonFor(
         LocalVariable depthCondLocal,
+        bool takenIsHierarchyBlock,
         LocalVariable objKlassLocal,
         LocalVariable targetKlassLocal,
         Dictionary<LocalVariable, Instruction> defs)
@@ -223,10 +236,12 @@ public static class InlinedIsInstRecovery
         if (!defs.TryGetValue(depthCondLocal, out var condDef))
             return false;
 
+        var negated = false;
         if (condDef.OpCode == OpCode.Not && condDef.Operands[1] is LocalVariable inner)
         {
             if (!defs.TryGetValue(inner, out condDef))
                 return false;
+            negated = true;
         }
 
         if (condDef.OpCode is not (OpCode.CheckLess or OpCode.CheckGreaterOrEqual or OpCode.CheckLessOrEqual or OpCode.CheckGreater)
@@ -236,10 +251,135 @@ public static class InlinedIsInstRecovery
         var m1 = condDef.Operands[1] is LocalVariable l1 ? ChaseMoveToMem(l1, defs) : condDef.Operands[1] as MemoryOperand?;
         var m2 = condDef.Operands[2] is LocalVariable l2 ? ChaseMoveToMem(l2, defs) : condDef.Operands[2] as MemoryOperand?;
 
-        return m1 is { Index: null, Scale: 0, Addend: TypeHierarchyDepthOffset64, Base: LocalVariable b1 }
-            && m2 is { Index: null, Scale: 0, Addend: TypeHierarchyDepthOffset64, Base: LocalVariable b2 }
-            && ((ReferenceEquals(b1, objKlassLocal) && ReferenceEquals(b2, targetKlassLocal))
-                || (ReferenceEquals(b2, objKlassLocal) && ReferenceEquals(b1, targetKlassLocal)));
+        if (m1 is not { Index: null, Scale: 0, Addend: TypeHierarchyDepthOffset64, Base: LocalVariable b1 }
+            || m2 is not { Index: null, Scale: 0, Addend: TypeHierarchyDepthOffset64, Base: LocalVariable b2 })
+            return false;
+
+        bool objIsLeft;
+        if (ReferenceEquals(b1, objKlassLocal) && ReferenceEquals(b2, targetKlassLocal))
+            objIsLeft = true;
+        else if (ReferenceEquals(b2, objKlassLocal) && ReferenceEquals(b1, targetKlassLocal))
+            objIsLeft = false;
+        else
+            return false;
+
+        // Normalize condition meaning when true: does condDef being true mean objDepth >= targetDepth?
+        var condMeansObjGeTarget = (condDef.OpCode, objIsLeft) switch
+        {
+            (OpCode.CheckGreaterOrEqual, true) => true,
+            (OpCode.CheckLessOrEqual, false) => true,
+            (OpCode.CheckLess, true) => false,
+            (OpCode.CheckGreater, false) => false,
+            _ => (bool?)null,
+        };
+        if (condMeansObjGeTarget is not { } meansGe)
+            return false;
+
+        if (negated)
+            meansGe = !meansGe;
+
+        return meansGe == takenIsHierarchyBlock;
+    }
+
+    private static bool FailPhisCompatible(Block failBlock, Block depthGuard, Block hierarchyBlock)
+    {
+        var guardIdx = failBlock.Predecessors.IndexOf(depthGuard);
+        var hierIdx = failBlock.Predecessors.IndexOf(hierarchyBlock);
+        if (guardIdx < 0 || hierIdx < 0)
+            return false;
+
+        foreach (var insn in failBlock.Instructions)
+        {
+            if (insn.OpCode != OpCode.Phi)
+                continue;
+            if (1 + guardIdx >= insn.Operands.Count || 1 + hierIdx >= insn.Operands.Count)
+                return false;
+            if (!Equals(insn.Operands[1 + guardIdx], insn.Operands[1 + hierIdx]))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool FoldDominatedHierarchyChecks(
+        ISILControlFlowGraph cfg,
+        List<(Block OkBlock, LocalVariable ObjLocal, TypeAnalysisContext TargetType)> provenOnOkBlocks)
+    {
+        if (provenOnOkBlocks.Count == 0)
+            return false;
+
+        var defs = new Dictionary<LocalVariable, Instruction>();
+        foreach (var block in cfg.Blocks)
+            foreach (var insn in block.Instructions)
+                if (insn.Destination is LocalVariable d)
+                    defs[d] = insn;
+
+        var changed = false;
+
+        foreach (var (okBlock, objLocal, targetType) in provenOnOkBlocks)
+        {
+            if (!cfg.Blocks.Contains(okBlock))
+                continue;
+
+            // Collect blocks reachable exclusively from okBlock (dominated by okBlock)
+            var dominated = new HashSet<Block> { okBlock };
+            var grew = true;
+            while (grew)
+            {
+                grew = false;
+                foreach (var b in cfg.Blocks)
+                {
+                    if (b == cfg.EntryBlock || b == cfg.ExitBlock || dominated.Contains(b) || b.Predecessors.Count == 0)
+                        continue;
+                    if (b.Predecessors.All(dominated.Contains) && dominated.Add(b))
+                        grew = true;
+                }
+            }
+
+            foreach (var b in dominated)
+            {
+                foreach (var insn in b.Instructions)
+                {
+                    if (insn.OpCode is not (OpCode.CheckEqual or OpCode.CheckNotEqual)
+                        || insn.Operands is not [LocalVariable dest, var left, var right])
+                        continue;
+
+                    if ((!TryMatchHierarchyCheck(left, right, defs, out var hierarchyLocal, out var depthIndexLocal, out var matchedTarget)
+                         && !TryMatchHierarchyCheck(right, left, defs, out hierarchyLocal, out depthIndexLocal, out matchedTarget))
+                        || !ReferenceEquals(matchedTarget, targetType))
+                        continue;
+
+                    if (ChaseMoveToMem(hierarchyLocal, defs) is not { Index: null, Scale: 0, Addend: TypeHierarchyOffset64, Base: LocalVariable objKlassLocal }
+                        || ChaseMoveToMem(objKlassLocal, defs) is not { Index: null, Scale: 0, Addend: 0, Base: LocalVariable checkedObj }
+                        || !SameSsaValue(checkedObj, objLocal, defs))
+                        continue;
+
+                    if (ChaseMoveToMem(depthIndexLocal, defs) is not { Index: null, Scale: 0, Addend: TypeHierarchyDepthOffset64, Base: LocalVariable targetKlassLocal }
+                        || !IsKlassForTargetType(targetKlassLocal, targetType, defs))
+                        continue;
+
+                    var resultVal = insn.OpCode == OpCode.CheckEqual ? 1L : 0L;
+                    insn.OpCode = OpCode.Move;
+                    insn.SetOperands(dest, new Immediate(resultVal));
+                    changed = true;
+                }
+            }
+        }
+
+        return changed;
+    }
+
+    private static bool SameSsaValue(LocalVariable a, LocalVariable b, Dictionary<LocalVariable, Instruction> defs)
+    {
+        LocalVariable Root(LocalVariable v)
+        {
+            var visited = new HashSet<LocalVariable>();
+            var cur = v;
+            while (visited.Add(cur) && defs.TryGetValue(cur, out var d) && d is { OpCode: OpCode.Move, Operands: [_, LocalVariable src] })
+                cur = src;
+            return cur;
+        }
+        return ReferenceEquals(Root(a), Root(b));
     }
 
     private static bool IsCleanHierarchyBlock(ISILControlFlowGraph cfg, Block hierarchyBlock)

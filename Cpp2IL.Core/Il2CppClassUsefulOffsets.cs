@@ -30,7 +30,8 @@ public static class Il2CppClassUsefulOffsets
         new("static_fields", 0xB8, typeof(IntPtr), false),
         new("rgctx_data", 0xC0, typeof(IntPtr), false),
         new("cctor_finished", 0xE0, typeof(uint), false),
-        new("interface_offsets_count", 0x12A, typeof(ushort), false),
+        new("interfaces_count", 0x12C, typeof(ushort), false),
+        new("interface_offsets_count", 0x12E, typeof(ushort), false),
         new("flags1", 0x132, typeof(byte), false),
         new("flags2", 0x133, typeof(byte), false),
         new("vtable", 0x138, typeof(IntPtr), false)
