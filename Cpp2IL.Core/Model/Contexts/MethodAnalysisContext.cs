@@ -446,6 +446,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         {
             resolved = MetadataResolver.ResolveFieldOffsets(this) | LocalVariables.PropagateTypesSweep(this)
                        | MetadataResolver.ResolveVirtualCalls(this);
+            DelegateConstructorRecovery.Run(this);
             DelegateInvokeRecovery.Run(this);
         } while (resolved);
 

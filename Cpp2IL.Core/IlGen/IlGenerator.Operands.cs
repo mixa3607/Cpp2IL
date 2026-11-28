@@ -117,7 +117,7 @@ public static partial class IlGenerator
                 instructions.Add(CilOpCodes.Ldc_I4_0);
                 instructions.Add(CilOpCodes.Conv_I);
                 break;
-            case RuntimeClassTypeAnalysisContext or RgctxTableTypeAnalysisContext
+            case RuntimeClassTypeAnalysisContext or RuntimeTypeAnalysisContext or RgctxTableTypeAnalysisContext
                 or MethodRgctxTableTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext:
                 instructions.Add(CilOpCodes.Ldc_I4_0);
                 instructions.Add(CilOpCodes.Conv_I);
