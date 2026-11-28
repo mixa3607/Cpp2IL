@@ -75,7 +75,11 @@ public static class InjectedCheckRemover
         var tested = right is Immediate { Value: 0 } ? left : left is Immediate { Value: 0 } ? right : null;
         return tested != null && thrownType switch
         {
-            "System.NullReferenceException" => true,
+            // A failed native class check can share the null exception path. A
+            // recovered isinst also fails for non-null objects of a different type;
+            // preserve that failure edge rather than assuming an implicit null check.
+            "System.NullReferenceException" => MetadataResolver.ChaseCopies(defs, tested) is not LocalVariable result
+                || !defs.TryGetValue(result, out var producer) || producer.OpCode != OpCode.IsInst,
             ArrayTypeMismatch when pointerSize == 8 => TryRemoveArrayCovarianceCheck(tested, guard, continuation, defs),
             _ => false
         };

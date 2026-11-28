@@ -19,6 +19,14 @@ public static class InterfaceDispatchRecovery
             return;
 
         var cfg = method.ControlFlowGraph!;
+        // The slow path's interface may come from a method RGCTX entry. Resolve
+        // that metadata while the native invoke-data phi is still intact.
+        if (cfg.Instructions.Any(i => i.IsCall && i.Operands[0] is Immediate { Value: InterfaceSlowPathAddress }))
+        {
+            TrimKnownHelperArguments(cfg);
+            LocalVariables.ResolveTypesAndFields(method);
+            InternalCallGuardRemover.Run(method);
+        }
 
         var definitions = new Dictionary<LocalVariable, Instruction>();
         var homeBlock = new Dictionary<Instruction, Block>();
@@ -37,20 +45,23 @@ public static class InterfaceDispatchRecovery
 
         foreach (var block in cfg.Blocks.ToList())
         {
+            if (!cfg.Blocks.Contains(block))
+                continue;
+
             foreach (var instruction in block.Instructions.ToList())
             {
                 if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
                     continue;
 
-                if (MatchDispatch(method, instruction, definitions, homeBlock) is not { } match)
+                if (MatchDispatch(instruction, definitions, homeBlock) is not { } match)
                     continue;
 
                 if (!MetadataResolver.RewriteIndirectDispatch(method, block, instruction, match.Resolved))
                     continue;
 
                 ResolveInvokeDataArguments(method, instruction, match, definitions);
-                TryExciseLookup(cfg, match, definitions, homeBlock);
                 changed = true;
+                TryExciseLookup(cfg, match, definitions, homeBlock);
             }
         }
 
@@ -59,6 +70,7 @@ public static class InterfaceDispatchRecovery
     }
 
     private const long VTableOffset = 0x138;
+    private const long InterfaceSlowPathAddress = 0x180320910;
     private const int InvokeDataShift = 4; // sizeof(VirtualInvokeData) == 16
 
     private record struct Match(
@@ -68,7 +80,31 @@ public static class InterfaceDispatchRecovery
         Instruction SlowCall,
         LocalVariable KlassLocal);
 
-    private static Match? MatchDispatch(MethodAnalysisContext method, Instruction dispatch, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock)
+    // The lifter preserves every argument register on unknown calls. These helpers
+    // have fixed native signatures; a fourth register carried from a prior lookup
+    // (for example, its MethodInfo pointer) is not a use by a three-argument helper.
+    private static void TrimKnownHelperArguments(ISILControlFlowGraph cfg)
+    {
+        foreach (var call in cfg.Instructions.Where(i => i.IsCall))
+        {
+            var args = call.Operands[0] switch
+            {
+                Immediate { Value: InterfaceSlowPathAddress } => 3,
+                Immediate { Value: 0x180002BF0 or 0x18001C7A0 } => 2, // Slot-only virtual invoke and ES3Reader.Read<PhysicMaterial> thunk.
+                StringLiteral { Value: "il2cpp_codegen_initialize_runtime_metadata" or "il2cpp_codegen_initialize_method" } => 1,
+                StringLiteral { Value: "il2cpp_vm_array_new_specific" or "il2cpp_vm_object_is_inst" } => 2,
+                StringLiteral { Value: "InternalCalls_Resolve" } => 1,
+                _ => -1,
+            };
+            if (args < 0)
+                continue;
+            var end = args + (call.OpCode == OpCode.Call ? 2 : 1);
+            for (var index = call.Operands.Count - 1; index >= end; index--)
+                call.RemoveOperandAt(index);
+        }
+    }
+
+    private static Match? MatchDispatch(Instruction dispatch, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock)
     {
         // the call target loads VirtualInvokeData::methodPtr, separately or folded in
         var targetLoad = dispatch.Operands[0] switch
@@ -96,11 +132,8 @@ public static class InterfaceDispatchRecovery
         if (slowCall is not { Operands: [Immediate, _, LocalVariable slowReceiver, LocalVariable interfaceArg, LocalVariable slotArg, ..] })
             return null;
 
-        if (ChaseCopies(definitions, interfaceArg) is not { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext declaringInterface] })
-            return null;
-
-        if (declaringInterface is RuntimeMethodInfoAnalysisContext
-            || !(declaringInterface is GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true } || declaringInterface.IsInterface))
+        var declaringInterface = ResolveInterfaceArgument(interfaceArg, definitions);
+        if (declaringInterface is not (GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true } or { IsInterface: true }))
             return null;
 
         if (ChaseCopies(definitions, slotArg) is not { OpCode: OpCode.Move, Operands: [_, Immediate slotImmediate] }
@@ -122,6 +155,21 @@ public static class InterfaceDispatchRecovery
             return null;
 
         return new Match(resolved, phi, merge, slowCall, entry.Klass);
+    }
+
+    private static TypeAnalysisContext? ResolveInterfaceArgument(LocalVariable argument, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        // Class init guard removal can leave a one-input phi on the interface argument.
+        var visited = new HashSet<LocalVariable>();
+        while (MetadataResolver.ChaseCopies(definitions, argument) is LocalVariable source && visited.Add(source))
+        {
+            if (Definition(definitions, source) is not { OpCode: OpCode.Phi, Operands: [_, LocalVariable input] })
+                return ExactTypeCastRecovery.ChaseMoves(source, definitions) is TypeAnalysisContext metadata
+                    ? KeyFunctionRecovery.ResolveClassMetadata(metadata, definitions)
+                    : null;
+            argument = input;
+        }
+        return null;
     }
 
     private static (LocalVariable Klass, LocalVariable Receiver)? MatchVTableEntryChain(Dictionary<LocalVariable, Instruction> definitions, Instruction? vtableEntry, int slot)
@@ -185,7 +233,8 @@ public static class InterfaceDispatchRecovery
         // register doubles as an argument slot, so a stale [phi] load can turn up as an argument too,
         // and gets a placeholder so the VirtualInvokeData pointer still dies.
         var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
-        for (var i = resolved.IsVoid ? 1 : 2; i < dispatch.Operands.Count; i++)
+        var firstExtra = (resolved.IsVoid ? 1 : 2) + (resolved.IsStatic ? 0 : 1) + resolved.Parameters.Count;
+        for (var i = firstExtra; i < dispatch.Operands.Count; i++)
         {
             if (dispatch.Operands[i] is not LocalVariable argument
                 || ChaseCopies(definitions, argument) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Base: LocalVariable loadBase } load] }
@@ -203,8 +252,8 @@ public static class InterfaceDispatchRecovery
     private static void TryExciseLookup(ISILControlFlowGraph cfg, Match match, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock)
     {
         var merge = match.Merge;
-
-        if (!homeBlock.TryGetValue(match.SlowCall, out var slowBlock))
+        if (match.SlowCall.Operands[0] is not Immediate { Value: InterfaceSlowPathAddress }
+            || !homeBlock.TryGetValue(match.SlowCall, out var slowBlock))
             return;
 
         if (Definition(definitions, match.KlassLocal) is not { } klassDefinition
@@ -217,8 +266,12 @@ public static class InterfaceDispatchRecovery
         if (!RegionIsSideEffectFree(region, match.SlowCall) || AnyValueEscapes(cfg, region, merge))
             return;
 
-        if (!MergePhisAreDead(cfg, merge, out var removable))
+        if (!MergePhisAreDead(cfg, merge, out var removable, out var unusedArguments))
             return;
+
+        foreach (var (call, end) in unusedArguments)
+            for (var i = call.Operands.Count - 1; i >= end; i--)
+                call.RemoveOperandAt(i);
 
         foreach (var instruction in removable)
         {
@@ -354,9 +407,12 @@ public static class InterfaceDispatchRecovery
     }
 
     // They may only feed dead loads off the VirtualInvokeData pointer, possibly through SSA copies.
-    private static bool MergePhisAreDead(ISILControlFlowGraph cfg, Block merge, out List<Instruction> removable)
+    private static bool MergePhisAreDead(ISILControlFlowGraph cfg, Block merge, out List<Instruction> removable,
+        out Dictionary<Instruction, int> unusedArguments)
     {
         removable = [];
+        unusedArguments = [];
+        var toTrim = unusedArguments;
 
         var useSites = new Dictionary<LocalVariable, List<Instruction>>();
         foreach (var block in cfg.Blocks)
@@ -397,6 +453,27 @@ public static class InterfaceDispatchRecovery
 
             foreach (var use in uses)
             {
+                // Volatile registers may be carried across a loop as phantom raw
+                // operands. A call with a resolved signature has no such arguments
+                // after its managed receiver and parameters.
+                if (use.IsCall && use.Operands[0] is MethodAnalysisContext callee)
+                {
+                    var firstUnused = (use.OpCode == OpCode.Call ? 2 : 1)
+                                      + (callee.IsStatic ? 0 : 1) + callee.Parameters.Count;
+                    if (firstUnused < use.Operands.Count && !UsedLocals(use, firstUnused).Contains(local))
+                    {
+                        toTrim[use] = firstUnused;
+                        continue;
+                    }
+                }
+
+                if (use is { OpCode: OpCode.Phi, Destination: LocalVariable merged })
+                {
+                    if (toRemove.Add(use) && !OnlyDeadLoadsAndCopies(merged, isPointer: false))
+                        return false;
+                    continue;
+                }
+
                 if (use is not { OpCode: OpCode.Move, Operands: [LocalVariable dest, var source] })
                     return false;
 
@@ -415,9 +492,9 @@ public static class InterfaceDispatchRecovery
     private static bool Uses(Instruction instruction, HashSet<LocalVariable> candidates)
         => UsedLocals(instruction).Any(candidates.Contains);
 
-    private static IEnumerable<LocalVariable> UsedLocals(Instruction instruction)
+    private static IEnumerable<LocalVariable> UsedLocals(Instruction instruction, int end = int.MaxValue)
     {
-        for (var i = 0; i < instruction.Operands.Count; i++)
+        for (var i = 0; i < instruction.Operands.Count && i < end; i++)
         {
             if (ReferenceEquals(instruction.Operands[i], instruction.Destination))
                 continue;
@@ -435,6 +512,25 @@ public static class InterfaceDispatchRecovery
                         yield return baseLocal;
                     if (memory.Index is LocalVariable indexLocal)
                         yield return indexLocal;
+                    break;
+                case FieldReference { Field.IsStatic: false, Local: { } fieldReceiver }:
+                    yield return fieldReceiver;
+                    break;
+                case ArrayLength length:
+                    yield return length.Array;
+                    break;
+                case ArrayAccess array:
+                    yield return array.Array;
+                    if (array.Index is LocalVariable index)
+                        yield return index;
+                    break;
+                case AddressOf { Target: FieldReference { Field.IsStatic: false, Local: { } addressedField } }:
+                    yield return addressedField;
+                    break;
+                case AddressOf { Target: ArrayAccess addressedArray }:
+                    yield return addressedArray.Array;
+                    if (addressedArray.Index is LocalVariable addressedIndex)
+                        yield return addressedIndex;
                     break;
             }
         }

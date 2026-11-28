@@ -10,107 +10,173 @@ namespace Cpp2IL.Core.Analysis;
 ///
 /// The x86 lifter models a <c>cmp</c>/<c>test</c> as a cluster of flag pseudo-registers
 /// (ZF = (a-b)==0, SF = (a-b)&lt;0, OF = signed overflow, ...) and lowers each <c>jcc</c> into a
-/// boolean expression over those flags. This pass recognises those canonical shapes for every
-/// <see cref="OpCode.ConditionalJump"/> condition and rewrites the condition's defining instruction
-/// into a single relational comparison (==, !=, &lt;, &lt;=, &gt;, &gt;=) on the original compare
-/// operands. The now-orphaned flag arithmetic is removed by the dead-code pass that runs next.
+/// boolean expression over those flags. This pass recovers the original compare operands for
+/// branches and Boolean results, retaining ordered/unordered semantics for floating-point carry
+/// conditions. The dead-code pass removes the now-orphaned flag arithmetic.
 ///
 /// Runs in SSA form, where each flag/temporary has a single, version-stable definition, so the
 /// operands referenced at the branch are provably the ones captured at the compare.
 ///
-/// Note: the lifter lowers the unsigned conditions (ja/jae/jb/jbe) with the same flag expressions as
-/// their signed counterparts, so they are recovered as signed comparisons too - matching the
-/// existing (signed) behaviour rather than introducing a new inaccuracy.
+/// Integer carry conditions use the existing signed relational opcodes in ISIL, except for
+/// comparisons against zero, which can be simplified without losing unsigned semantics.
 /// </summary>
 public static class FlagConditionRecovery
 {
-    public static void Run(MethodAnalysisContext method) => Run(method.ControlFlowGraph!);
+    public static void Run(MethodAnalysisContext method) =>
+        Run(method.ControlFlowGraph!, method.Locals, method.AppContext.SystemTypes.SystemBooleanType);
 
-    public static void Run(ISILControlFlowGraph cfg)
+    public static void Run(ISILControlFlowGraph cfg) => Run(cfg, null, null);
+
+    private static void Run(ISILControlFlowGraph cfg, List<LocalVariable>? locals, TypeAnalysisContext? boolean)
     {
-        var defOf = BuildDefMap(cfg);
+        var defOf = MetadataResolver.GetSsaDefinitions(cfg);
+
+        // Keep the original definitions available throughout matching. For example, SETA can
+        // write !ZF to an intermediate SSA version and then consume it in the final AND.
+        var rewrites = new Dictionary<Instruction, (OpCode OpCode, IOperand Left, IOperand Right, bool FloatCarry)>();
+        foreach (var instruction in cfg.Instructions)
+        {
+            if (instruction.OpCode == OpCode.ConditionalJump && instruction.Operands[1] is LocalVariable branchCondition
+                && TryClassify(branchCondition, defOf, out var branchOp, out var branchLeft, out var branchRight, out var branchFloatCarry))
+                rewrites[defOf[branchCondition]] = (branchOp, branchLeft!, branchRight!, branchFloatCarry);
+            else if (instruction.Destination is LocalVariable dest
+                     && dest.Register.Name is not ("CF" or "ZF" or "SF" or "OF" or "PF")
+                     && TryClassify(dest, defOf, out var valueOp, out var valueLeft, out var valueRight, out var valueFloatCarry))
+                rewrites[instruction] = (valueOp, valueLeft!, valueRight!, valueFloatCarry);
+        }
 
         foreach (var block in cfg.Blocks)
+        for (var i = 0; i < block.Instructions.Count; i++)
         {
-            foreach (var instruction in block.Instructions)
-            {
-                if (instruction.OpCode == OpCode.ConditionalJump && instruction.Operands[1] is LocalVariable condition)
-                {
-                    if (!TryClassify(condition, defOf, out var relop, out var op0, out var op1))
-                        continue;
+            var instruction = block.Instructions[i];
+            if (!rewrites.TryGetValue(instruction, out var rewrite))
+                continue;
 
-                    // Rewrite the condition's defining instruction in place into a single comparison.
-                    // Its destination (the condition local the branch reads) is preserved.
-                    var definition = defOf[condition];
-                    definition.OpCode = relop;
-                    definition.SetOperands(definition.Operands[0], op0!, op1!);
-                }
-                else if (instruction.OpCode == OpCode.Move
-                         && instruction.Operands is [LocalVariable moveDest, LocalVariable { Register.Name: "ZF" } zfMove]
-                         && IsZeroFlag(zfMove, defOf, out var eqOp0, out var eqOp1))
+            var (opcode, left, right, floatCarry) = rewrite;
+            if (floatCarry)
+            {
+                // CIL lowers the existing >= opcode as !(a < b), which is true on
+                // unordered inputs. Use two ordered comparisons for JAE, then
+                // negate their union for JB (unordered-or-less).
+                var greater = NewFlagLocal("float_greater");
+                var equal = NewFlagLocal("float_equal");
+                block.Instructions.Insert(i++, new Instruction(instruction.Index, OpCode.CheckGreater, greater, left, right));
+                block.Instructions.Insert(i++, new Instruction(instruction.Index, OpCode.CheckEqual, equal, left, right));
+                if (opcode == OpCode.CheckLess)
                 {
-                    instruction.OpCode = OpCode.CheckEqual;
-                    instruction.SetOperands(moveDest, eqOp0!, eqOp1!);
+                    var orderedGe = NewFlagLocal("float_ordered_ge");
+                    block.Instructions.Insert(i++, new Instruction(instruction.Index, OpCode.Or, orderedGe, greater, equal)
+                        { ResultTypeHint = boolean });
+                    (opcode, left, right) = (OpCode.CheckEqual, orderedGe, new Immediate(0));
                 }
-                else if (instruction.OpCode == OpCode.CheckEqual
-                         && instruction.Operands is [LocalVariable cmpDest, LocalVariable { Register.Name: "ZF" } zfCmp, var zeroOp]
-                         && IsZeroConstant(zeroOp)
-                         && IsZeroFlag(zfCmp, defOf, out var neqOp0, out var neqOp1))
+                else
                 {
-                    instruction.OpCode = OpCode.CheckNotEqual;
-                    instruction.SetOperands(cmpDest, neqOp0!, neqOp1!);
+                    (opcode, left, right) = (OpCode.Or, greater, equal);
+                    instruction.ResultTypeHint = boolean;
                 }
             }
+
+            instruction.OpCode = opcode;
+            instruction.SetOperands(instruction.Operands[0], left, right);
+        }
+
+        LocalVariable NewFlagLocal(string name)
+        {
+            var local = new LocalVariable($"{name}_{locals?.Count ?? 0}", new Register(null, "TEMP"), boolean);
+            locals?.Add(local);
+            return local;
         }
     }
 
-    private static Dictionary<LocalVariable, Instruction> BuildDefMap(ISILControlFlowGraph cfg)
-    {
-        var defs = new Dictionary<LocalVariable, Instruction>();
-
-        foreach (var block in cfg.Blocks)
-            foreach (var instruction in block.Instructions)
-                if (instruction.Destination is LocalVariable destination)
-                    defs[destination] = instruction;
-
-        return defs;
-    }
-
     private static bool TryClassify(LocalVariable condition, Dictionary<LocalVariable, Instruction> defOf,
-        out OpCode relop, out IOperand? op0, out IOperand? op1)
+        out OpCode relop, out IOperand? op0, out IOperand? op1, out bool floatCarry)
     {
         relop = default;
-
-        // ZF on its own  =>  a == b   (je)
-        if (IsZeroFlag(condition, defOf, out op0, out op1)) { relop = OpCode.CheckEqual; return true; }
-        // SF on its own  =>  a < b    (js; exact for the common test-against-self case)
-        if (IsSignFlag(condition, defOf, out op0, out op1)) { relop = OpCode.CheckLess; return true; }
+        op0 = op1 = null;
+        floatCarry = false;
 
         var definition = Def(condition, defOf);
         if (definition == null)
             return false;
 
+        var root = definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] }
+            ? source : condition;
+        var inverted = false;
+        if (root.Register.Name is not ("CF" or "ZF" or "SF" or "OF" or "PF")
+            && TryGetInvertedInput(Def(root, defOf), out var input))
+        {
+            inverted = true;
+            root = input;
+        }
+
+        if (TryMatchCarryCondition(root, defOf, ref inverted, out var includesZero, out var isFloat, out op0, out op1))
+        {
+            // For floating point, CIL cgt is ordered, and !cgt includes unordered. The
+            // current IL emitter implements CheckLessOrEqual as !cgt. Carry alone
+            // needs ordered >= (or its negation) instead of the integer relop.
+            floatCarry = isFloat && !includesZero;
+
+            relop = (inverted, includesZero) switch
+            {
+                (false, false) => OpCode.CheckLess,
+                (false, true) => OpCode.CheckLessOrEqual,
+                (true, false) => OpCode.CheckGreaterOrEqual,
+                (true, true) => OpCode.CheckGreater,
+            };
+
+            if (!isFloat && IsZeroConstant(op1!))
+            {
+                if (includesZero)
+                    relop = inverted ? OpCode.CheckNotEqual : OpCode.CheckEqual;
+                else
+                {
+                    // Nothing is unsigned-less than zero. Use constant operands to retain
+                    // a Boolean result even before the constant-folder pass.
+                    op0 = op1;
+                    relop = inverted ? OpCode.CheckEqual : OpCode.CheckNotEqual;
+                }
+            }
+            else if (!isFloat && op1 is Immediate { Value: -1 })
+            {
+                // A sign-extended all-ones constant is the unsigned maximum.
+                if (includesZero)
+                {
+                    op0 = op1;
+                    relop = inverted ? OpCode.CheckNotEqual : OpCode.CheckEqual;
+                }
+                else
+                    relop = inverted ? OpCode.CheckEqual : OpCode.CheckNotEqual;
+            }
+
+            return true;
+        }
+
+        if (IsZeroFlag(root, defOf, out op0, out op1))
+        {
+            relop = inverted ? OpCode.CheckNotEqual : OpCode.CheckEqual;
+            return true;
+        }
+        if (IsSignFlag(root, defOf, out op0, out op1))
+        {
+            relop = inverted ? OpCode.CheckGreaterOrEqual : OpCode.CheckLess;
+            return true;
+        }
+        if (IsSignEqualsOverflow(root, defOf, out op0, out op1))
+        {
+            relop = inverted ^ (Def(root, defOf)!.OpCode == OpCode.CheckNotEqual)
+                ? OpCode.CheckLess : OpCode.CheckGreaterOrEqual;
+            return true;
+        }
+
         switch (definition.OpCode)
         {
-            case OpCode.Not:
-                var inner = AsLocal(definition.Operands[1]);
-                if (IsZeroFlag(inner, defOf, out op0, out op1)) { relop = OpCode.CheckNotEqual; return true; }          // !ZF        => !=  (jne)
-                if (IsSignFlag(inner, defOf, out op0, out op1)) { relop = OpCode.CheckGreaterOrEqual; return true; }    // !SF        => >=  (jns)
-                if (IsSignEqualsOverflow(inner, defOf, out op0, out op1)) { relop = OpCode.CheckLess; return true; }    // !(SF==OF)  => <   (jl/jb)
-                return false;
-
-            case OpCode.CheckEqual:
-                // SF == OF  =>  a >= b   (jge/jae)
-                if (IsSignFlag(AsLocal(definition.Operands[1]), defOf, out op0, out op1)) { relop = OpCode.CheckGreaterOrEqual; return true; }
-                return false;
-
             case OpCode.And:
-                // (SF==OF) && !ZF  =>  a > b   (jg/ja)
+                // (SF==OF) && !ZF  =>  a > b   (jg)
                 if (IsSignGreater(definition, defOf, out op0, out op1)) { relop = OpCode.CheckGreater; return true; }
                 return false;
 
             case OpCode.Or:
-                // !(SF==OF) || ZF  =>  a <= b   (jle/jbe)
+                // !(SF==OF) || ZF  =>  a <= b   (jle)
                 if (IsSignLessOrEqual(definition, defOf, out op0, out op1)) { relop = OpCode.CheckLessOrEqual; return true; }
                 return false;
 
@@ -119,12 +185,80 @@ public static class FlagConditionRecovery
         }
     }
 
+    private static bool TryGetInvertedInput(Instruction? instruction, out LocalVariable input)
+    {
+        input = instruction switch
+        {
+            { OpCode: OpCode.Not, Operands: [LocalVariable destination, LocalVariable inner] }
+                when destination.Register.Name.StartsWith("TEMP", System.StringComparison.Ordinal) => inner,
+            { OpCode: OpCode.CheckEqual, Operands: [_, LocalVariable inner, Immediate { Value: 0 }] } => inner,
+            _ => null!,
+        };
+        return input != null;
+    }
+
+    private static bool TryMatchCarryCondition(LocalVariable root, Dictionary<LocalVariable, Instruction> defOf,
+        ref bool inverted, out bool includesZero, out bool isFloat, out IOperand? left, out IOperand? right)
+    {
+        left = right = null;
+        includesZero = isFloat = false;
+        var carry = root;
+        LocalVariable? zero = null;
+        if (root.Register.Name != "CF")
+        {
+            if (Def(root, defOf) is not { OpCode: OpCode.Or or OpCode.And, Operands: [_, LocalVariable first, LocalVariable second] } combine)
+                return false;
+            if (combine.OpCode == OpCode.And)
+            {
+                if (!TryGetInvertedInput(Def(first, defOf), out first) || !TryGetInvertedInput(Def(second, defOf), out second))
+                    return false;
+                inverted = !inverted;
+            }
+
+            (carry, zero) = first.Register.Name == "CF" ? (first, second) : (second, first);
+            if (carry.Register.Name != "CF" || zero.Register.Name != "ZF")
+                return false;
+        }
+
+        var carryDef = Def(carry, defOf);
+        isFloat = TryMatchFloatFlag(carry, "FLOAT_COMPARE_LESS", OpCode.CheckLess, defOf, out left, out right, out var parity);
+        if (!isFloat)
+        {
+            if (carryDef is not { OpCode: OpCode.CheckLess, Operands: [_, var a, var b] })
+                return false;
+            (left, right) = (a, b);
+        }
+
+        if (zero == null)
+            return true;
+
+        includesZero = true;
+        return isFloat
+            ? TryMatchFloatFlag(zero, "FLOAT_COMPARE_EQUAL", OpCode.CheckEqual, defOf, out var zeroLeft, out var zeroRight, out var zeroParity)
+              && Equals(parity, zeroParity) && Equals(left, zeroLeft) && Equals(right, zeroRight)
+            : IsZeroFlagFor(zero, defOf, left, right);
+    }
+
+    private static bool TryMatchFloatFlag(LocalVariable? flag, string orderedRegister, OpCode comparison,
+        Dictionary<LocalVariable, Instruction> defOf, out IOperand? left, out IOperand? right, out IOperand? parity)
+    {
+        left = right = parity = null;
+        if (Def(flag, defOf) is not { OpCode: OpCode.Or, Operands: [_, LocalVariable ordered, LocalVariable { Register.Name: "PF" } pf] }
+            || ordered.Register.Name != orderedRegister
+            || Def(ordered, defOf) is not { Operands: [_, var a, var b] } orderedDef || orderedDef.OpCode != comparison
+            || Def(pf, defOf) is not { OpCode: OpCode.Or, Operands: [_, LocalVariable { Register.Name: "FLOAT_COMPARE_LEFT_NAN" }, LocalVariable { Register.Name: "FLOAT_COMPARE_RIGHT_NAN" }] })
+            return false;
+
+        (left, right, parity) = (a, b, pf);
+        return true;
+    }
+
     // ZF: local := CheckEqual(t, 0) where t := Subtract(a, b)
     private static bool IsZeroFlag(LocalVariable? local, Dictionary<LocalVariable, Instruction> defOf, out IOperand? op0, out IOperand? op1)
     {
         op0 = op1 = null;
         var def = Def(local, defOf);
-        if (def is not { OpCode: OpCode.CheckEqual } || !IsZeroConstant(def.Operands[2]))
+        if (local?.Register.Name != "ZF" || def is not { OpCode: OpCode.CheckEqual } || !IsZeroConstant(def.Operands[2]))
             return false;
         return IsSubtraction(AsLocal(def.Operands[1]), defOf, out op0, out op1);
     }
@@ -134,7 +268,7 @@ public static class FlagConditionRecovery
     {
         op0 = op1 = null;
         var def = Def(local, defOf);
-        if (def is not { OpCode: OpCode.CheckLess } || !IsZeroConstant(def.Operands[2]))
+        if (local?.Register.Name != "SF" || def is not { OpCode: OpCode.CheckLess } || !IsZeroConstant(def.Operands[2]))
             return false;
         return IsSubtraction(AsLocal(def.Operands[1]), defOf, out op0, out op1);
     }
@@ -156,9 +290,9 @@ public static class FlagConditionRecovery
     {
         op0 = op1 = null;
         var def = Def(local, defOf);
-        if (def is not { OpCode: OpCode.CheckEqual })
+        if (def is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, LocalVariable sf, LocalVariable { Register.Name: "OF" }] })
             return false;
-        return IsSignFlag(AsLocal(def.Operands[1]), defOf, out op0, out op1);
+        return IsSignFlag(sf, defOf, out op0, out op1);
     }
 
     // local := Not(CheckEqual(SF, OF))
@@ -166,17 +300,16 @@ public static class FlagConditionRecovery
     {
         op0 = op1 = null;
         var def = Def(local, defOf);
-        if (def is not { OpCode: OpCode.Not })
-            return false;
-        return IsSignEqualsOverflow(AsLocal(def.Operands[1]), defOf, out op0, out op1);
+        if (def is { OpCode: OpCode.CheckNotEqual })
+            return IsSignEqualsOverflow(local, defOf, out op0, out op1);
+        return TryGetInvertedInput(def, out var inner) && Def(inner, defOf)?.OpCode == OpCode.CheckEqual
+               && IsSignEqualsOverflow(inner, defOf, out op0, out op1);
     }
 
-    // local := Not(ZF)
-    private static bool IsNotZeroFlag(LocalVariable? local, Dictionary<LocalVariable, Instruction> defOf)
-    {
-        var def = Def(local, defOf);
-        return def is { OpCode: OpCode.Not } && IsZeroFlag(AsLocal(def.Operands[1]), defOf, out _, out _);
-    }
+    private static bool IsZeroFlagFor(LocalVariable? flag, Dictionary<LocalVariable, Instruction> defOf,
+        IOperand? left, IOperand? right) =>
+        IsZeroFlag(flag, defOf, out var zeroLeft, out var zeroRight)
+        && Equals(left, zeroLeft) && Equals(right, zeroRight);
 
     // And((SF==OF), !ZF), in either operand order
     private static bool IsSignGreater(Instruction and, Dictionary<LocalVariable, Instruction> defOf, out IOperand? op0, out IOperand? op1)
@@ -184,9 +317,11 @@ public static class FlagConditionRecovery
         var left = AsLocal(and.Operands[1]);
         var right = AsLocal(and.Operands[2]);
 
-        if (IsSignEqualsOverflow(left, defOf, out op0, out op1) && IsNotZeroFlag(right, defOf))
+        if (Def(left, defOf)?.OpCode == OpCode.CheckEqual && IsSignEqualsOverflow(left, defOf, out op0, out op1)
+            && TryGetInvertedInput(Def(right, defOf), out var rightFlag) && IsZeroFlagFor(rightFlag, defOf, op0, op1))
             return true;
-        if (IsSignEqualsOverflow(right, defOf, out op0, out op1) && IsNotZeroFlag(left, defOf))
+        if (Def(right, defOf)?.OpCode == OpCode.CheckEqual && IsSignEqualsOverflow(right, defOf, out op0, out op1)
+            && TryGetInvertedInput(Def(left, defOf), out var leftFlag) && IsZeroFlagFor(leftFlag, defOf, op0, op1))
             return true;
 
         op0 = op1 = null;
@@ -199,9 +334,9 @@ public static class FlagConditionRecovery
         var left = AsLocal(or.Operands[1]);
         var right = AsLocal(or.Operands[2]);
 
-        if (IsNotSignEqualsOverflow(left, defOf, out op0, out op1) && IsZeroFlag(right, defOf, out _, out _))
+        if (IsNotSignEqualsOverflow(left, defOf, out op0, out op1) && IsZeroFlagFor(right, defOf, op0, op1))
             return true;
-        if (IsNotSignEqualsOverflow(right, defOf, out op0, out op1) && IsZeroFlag(left, defOf, out _, out _))
+        if (IsNotSignEqualsOverflow(right, defOf, out op0, out op1) && IsZeroFlagFor(left, defOf, op0, op1))
             return true;
 
         op0 = op1 = null;
