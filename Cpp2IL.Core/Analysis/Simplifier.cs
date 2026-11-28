@@ -7,367 +7,236 @@ using Cpp2IL.Core.Model.Contexts;
 namespace Cpp2IL.Core.Analysis;
 
 /// <summary>
-/// Post-SSA copy/constant cleanup. The bulk of copy and constant propagation is done earlier, in SSA,
-/// by <see cref="SsaSimplifier"/>; this pass mops up the copies that <em>destroying</em> SSA leaves
-/// behind - each phi is lowered to a <c>Move</c> on every incoming edge, so the phi's result becomes a
-/// single local with one definition per predecessor.
-///
-/// Those multiple definitions mean a value is no longer single-assignment: at the join the definitions
-/// merge, and which one reaches a use is path-dependent. So unlike <see cref="SsaSimplifier"/>, this
-/// pass cannot blindly forward a definition - it walks the CFG and refuses to carry a multiply-defined
-/// local's value across the join its other definitions merge at (where the phi used to be).
+/// Post-SSA copy and constant cleanup. After phi lowering, a local can have several definitions,
+/// so a copy is forwarded only along paths where both the destination and its source remain valid.
 /// </summary>
 public static class Simplifier
 {
     public static void Simplify(MethodAnalysisContext method)
     {
-        new SimplifierContext(method).Process();
+        var context = new SimplifierContext(method);
+        context.Process();
     }
 
     private readonly ref struct SimplifierContext(MethodAnalysisContext method)
     {
-        private readonly Dictionary<Block, Dictionary<Instruction, OperandList>> _sourceCache = [];
-        private readonly MethodAnalysisContext _method = method;
         private readonly ISILControlFlowGraph _graph = method.ControlFlowGraph!;
+        private readonly MethodAnalysisContext _method = method;
 
         public void Process()
         {
-            PopulateSourceCache();
-
-            InlineLocals();
-
-            // Repeat until no change
-            while (InlineConstantsSinglePass()) ;
-
-            // More locals can now be inlined
-            InlineLocals();
+            InlineMoves(localsOnly: true);
+            while (InlineMoves(localsOnly: false)) ;
+            InlineMoves(localsOnly: true);
 
             _graph.RemoveNops();
             _graph.RemoveEmptyBlocks();
         }
 
-        private void PopulateSourceCache()
-        {
-            #if NET5_0_OR_GREATER
-            _sourceCache.EnsureCapacity(_graph.Blocks.Count);
-            #endif
-
-            foreach (var block in _graph.Blocks)
-            {
-                var sourceCache = new Dictionary<Instruction, OperandList>(block.Instructions.Count);
-                foreach (var instruction in block.Instructions)
-                {
-                    sourceCache[instruction] = instruction.Sources;
-                }
-
-                _sourceCache[block] = sourceCache;
-            }
-        }
-
-        private void UpdateSourceCache(Block block, Instruction instruction)
-        {
-            _sourceCache[block][instruction] = instruction.Operands;
-        }
-
-        private bool InlineConstantsSinglePass()
+        private bool InlineMoves(bool localsOnly)
         {
             var changed = false;
             var definitionCounts = CountDefinitions();
-
-            var visited = new HashSet<Block>();
-            var queue = new Queue<Block>(_graph.Blocks.Count);
-
-#if NET5_0_OR_GREATER
-            visited.EnsureCapacity(_graph.Blocks.Count);
-#endif
-
+            var visited = new HashSet<Block> { _graph.EntryBlock };
+            var queue = new Queue<Block>();
             queue.Enqueue(_graph.EntryBlock);
-            visited.Add(_graph.EntryBlock);
 
             while (queue.Count > 0)
             {
                 var block = queue.Dequeue();
-
                 for (var i = 0; i < block.Instructions.Count; i++)
                 {
                     var instruction = block.Instructions[i];
+                    if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable local, var replacement] })
+                        continue;
 
-                    // If it's move and it moves something to local, replace and remove it
-                    if (instruction.OpCode == OpCode.Move && instruction.Operands[0] is LocalVariable local)
+                    if (localsOnly)
                     {
-                        if (IsLocalUsedAfterInstruction(block, i + 1, local, out var usedByMemory))
-                        {
-                            // This can't be inlined into memory operand
-                            if (usedByMemory) continue;
-
-                            // A local with several definitions is not in SSA form, so its value at a join
-                            // depends on the path taken; don't carry this definition across that join.
-                            var stopAtJoins = definitionCounts.TryGetValue(local, out var defs) && defs > 1;
-
-                            // Replace local
-                            ReplaceLocalsUntilReassignment(block, i + 1, local, instruction.Operands[1], stopAtJoins);
-
-                            // Only drop the defining move once the local has no remaining uses; if the
-                            // replacement stopped at a join, the local is still live past it so the move stays.
-                            if (IsLocalUsedAfterInstruction(block, i + 1, local, out _))
-                                continue;
-
-                            // Change that move to nop
-                            instruction.OpCode = OpCode.Nop;
-                            instruction.SetOperands();
-                            UpdateSourceCache(block, instruction);
-
-                            changed = true;
-                        }
+                        if (replacement is not LocalVariable)
+                            continue;
                     }
+                    else if (!IsLocalUsedAfterInstruction(block, i + 1, local, out var usedByAddress) || usedByAddress)
+                    {
+                        continue;
+                    }
+
+                    ReplaceLocalsUntilReassignment(block, i + 1, local, replacement, definitionCounts);
+                    if (IsLocalUsedAfterInstruction(block, i + 1, local, out _))
+                        continue;
+
+                    if (localsOnly && definitionCounts[local.Register] == 1 && !_method.ParameterLocals.Contains(local))
+                        _method.Locals.Remove(local);
+
+                    instruction.OpCode = OpCode.Nop;
+                    instruction.SetOperands();
+                    changed = true;
                 }
 
                 foreach (var successor in block.Successors)
-                {
                     if (visited.Add(successor))
                         queue.Enqueue(successor);
-                }
             }
 
             return changed;
         }
 
-        private void InlineLocals()
+        private Dictionary<Register, int> CountDefinitions()
         {
-            var definitionCounts = CountDefinitions();
-
-            var visited = new HashSet<Block>();
-            var queue = new Queue<Block>(_method.ControlFlowGraph!.Blocks.Count);
-
-#if NET5_0_OR_GREATER
-            visited.EnsureCapacity(_graph.Blocks.Count);
-#endif
-
-            queue.Enqueue(_graph.EntryBlock);
-            visited.Add(_graph.EntryBlock);
-
-            while (queue.Count > 0)
-            {
-                var block = queue.Dequeue();
-
-                for (var i = 0; i < block.Instructions.Count; i++)
-                {
-                    var instruction = block.Instructions[i];
-
-                    // If it's move and it moves local to local, replace and remove it
-                    if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable local, LocalVariable source] })
-                    {
-                        // A local with several definitions is not in SSA form, so its value at a join
-                        // depends on the path taken; don't carry this definition across that join.
-                        var stopAtJoins = definitionCounts.TryGetValue(local, out var defs) && defs > 1;
-
-                        // Replace local with source
-                        ReplaceLocalsUntilReassignment(block, i + 1, local, source, stopAtJoins);
-
-                        // If the replacement stopped at a join merging another definition, the local is
-                        // still live there - keep its defining move rather than dropping the value on this path.
-                        if (IsLocalUsedAfterInstruction(block, i + 1, local, out _))
-                            continue;
-
-                        if (!_method.ParameterLocals.Contains(local))
-                            _method.Locals.Remove(local);
-
-                        // Change that move to nop
-                        instruction.OpCode = OpCode.Nop;
-                        instruction.SetOperands();
-                        UpdateSourceCache(block, instruction);
-                    }
-                }
-
-                foreach (var successor in block.Successors)
-                {
-                    if (visited.Add(successor))
-                        queue.Enqueue(successor);
-                }
-            }
-        }
-
-        // Counts how many instructions define each local. A local with more than one definition is not in
-        // SSA form: at a control-flow join its value depends on which predecessor was taken, so none of its
-        // definitions may be propagated across that join - a phi would be needed there instead.
-        private Dictionary<LocalVariable, int> CountDefinitions()
-        {
-            var counts = new Dictionary<LocalVariable, int>();
-
+            var counts = new Dictionary<Register, int>();
             foreach (var instruction in _graph.Blocks.SelectMany(block => block.Instructions))
             {
                 if (instruction.Destination is LocalVariable local)
-                    counts[local] = counts.TryGetValue(local, out var count) ? count + 1 : 1;
+                    Count(local.Register);
+                if (instruction.ImplicitDefinition is { } implicitDefinition)
+                    Count(implicitDefinition);
             }
 
             return counts;
+
+            void Count(Register register) =>
+                counts[register] = counts.TryGetValue(register, out var count) ? count + 1 : 1;
         }
 
-        private void ReplaceLocalsUntilReassignment(Block startBlock, int startIndex, LocalVariable local,
-            IOperand replacement, bool stopAtJoins)
+        private static void ReplaceLocalsUntilReassignment(Block startBlock, int startIndex, LocalVariable local,
+            IOperand replacement, Dictionary<Register, int> definitionCounts)
         {
-            var visited = new HashSet<Block>();
-            var remaining = new Stack<(Block, int)>(_graph.Blocks.Count);
+            var dependencies = ReferencedLocals(replacement).ToHashSet();
+            dependencies.Add(local);
+            var registers = dependencies.Select(dependency => dependency.Register).ToHashSet();
+            var stopAtJoins = registers.Any(register => definitionCounts.TryGetValue(register, out var count) && count > 1);
 
-#if NET5_0_OR_GREATER
-            visited.EnsureCapacity(_graph.Blocks.Count);
-#endif
-
-            visited.Add(startBlock);
+            var visited = new HashSet<Block> { startBlock };
+            var availableAfter = new HashSet<Block>();
+            var remaining = new Stack<(Block, int)>();
             remaining.Push((startBlock, startIndex));
 
             while (remaining.Count > 0)
             {
                 var (currentBlock, index) = remaining.Pop();
-
-                // Process instructions starting at the given index
+                var reassigned = false;
                 for (var i = index; i < currentBlock.Instructions.Count; i++)
                 {
                     var instruction = currentBlock.Instructions[i];
+                    var destination = instruction.Destination as LocalVariable;
+                    var destinationIndex = LocalDestinationIndex(instruction, destination);
+                    for (var j = 0; j < instruction.Operands.Count; j++)
+                    {
+                        if (j != destinationIndex && ReplaceOperand(instruction.Operands[j], local, replacement) is { } rewritten)
+                            instruction.SetOperand(j, rewritten);
+                    }
 
-                    // Stop on this branch when reassigned
-                    if (instruction.Destination is LocalVariable destLocal && destLocal == local)
-                        return;
+                    // Stores evaluate their sources, including their addresses, before the write.
+                    if ((destination != null && dependencies.Contains(destination))
+                        || (instruction.ImplicitDefinition is { } implicitDefinition && registers.Contains(implicitDefinition)))
+                    {
+                        reassigned = true;
+                        break;
+                    }
+                }
 
-                    // Replace operands
+                if (reassigned)
+                    continue;
+
+                availableAfter.Add(currentBlock);
+                foreach (var successor in currentBlock.Successors)
+                {
+                    // Even a single definition may be on another arm. The copy must reach every
+                    // predecessor before we rewrite a join.
+                    if (successor.Predecessors.Count > 1
+                        && (stopAtJoins || !successor.Predecessors.All(availableAfter.Contains)))
+                        continue;
+                    if (visited.Add(successor))
+                        remaining.Push((successor, 0));
+                }
+            }
+        }
+
+        private static bool IsLocalUsedAfterInstruction(Block startBlock, int startIndex, LocalVariable local, out bool usedByAddress)
+        {
+            usedByAddress = false;
+            var visited = new HashSet<Block>();
+            var remaining = new Stack<(Block, int)>();
+            // Re-entering the start block via a backedge can reach uses before the copy.
+            remaining.Push((startBlock, startIndex));
+
+            while (remaining.Count > 0)
+            {
+                var (block, index) = remaining.Pop();
+                var reassigned = false;
+                for (var i = index; i < block.Instructions.Count; i++)
+                {
+                    var instruction = block.Instructions[i];
+                    var destination = instruction.Destination as LocalVariable;
+                    var destinationIndex = LocalDestinationIndex(instruction, destination);
                     for (var j = 0; j < instruction.Operands.Count; j++)
                     {
                         var operand = instruction.Operands[j];
-
-                        if (operand is LocalVariable usedLocal && usedLocal == local)
+                        if (j != destinationIndex && ReferencedLocals(operand).Contains(local))
                         {
-                            instruction.SetOperand(j, replacement);
-                            UpdateSourceCache(currentBlock, instruction);
+                            usedByAddress = operand is not LocalVariable;
+                            return true;
                         }
+                    }
 
-                        // A memory operand's base/index holds an address, so only a local replacement may
-                        // be substituted there (copy propagation). A constant/value replacement is left in
-                        // place - the caller sees the local is still used and keeps its defining move.
-                        else if (operand is MemoryOperand memory && replacement is LocalVariable)
-                        {
-                            if (memory.Base is LocalVariable baseLocal && baseLocal == local)
-                                memory.Base = replacement;
-
-                            if (memory.Index is LocalVariable indexLocal && indexLocal == local)
-                                memory.Index = replacement;
-
-                            instruction.SetOperand(j, memory);
-                            UpdateSourceCache(currentBlock, instruction);
-                        }
-
-                        // The object a field is accessed on is an address just like a memory base.
-                        else if (operand is FieldReference field && replacement is LocalVariable fieldReplacement &&
-                                 field.Local == local)
-                        {
-                            field.Local = fieldReplacement;
-                        }
+                    if (destination == local || instruction.ImplicitDefinition == local.Register)
+                    {
+                        reassigned = true;
+                        break;
                     }
                 }
 
-                // Process successors
-                foreach (var successor in currentBlock.Successors)
-                {
-                    // A join merges this local's other definitions, so for a non-SSA (multiply-defined)
-                    // local the replacement must not flow past it - the value there is path-dependent.
-                    if (stopAtJoins && successor.Predecessors.Count > 1)
-                        continue;
+                if (reassigned)
+                    continue;
 
+                foreach (var successor in block.Successors)
                     if (visited.Add(successor))
                         remaining.Push((successor, 0));
-                }
-            }
-        }
-
-        private bool IsLocalUsedAfterInstruction(Block startBlock, int startIndex, LocalVariable local, out bool usedByMemory)
-        {
-            var visited = new HashSet<Block>();
-            var remaining = new Stack<(Block, int)>(_graph.Blocks.Count);
-
-#if NET5_0_OR_GREATER
-            visited.EnsureCapacity(_graph.Blocks.Count);
-#endif
-
-            visited.Add(startBlock);
-            remaining.Push((startBlock, startIndex));
-
-            usedByMemory = false;
-
-            while (remaining.Count > 0)
-            {
-                var (currentBlock, index) = remaining.Pop();
-
-                var blockSources = _sourceCache[currentBlock];
-
-                // Process instructions
-                for (var i = index; i < currentBlock.Instructions.Count; i++)
-                {
-                    var instruction = currentBlock.Instructions[i];
-                    var sources = blockSources[instruction];
-
-                    // Direct usage check
-                    if (sources.Contains(local))
-                        return true;
-
-                    // A field access reads the object it is on, whether the field is being read or written,
-                    // so the destination has to be considered too - a store is not in Sources.
-                    foreach (var operand in instruction.Operands)
-                    {
-                        if (operand is FieldReference field && field.Local == local)
-                        {
-                            usedByMemory = true;
-                            return true;
-                        }
-
-                        // Likewise, an array element or length reads the array, and taking a slot's address reads it
-                        // however the callee uses it - none of which are in Sources when they sit in a destination position.
-                        if (operand is ArrayAccess array && (array.Array == local || array.Index == local as IOperand))
-                        {
-                            usedByMemory = true;
-                            return true;
-                        }
-
-                        if (operand is ArrayLength length && length.Array == local)
-                        {
-                            usedByMemory = true;
-                            return true;
-                        }
-
-                        if (operand is AddressOf { Target: LocalVariable addressed } && addressed == local)
-                        {
-                            usedByMemory = true;
-                            return true;
-                        }
-                    }
-
-                    // Used in memory operand
-                    foreach (var source in sources)
-                    {
-                        if (source is MemoryOperand memory)
-                        {
-                            if (memory.Base is LocalVariable memLocal && memLocal == local)
-                            {
-                                usedByMemory = true;
-                                return true;
-                            }
-
-                            if (memory.Index is LocalVariable memLocal2 && memLocal2 == local)
-                            {
-                                usedByMemory = true;
-                                return true;
-                            }
-                        }
-                    }
-                }
-
-                // Process successors
-                foreach (var successor in currentBlock.Successors)
-                {
-                    if (visited.Add(successor))
-                        remaining.Push((successor, 0));
-                }
             }
 
             return false;
+        }
+
+        private static int LocalDestinationIndex(Instruction instruction, LocalVariable? destination)
+        {
+            if (destination == null)
+                return -1;
+            return instruction.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0;
+        }
+
+        private static IEnumerable<LocalVariable> ReferencedLocals(IOperand? operand) => operand switch
+        {
+            LocalVariable local => [local],
+            MemoryOperand memory => ReferencedLocals(memory.Base).Concat(ReferencedLocals(memory.Index)),
+            FieldReference field => [field.Local],
+            ArrayAccess array => ReferencedLocals(array.Index).Prepend(array.Array),
+            ArrayLength length => [length.Array],
+            AddressOf address => ReferencedLocals(address.Target),
+            _ => []
+        };
+
+        // Compound operands may be shared, so build a new operand instead of mutating it.
+        private static IOperand? ReplaceOperand(IOperand operand, LocalVariable local, IOperand replacement)
+        {
+            if (ReferenceEquals(operand, local))
+                return replacement;
+            if (replacement is not LocalVariable source)
+                return null;
+
+            return operand switch
+            {
+                MemoryOperand memory when ReferenceEquals(memory.Base, local) || ReferenceEquals(memory.Index, local)
+                    => new MemoryOperand(ReferenceEquals(memory.Base, local) ? source : memory.Base,
+                        ReferenceEquals(memory.Index, local) ? source : memory.Index, memory.Addend, memory.Scale),
+                FieldReference field when field.Local == local => new FieldReference(field.Field, source, field.Offset),
+                ArrayAccess array when array.Array == local || ReferenceEquals(array.Index, local)
+                    => new ArrayAccess(array.Array == local ? source : array.Array,
+                        ReferenceEquals(array.Index, local) ? source : array.Index),
+                ArrayLength length when length.Array == local => new ArrayLength(source),
+                // &local refers to the storage itself; only a computed address can be rewritten.
+                AddressOf { Target: not LocalVariable } address when ReplaceOperand(address.Target, local, source) is { } target
+                    => new AddressOf(target),
+                _ => null
+            };
         }
     }
 }

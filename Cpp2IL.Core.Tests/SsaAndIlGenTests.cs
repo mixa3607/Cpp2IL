@@ -66,11 +66,11 @@ public class SsaAndIlGenTests
         var type = App.SystemTypes.SystemInt32Type;
         var a = new LocalVariable("a", new Register(null, "a"), type);
         var b = new LocalVariable("b", new Register(null, "b"), type);
-        var ret = new Instruction(1, OpCode.Return);
-        var jump = new Instruction(0, OpCode.Jump, ret);
-        var method = MakeMethod(App.SystemTypes.SystemVoidType, [jump, ret], a, b);
+        var observe = new Instruction(1, OpCode.CallVoid, new StringLiteral("Observe"), a, b);
+        var jump = new Instruction(0, OpCode.Jump, observe);
+        var method = MakeMethod(App.SystemTypes.SystemVoidType, [jump, observe, new Instruction(2, OpCode.Return)], a, b);
         var cfg = method.ControlFlowGraph!;
-        var join = cfg.FindBlockByInstruction(ret)!;
+        var join = cfg.FindBlockByInstruction(observe)!;
         join.Instructions.InsertRange(0,
         [
             new Instruction(-1, OpCode.Phi, b, cycle ? a : Imm(3)),
@@ -79,23 +79,124 @@ public class SsaAndIlGenTests
 
         SsaForm.Remove(method);
 
-        var values = new Dictionary<LocalVariable, long> { [a] = 1, [b] = 2 };
-        var predecessor = cfg.FindBlockByInstruction(jump)!;
-        foreach (var move in predecessor.Instructions.TakeWhile(instruction => instruction != jump))
-        {
-            Assert.That(move.OpCode, Is.EqualTo(OpCode.Move));
-            values[(LocalVariable)move.Operands[0]] = move.Operands[1] is Immediate constant
-                ? constant.Value : values[(LocalVariable)move.Operands[1]];
-        }
-
-        Assert.That(values[a], Is.EqualTo(2));
-        Assert.That(values[b], Is.EqualTo(cycle ? 1 : 3));
         if (cycle)
         {
             var temporary = method.Locals.Single(local => local != a && local != b);
             Assert.That(temporary.Type, Is.SameAs(type));
             Assert.That(temporary.Register.Number, Is.Not.EqualTo(a.Register.Number).And.Not.EqualTo(b.Register.Number));
         }
+
+        AssertObservedValues();
+        CopyCoalescer.Run(method);
+        Simplifier.Simplify(method);
+        AssertObservedValues();
+
+        void AssertObservedValues()
+        {
+            var values = new Dictionary<LocalVariable, long> { [a] = 1, [b] = 2 };
+            long Read(IOperand operand) => operand is Immediate constant
+                ? constant.Value : values[(LocalVariable)operand];
+
+            foreach (var move in cfg.Instructions.TakeWhile(instruction => instruction != observe))
+                if (move.OpCode == OpCode.Move)
+                    values[(LocalVariable)move.Operands[0]] = Read(move.Operands[1]);
+
+            Assert.That(Read(observe.Operands[1]), Is.EqualTo(2));
+            Assert.That(Read(observe.Operands[2]), Is.EqualTo(cycle ? 1 : 3));
+        }
+    }
+
+    [Test]
+    public void SimplifierRewritesReadsBeforeReassignmentAndContinuesAlongSibling()
+    {
+        var source = new LocalVariable("source", new Register(null, "source"));
+        var snapshot = new LocalVariable("snapshot", new Register(null, "snapshot"));
+        var change = new Instruction(4, OpCode.Add, snapshot, snapshot, Imm(1));
+        var siblingUse = new Instruction(2, OpCode.Return, snapshot);
+        var useAfterChange = new Instruction(5, OpCode.Return, snapshot);
+        var method = MakeMethod(App.SystemTypes.SystemInt32Type,
+        [
+            new Instruction(0, OpCode.Move, snapshot, source),
+            new Instruction(1, OpCode.ConditionalJump, change, Imm(0)),
+            siblingUse,
+            change,
+            useAfterChange
+        ], source, snapshot);
+
+        Simplifier.Simplify(method);
+
+        Assert.That(change.Operands[0], Is.SameAs(snapshot));
+        Assert.That(change.Operands[1], Is.SameAs(source));
+        Assert.That(siblingUse.Operands[0], Is.SameAs(source));
+        Assert.That(useAfterChange.Operands[0], Is.SameAs(snapshot));
+    }
+
+    [TestCase(0)]
+    [TestCase(1)]
+    [TestCase(2)]
+    public void SimplifierForwardsThroughAJoinOnlyWhenTheSourceReachesBothEdges(int sourceDefinitions)
+    {
+        var source = new LocalVariable("source", new Register(null, "source"));
+        var snapshot = new LocalVariable("snapshot", new Register(null, "snapshot"));
+        var copy = new Instruction(1, OpCode.Move, snapshot, source);
+        var join = new Instruction(5, OpCode.Return, snapshot);
+        var taken = sourceDefinitions == 0
+            ? new Instruction(4, OpCode.Jump, join)
+            : new Instruction(4, OpCode.Add, source, source, Imm(1));
+        var method = MakeMethod(App.SystemTypes.SystemInt32Type,
+        [
+            ..sourceDefinitions == 2 ? new[] { new Instruction(0, OpCode.Add, source, source, Imm(2)) } : [],
+            copy,
+            new Instruction(2, OpCode.ConditionalJump, taken, Imm(0)),
+            new Instruction(3, OpCode.Jump, join),
+            taken,
+            join
+        ], source, snapshot);
+
+        Simplifier.Simplify(method);
+
+        Assert.That(copy.OpCode, Is.EqualTo(sourceDefinitions == 0 ? OpCode.Nop : OpCode.Move));
+        Assert.That(join.Operands[0], Is.SameAs(sourceDefinitions == 0 ? source : snapshot));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void SimplifierKeepsValuesReadThroughAddressesBeforeClobber(bool implicitDefinition)
+    {
+        var array = new LocalVariable("array", new Register(null, "array"));
+        var index = new LocalVariable("index", new Register(null, "index"));
+        var snapshot = new LocalVariable("snapshot", new Register(null, "snapshot"));
+        var copy = new Instruction(0, OpCode.Move, snapshot, new AddressOf(new ArrayAccess(array, index)));
+        var clobber = implicitDefinition
+            ? new Instruction(1, OpCode.CallVoid, new StringLiteral("Clobber")) { ImplicitDefinition = index.Register }
+            : new Instruction(1, OpCode.Add, index, index, Imm(1));
+        var use = new Instruction(2, OpCode.Return, snapshot);
+        var method = MakeMethod(App.SystemTypes.SystemInt32Type, [copy, clobber, use], array, index, snapshot);
+
+        Simplifier.Simplify(method);
+
+        Assert.That(copy.OpCode, Is.EqualTo(OpCode.Move));
+        Assert.That(use.Operands[0], Is.SameAs(snapshot));
+    }
+
+    [Test]
+    public void SimplifierRewritesStoreAddressWithoutChangingAddressOfStorage()
+    {
+        var source = new LocalVariable("source", new Register(null, "source"));
+        var snapshot = new LocalVariable("snapshot", new Register(null, "snapshot"));
+        var copy = new Instruction(0, OpCode.Move, snapshot, source);
+        var store = new Instruction(1, OpCode.Move, new MemoryOperand(snapshot, snapshot, scale: 1), Imm(42));
+        var takeAddress = new Instruction(2, OpCode.CallVoid, new StringLiteral("TakeAddress"), new AddressOf(snapshot));
+        var method = MakeMethod(App.SystemTypes.SystemVoidType, [copy, store, takeAddress, new Instruction(3, OpCode.Return)],
+            source, snapshot);
+
+        Simplifier.Simplify(method);
+
+        var memory = (MemoryOperand)store.Operands[0];
+        Assert.That(memory.Base, Is.SameAs(source));
+        Assert.That(memory.Index, Is.SameAs(source));
+        Assert.That(((AddressOf)takeAddress.Operands[1]).Target, Is.SameAs(snapshot));
+        Assert.That(copy.OpCode, Is.EqualTo(OpCode.Move));
     }
 
     [TestCase(false)]
