@@ -110,44 +110,56 @@ public static class X86Utils
 
         var span = rawBinary.Slice((int)rawAddr, (int)(lastPos - rawAddr + 1));
 
-        if (TryFindJumpTableStart(span, ptr, virtStartNextFunc, out var startIndex, out var jumpTableElements))
+        var textVa = binary.GetVirtualAddressOfPrimaryExecutableSection();
+        var imageBase = textVa - binary.GetRva(textVa);
+        if (TryFindJumpTableStart(span, ptr, virtStartNextFunc, imageBase, out var startIndex, out var jumpTableElements))
         {
-            // TODO: Figure out what to do with jumpTableElements, how do we handle returning it from this function?
-            // we might need to return the address it was found at in TryFindJumpTableStart function too
-            // Should clean up the way we handle the bytes array too
-            /*
-            foreach (var element in jumpTableElements)
-                //Logger.InfoNewline($"Jump table element: 0x{element:x8}.");
-            */
             return new BinarySlice(binary, (int)rawAddr, startIndex);
         }
 
         return new BinarySlice(binary, (int)rawAddr, span.Length);
     }
 
-    private static bool TryFindJumpTableStart(ReadOnlySpan<byte> methodBytes, ulong methodPtr, ulong nextMethodPtr, out int startIndex, out List<ulong> jumpTableElements)
+    private static bool TryFindJumpTableStart(ReadOnlySpan<byte> methodBytes, ulong methodPtr, ulong nextMethodPtr, ulong imageBase, out int startIndex, out List<ulong> jumpTableElements)
     {
-        bool foundTable = false;
         startIndex = 0;
         jumpTableElements = [];
-        for (int i = (int)(methodPtr % 4); i < methodBytes.Length; i += 4)
-        {
-            var result = (ulong)methodBytes.ReadUInt(i);
-            var possibleJumpAddress = result + 0x180000000; // image base
-            if (possibleJumpAddress > methodPtr && possibleJumpAddress < nextMethodPtr)
-            {
-                // Sound the alarms, we've more than likely ran into a jump table  
-                if (!foundTable)
-                {
-                    startIndex = i;
-                    foundTable = true;
-                }
 
-                jumpTableElements.Add(result);
+        var align = (int)(methodPtr % 4);
+        for (var i = align; i + 4 <= methodBytes.Length; i += 4)
+        {
+            var runStart = i;
+            var run = new List<ulong>();
+            var pos = i;
+            while (pos + 4 <= methodBytes.Length)
+            {
+                var rva = (ulong)methodBytes.ReadUInt(pos);
+                var possibleJumpAddress = rva + imageBase;
+                if (possibleJumpAddress > methodPtr && possibleJumpAddress < nextMethodPtr)
+                {
+                    run.Add(rva);
+                    pos += 4;
+                }
+                else
+                {
+                    break;
+                }
             }
+
+            // Require >= 3 consecutive in-method RVAs, or >= 2 right at the end of the function slice,
+            // so a single RIP-relative displacement or constant inside code never truncates the body.
+            if (run.Count >= 3 || (run.Count >= 2 && pos >= methodBytes.Length - 3))
+            {
+                startIndex = runStart;
+                jumpTableElements = run;
+                return true;
+            }
+
+            if (run.Count > 0)
+                i = pos - 4;
         }
 
-        return foundTable;
+        return false;
     }
 
     public static InstructionList GetMethodBodyAtVirtAddressNew(ulong addr, bool peek, ApplicationAnalysisContext appContext, int peekLength = DefaultPeekLength) => GetMethodBodyAtVirtAddressNew(addr, peek, appContext, out _, peekLength);
