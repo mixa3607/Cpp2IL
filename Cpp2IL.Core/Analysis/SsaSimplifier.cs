@@ -39,8 +39,8 @@ public static class SsaSimplifier
             foreach (var instruction in block.Instructions)
                 ReplaceUses(instruction, resolved);
 
-        // A forwarded local is dead now - unless a use could not take its value (a constant cannot be
-        // a memory base/index, so such a use keeps the original local). Drop the defining Move only
+        // A forwarded local is dead now unless a use still needs its storage or requires a local
+        // operand and could not take its value. Drop the defining Move only
         // once the local truly has no reads left; the leftover nops are cleared by SsaForm.Remove.
         var reads = CollectReadLocals(cfg);
         foreach (var block in cfg.Blocks)
@@ -97,12 +97,37 @@ public static class SsaSimplifier
                 case FieldReference { Local: { } fieldLocal } field when resolved.TryGetValue(fieldLocal, out var fieldValue) && fieldValue is LocalVariable fieldReplacement:
                     field.Local = fieldReplacement;
                     break;
+
+                case ArrayAccess access:
+                    ForwardArrayAccess(access, resolved);
+                    break;
+
+                case AddressOf { Target: ArrayAccess addressedElement }:
+                    ForwardArrayAccess(addressedElement, resolved);
+                    break;
+
+                case ArrayLength length when resolved.TryGetValue(length.Array, out var lengthValue) && lengthValue is LocalVariable lengthReplacement:
+                    length.Array = lengthReplacement;
+                    break;
+
+                // An addressed local is a storage location. Forwarding its value would redirect
+                // writes through a ref/out argument to a different location.
+                case AddressOf { Target: LocalVariable }:
+                    break;
             }
         }
     }
 
+    private static void ForwardArrayAccess(ArrayAccess access, Dictionary<LocalVariable, IOperand> resolved)
+    {
+        if (resolved.TryGetValue(access.Array, out var arrayValue) && arrayValue is LocalVariable arrayReplacement)
+            access.Array = arrayReplacement;
+        if (access.Index is LocalVariable index && resolved.TryGetValue(index, out var indexReplacement))
+            access.Index = indexReplacement;
+    }
+
     // Every local read by some instruction. The single write position (a plain local destination) is
-    // excluded; memory and field operands always contribute their address/object locals as reads.
+    // excluded; composite operands still contribute the locals needed to access their storage.
     private static HashSet<LocalVariable> CollectReadLocals(ISILControlFlowGraph cfg)
     {
         var reads = new HashSet<LocalVariable>();
@@ -128,6 +153,18 @@ public static class SsaSimplifier
                         case FieldReference field when field.Local is { } fieldLocal:
                             reads.Add(fieldLocal);
                             break;
+                        case AddressOf { Target: LocalVariable addressed }:
+                            reads.Add(addressed);
+                            break;
+                        case ArrayAccess access:
+                            AddArrayAccessReads(access, reads);
+                            break;
+                        case AddressOf { Target: ArrayAccess addressedElement }:
+                            AddArrayAccessReads(addressedElement, reads);
+                            break;
+                        case ArrayLength length:
+                            reads.Add(length.Array);
+                            break;
                     }
                 }
             }
@@ -135,14 +172,19 @@ public static class SsaSimplifier
         return reads;
     }
 
-    // Pure values that are safe to duplicate across uses: other locals (copies) and constants. Memory
-    // and field loads are excluded so a load is never re-executed; they are handled post-SSA instead.
+    private static void AddArrayAccessReads(ArrayAccess access, HashSet<LocalVariable> reads)
+    {
+        reads.Add(access.Array);
+        if (access.Index is LocalVariable index)
+            reads.Add(index);
+    }
+
+    // Storage reads are excluded so a load is never re-executed or moved past a write.
     private static bool IsForwardable(IOperand value) =>
         value switch
         {
             LocalVariable => true,
-            MemoryOperand => false,
-            FieldReference => false,
+            MemoryOperand or FieldReference or ArrayAccess or ArrayLength => false,
             _ => true
         };
 }

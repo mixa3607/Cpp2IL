@@ -119,6 +119,56 @@ public class StackAndAbiTests
     }
 
     [Test]
+    public void SsaSimplifierKeepsTheStoreAndIdentityOfAnAddressedLocal()
+    {
+        var source = new LocalVariable("value", Reg("xmm0"));
+        var slot = new LocalVariable("slot", Reg("stack_10"));
+        var store = new Instruction(0, OpCode.Move, slot, source);
+        var call = new Instruction(1, OpCode.CallVoid, Imm(0x1000), new AddressOf(slot));
+        var graph = new ISILControlFlowGraph([store, call, new(2, OpCode.Return)]);
+
+        SsaSimplifier.Run(graph, [source]);
+
+        Assert.That(store.OpCode, Is.EqualTo(OpCode.Move));
+        Assert.That(((AddressOf)call.Operands[1]).Target, Is.SameAs(slot));
+    }
+
+    [Test]
+    public void SsaSimplifierForwardsArrayCopiesAndKeepsRequiredArrayLocals()
+    {
+        var source = new LocalVariable("array", Reg("rcx"));
+        var copy = new LocalVariable("copy", Reg("rdx"));
+        var index = new LocalVariable("index", Reg("r8"));
+        var nullArray = new LocalVariable("nullArray", Reg("r9"));
+        var indexValue = Imm(2);
+        var read = new ArrayAccess(copy, index);
+        var elementAddress = new AddressOf(new ArrayAccess(copy, index));
+        var length = new ArrayLength(copy);
+        var nullArrayLength = new ArrayLength(nullArray);
+        var copyArray = new Instruction(0, OpCode.Move, copy, source);
+        var copyIndex = new Instruction(1, OpCode.Move, index, indexValue);
+        var initNullArray = new Instruction(2, OpCode.Move, nullArray, Imm(0));
+        var graph = new ISILControlFlowGraph(
+        [
+            copyArray, copyIndex, initNullArray,
+            new(3, OpCode.CallVoid, Imm(0x1000), read, elementAddress, length, nullArrayLength),
+            new(4, OpCode.Return),
+        ]);
+
+        SsaSimplifier.Run(graph, [source]);
+
+        Assert.That(read.Array, Is.SameAs(source));
+        Assert.That(read.Index, Is.EqualTo(indexValue));
+        Assert.That(((ArrayAccess)elementAddress.Target).Array, Is.SameAs(source));
+        Assert.That(((ArrayAccess)elementAddress.Target).Index, Is.EqualTo(indexValue));
+        Assert.That(length.Array, Is.SameAs(source));
+        Assert.That(copyArray.OpCode, Is.EqualTo(OpCode.Nop));
+        Assert.That(copyIndex.OpCode, Is.EqualTo(OpCode.Nop));
+        Assert.That(nullArrayLength.Array, Is.SameAs(nullArray));
+        Assert.That(initNullArray.OpCode, Is.EqualTo(OpCode.Move));
+    }
+
+    [Test]
     public void LoopDiscardsConflictingStackOffsetsButPreservesAnUnchangedFrameAlias()
     {
         var method = NewMethod("Loop");
