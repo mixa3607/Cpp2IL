@@ -3,6 +3,8 @@ using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
+using NativeCode = Iced.Intel.Code;
+using NativeOperandKind = Iced.Intel.OpKind;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -12,6 +14,8 @@ public static class LocalVariables
 
     private const long StaticFieldsOffset64 = 0xB8;
     private const long StaticFieldsOffset32 = 0x5C;
+    private const long WhiteColorLiteralAddress = 0x182A95030;
+    private const long BlackColorLiteralAddress = 0x182A94E60;
 
     public static void CreateAll(MethodAnalysisContext method)
     {
@@ -198,17 +202,15 @@ public static class LocalVariables
     public static void RemoveUnused(MethodAnalysisContext method)
     {
         var cfg = method.ControlFlowGraph!;
-        cfg.BuildUseDefLists();
-
         var usedLocals = new HashSet<LocalVariable>();
 
-        foreach (var block in cfg.Blocks)
+        foreach (var instruction in cfg.Instructions)
         {
-            foreach (var usedVar in block.Use.OfType<LocalVariable>())
-                usedLocals.Add(usedVar);
-
-            foreach (var definedVar in block.Def.OfType<LocalVariable>())
-                usedLocals.Add(definedVar);
+            usedLocals.UnionWith(DeadCodeEliminator.UsedLocals(instruction));
+            if (instruction.Destination is LocalVariable destination)
+                usedLocals.Add(destination);
+            if (instruction.ImplicitResultLocal is { } implicitResult)
+                usedLocals.Add(implicitResult);
         }
 
         method.Locals.RemoveAll(x => !usedLocals.Contains(x));
@@ -286,8 +288,8 @@ public static class LocalVariables
         // Everything else is mutually enabling and so runs to a fixpoint: a typed receiver lets an
         // ambiguous call resolve, a resolved call types its return value and arguments, a typed base
         // lets a field offset resolve, a field load types its result, and any of those can be the
-        // receiver/base of the next step. Every pass is monotonic - it only resolves an operand or
-        // fills a previously-unknown type - so the loop converges.
+        // receiver/base of the next step. Every pass is monotonic: it resolves an operand, fills an
+        // unknown type, or moves an inferred reference type strictly down its base-class hierarchy.
         var changed = true;
         var loopCount = 0;
 
@@ -418,8 +420,7 @@ public static class LocalVariables
             && calledMethod.Parameters[index].ParameterType is ByRefTypeAnalysisContext byRef ? byRef.ElementType : null;
     }
 
-    // Fills in a local's type only when it is currently unknown, keeping propagation monotonic (a
-    // type, once set, is never changed) so the fixpoint terminates. Returns whether it set anything.
+    // Backward constraints are upper bounds, so they can seed an unknown but cannot refine it.
     private static bool SetTypeIfUnknown(LocalVariable local, TypeAnalysisContext? type)
     {
         if (type == null || local.Type != null)
@@ -427,6 +428,43 @@ public static class LocalVariables
 
         local.Type = type;
         return true;
+    }
+
+    private static bool RefineToMoreSpecificClass(MethodAnalysisContext method, LocalVariable local, TypeAnalysisContext? candidate)
+    {
+        if (local.IsThis || method.ParameterLocals.Contains(local))
+            return false;
+        if (local.Type is not { } current)
+            return SetTypeIfUnknown(local, candidate);
+        if (candidate == null || !IsReferenceClass(candidate) || !IsReferenceClass(current)
+            || !IsStrictSubclassOf(candidate, current))
+            return false;
+
+        local.Type = candidate;
+        return true;
+    }
+
+    private static bool IsStrictSubclassOf(TypeAnalysisContext candidate, TypeAnalysisContext current) =>
+        !AreEquivalentTypes(candidate, current)
+        && ClassHierarchy(candidate).Skip(1).Any(ancestor => AreEquivalentTypes(ancestor, current))
+        && !ClassHierarchy(current).Skip(1).Any(ancestor => AreEquivalentTypes(ancestor, candidate));
+
+    private static bool IsReferenceClass(TypeAnalysisContext type) =>
+        !type.IsValueType && !type.IsInterface && !IsRuntimeHandleType(type)
+        && type is not (SzArrayTypeAnalysisContext or ArrayTypeAnalysisContext or ByRefTypeAnalysisContext
+            or PointerTypeAnalysisContext or GenericParameterTypeAnalysisContext);
+
+    private static IEnumerable<TypeAnalysisContext> ClassHierarchy(TypeAnalysisContext type)
+    {
+        var visited = new HashSet<TypeAnalysisContext>();
+        for (TypeAnalysisContext? current = type; current != null && visited.Count < 32 && visited.Add(current);)
+        {
+            yield return current;
+            current = current is GenericInstanceTypeAnalysisContext generic
+                && (generic.BaseType ?? generic.GenericType.BaseType) is { } baseType
+                    ? GenericInstantiation.Instantiate(baseType, generic.GenericArguments, [])
+                    : current.BaseType;
+        }
     }
 
     private static bool PropagateStaticFieldStorage(MethodAnalysisContext method)
@@ -455,22 +493,42 @@ public static class LocalVariables
         return changed;
     }
 
-    // A single propagation sweep over every move and phi. Returns whether it filled in any type.
+    // A single forward propagation sweep. After SSA destruction a coalesced local can have
+    // definitions of different types, so a single definition cannot refine the merged local.
     public static bool PropagateTypesSweep(MethodAnalysisContext method) => PropagateTypesOnce(method);
 
     private static bool PropagateTypesOnce(MethodAnalysisContext method)
     {
         var changed = false;
 
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        var instructions = method.ControlFlowGraph!.Instructions;
+        var definitions = new HashSet<LocalVariable>();
+        var shared = new HashSet<LocalVariable>();
+        foreach (var instruction in instructions)
+            if (instruction.Destination is LocalVariable local && !definitions.Add(local))
+                shared.Add(local);
+
+        foreach (var instruction in instructions)
         {
+            var canRefine = instruction.Destination is LocalVariable destination && !shared.Contains(destination);
             switch (instruction.OpCode)
             {
                 case OpCode.Move:
-                    changed |= PropagateMove(instruction, method.AppContext.Binary.PointerSizeBytes);
+                    changed |= PropagateMove(method, instruction, canRefine);
                     break;
-                case OpCode.Phi:
-                    changed |= PropagatePhi(instruction);
+                case OpCode.Phi when canRefine:
+                    changed |= PropagatePhi(method, instruction);
+                    break;
+                case OpCode.Newobj when canRefine:
+                    changed |= RefineToMoreSpecificClass(method, (LocalVariable)instruction.Destination!, InstantiatedType(instruction.Operands[1]));
+                    break;
+                case OpCode.IsInst when canRefine && instruction.Operands[1] is TypeAnalysisContext target:
+                    changed |= RefineToMoreSpecificClass(method, (LocalVariable)instruction.Destination!, target);
+                    break;
+                case OpCode.Call when canRefine && instruction.Operands[0] is MethodAnalysisContext calledMethod:
+                    var producedType = calledMethod.Name is ".ctor" or ".cctor" ? calledMethod.DeclaringType : calledMethod.ReturnType;
+                    if (producedType != method.AppContext.SystemTypes.SystemVoidType)
+                        changed |= RefineToMoreSpecificClass(method, (LocalVariable)instruction.Destination!, producedType);
                     break;
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
                     changed |= PropagateArithmetic(instruction, method);
@@ -568,19 +626,24 @@ public static class LocalVariables
             _ => null,
         };
 
-    private static bool PropagateMove(Instruction move, int pointerSize)
+    private static bool PropagateMove(MethodAnalysisContext method, Instruction move, bool canRefine)
     {
         var destination = move.Operands[0];
         var source = move.Operands[1];
 
-        // Move local, local: copy a known type in whichever direction is missing it.
+        // Move local, local: forward flow can refine; backward flow can only fill an unknown.
         if (destination is LocalVariable destLocal && source is LocalVariable sourceLocal)
-            return SetTypeIfUnknown(destLocal, sourceLocal.Type) || SetTypeIfUnknown(sourceLocal, destLocal.Type);
+            return TypeResult(destLocal, sourceLocal.Type) || SetTypeIfUnknown(sourceLocal, destLocal.Type);
 
         // Move local, field: a field load types its result with the field's type. This is the edge
         // that lets the loaded value go on to be the base of a further field access.
         if (destination is LocalVariable loadDest && source is FieldReference loadField)
-            return SetTypeIfUnknown(loadDest, loadField.Field.FieldType);
+            return TypeResult(loadDest, loadField.Field.FieldType);
+
+        if (destination is LocalVariable { Type: { FullName: "UnityEngine.Color" } color } colorResult
+            && source is MemoryOperand { IsConstant: true, Addend: WhiteColorLiteralAddress or BlackColorLiteralAddress } literal
+            && RecoverColorLiteral(method, color, colorResult, literal.Addend, move))
+            return true;
 
         // Move field, local: a field store types the stored value with the field's type.
         if (destination is FieldReference storeField && source is LocalVariable storeSource)
@@ -589,7 +652,7 @@ public static class LocalVariables
         // An element of T[] is a T, whether we loaded it (reference arrays) or only computed its address
         if (destination is LocalVariable { Type: null } elementDest
             && source is MemoryOperand { Base: LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { } elementType } } } elementAccess
-            && (elementAccess.Index != null || elementAccess.Addend >= 4L * pointerSize))
+            && (elementAccess.Index != null || elementAccess.Addend >= 4L * method.AppContext.Binary.PointerSizeBytes))
             return SetTypeIfUnknown(elementDest, elementType);
 
         // Move local, [byref]: dereferencing a managed pointer to a reference type yields that referent
@@ -606,18 +669,48 @@ public static class LocalVariables
             return SetTypeIfUnknown(klassDest, new RuntimeClassTypeAnalysisContext(baseType, baseType.DeclaringAssembly));
 
         return false;
+
+        bool TypeResult(LocalVariable local, TypeAnalysisContext? type) => canRefine
+            ? RefineToMoreSpecificClass(method, local, type)
+            : SetTypeIfUnknown(local, type);
     }
 
-    // A phi merges incoming values: infer destination only when all typed inputs agree (and never
-    // spread runtime handles or interior pointer types across untyped inputs, or push destination types backward
-    // onto incoming arms where scratch registers may hold unrelated values).
-    private static bool PropagatePhi(Instruction phi)
+    private static bool RecoverColorLiteral(MethodAnalysisContext method, TypeAnalysisContext color, LocalVariable result,
+        long address, Instruction move)
     {
-        if (phi.Operands[0] is not LocalVariable { Type: null } destination)
+        if (!NativeHelperRecovery.IsWin64(method.AppContext))
+            return false;
+
+        // The image shares these 16-byte read-only literals with the managed Color getters.
+        // Do not interpret a scalar read or a SIMD mask as a Color.
+        var getterName = address == WhiteColorLiteralAddress ? "get_white" : "get_black";
+        var getter = color.Methods.FirstOrDefault(candidate =>
+            candidate.Name == getterName && candidate.IsStatic && candidate.Parameters.Count == 0);
+        if (getter == null || !NativeHelperRecovery.ReadInstructions(method.AppContext, getter.UnderlyingPointer, 0x20)
+                .Any(i => i.IsIPRelativeMemoryOperand && i.IPRelativeMemoryAddress == (ulong)address))
+            return false;
+
+        var reads = X86Utils.Iterate(method)
+            .Where(i => i.IsIPRelativeMemoryOperand && i.IPRelativeMemoryAddress == (ulong)address)
+            .ToArray();
+        if (reads.Length == 0 || reads.Any(i => i.Op1Kind != NativeOperandKind.Memory
+            || i.Code is not (NativeCode.Movdqa_xmm_xmmm128 or NativeCode.Movaps_xmm_xmmm128)))
+            return false;
+
+        move.OpCode = OpCode.Call;
+        move.SetOperands(getter, result);
+        return true;
+    }
+
+    // A phi can refine only to a class that covers every incoming non-null value.
+    private static bool PropagatePhi(MethodAnalysisContext method, Instruction phi)
+    {
+        if (phi.Operands[0] is not LocalVariable destination)
             return false;
 
         TypeAnalysisContext? agreedType = null;
         var hasUntypedLocal = false;
+        var allAgree = true;
 
         for (var i = 1; i < phi.Operands.Count; i++)
         {
@@ -629,7 +722,16 @@ public static class LocalVariables
                     if (agreedType == null)
                         agreedType = inputType;
                     else if (!AreEquivalentTypes(agreedType, inputType))
-                        return false;
+                    {
+                        allAgree = false;
+                        if (!IsReferenceClass(agreedType) || !IsReferenceClass(inputType))
+                            return false;
+                        var incomingAncestors = ClassHierarchy(inputType).ToArray();
+                        agreedType = ClassHierarchy(agreedType)
+                            .FirstOrDefault(ancestor => incomingAncestors.Any(other => AreEquivalentTypes(ancestor, other)));
+                        if (agreedType == null)
+                            return false;
+                    }
                     break;
                 case LocalVariable:
                     hasUntypedLocal = true;
@@ -642,11 +744,13 @@ public static class LocalVariables
         if (agreedType == null)
             return false;
 
-        if (hasUntypedLocal && (IsRuntimeHandleType(agreedType)
+        if (hasUntypedLocal && (!allAgree || IsRuntimeHandleType(agreedType)
                                || agreedType is ByRefTypeAnalysisContext or PointerTypeAnalysisContext))
             return false;
 
-        return SetTypeIfUnknown(destination, agreedType);
+        return hasUntypedLocal
+            ? SetTypeIfUnknown(destination, agreedType)
+            : RefineToMoreSpecificClass(method, destination, agreedType);
     }
 
     private static bool IsRuntimeHandleType(TypeAnalysisContext type) =>
@@ -718,16 +822,6 @@ public static class LocalVariables
 
             if (instruction.Operands[0] is not MethodAnalysisContext calledMethod)
                 continue;
-
-            // Return value: a constructor yields its declaring type, otherwise the declared return type.
-            if (instruction.Destination is LocalVariable returnValue)
-            {
-                var producedType = calledMethod.Name is ".ctor" or ".cctor" ? calledMethod.DeclaringType : calledMethod.ReturnType;
-
-                if (producedType != method.AppContext.SystemTypes.SystemVoidType)
-                    changed |= SetTypeIfUnknown(returnValue, producedType);
-            }
-
 
             // Call operands
             // 0. Target

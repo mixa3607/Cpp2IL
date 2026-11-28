@@ -207,7 +207,7 @@ public static class Simplifier
         {
             LocalVariable local => [local],
             MemoryOperand memory => ReferencedLocals(memory.Base).Concat(ReferencedLocals(memory.Index)),
-            FieldReference field => [field.Local],
+            FieldReference field => field.RootField.IsStatic ? [] : [field.Local],
             ArrayAccess array => ReferencedLocals(array.Index).Prepend(array.Array),
             ArrayLength length => [length.Array],
             AddressOf address => ReferencedLocals(address.Target),
@@ -227,7 +227,7 @@ public static class Simplifier
                 MemoryOperand memory when ReferenceEquals(memory.Base, local) || ReferenceEquals(memory.Index, local)
                     => new MemoryOperand(ReferenceEquals(memory.Base, local) ? source : memory.Base,
                         ReferenceEquals(memory.Index, local) ? source : memory.Index, memory.Addend, memory.Scale),
-                FieldReference field when field.Local == local => new FieldReference(field.Field, source, field.Offset),
+                FieldReference field when !field.RootField.IsStatic && field.Local == local => new FieldReference(field.Chain, source, field.Offset),
                 ArrayAccess array when array.Array == local || ReferenceEquals(array.Index, local)
                     => new ArrayAccess(array.Array == local ? source : array.Array,
                         ReferenceEquals(array.Index, local) ? source : array.Index),

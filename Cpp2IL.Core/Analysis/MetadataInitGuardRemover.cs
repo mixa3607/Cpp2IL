@@ -379,18 +379,26 @@ public static class MetadataInitGuardRemover
     }
 
     private static bool TryMatchZeroBranch(Block guard, Dictionary<LocalVariable, Instruction> defs,
-        out IOperand operand, out Block zero, out Block nonzero)
+        out IOperand operand, out Block zero, out Block nonzero, bool useIncomingProof = false)
     {
         operand = null!;
         zero = nonzero = null!;
         if (guard.Successors is not [var first, var second] || guard.Instructions.Count == 0
             || guard.Instructions[^1] is not { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable condition] }
+            || taken != first && taken != second
             || !defs.TryGetValue(condition, out var test) || test.OpCode is not (OpCode.CheckEqual or OpCode.CheckNotEqual)
             || test.Operands is not [_, var left, var right])
             return false;
 
         var value = IsZero(ExactTypeCastRecovery.ChaseMoves(right, defs)) ? left
             : IsZero(ExactTypeCastRecovery.ChaseMoves(left, defs)) ? right : null;
+        if (value == null && useIncomingProof)
+        {
+            if (TraceMetadataFlag(left, defs) != null && IsZeroOnEntry(guard, right, defs))
+                value = left;
+            else if (TraceMetadataFlag(right, defs) != null && IsZeroOnEntry(guard, left, defs))
+                value = right;
+        }
         if (value == null)
             return false;
 
@@ -398,6 +406,25 @@ public static class MetadataInitGuardRemover
         (zero, nonzero) = test.OpCode == OpCode.CheckEqual ? (taken, other) : (other, taken);
         operand = value;
         return true;
+    }
+
+    // Inlined methods can reuse a register known to be zero on the incoming edge as the
+    // comparison operand. Follow single-predecessor edges and compare the SSA values, so
+    // a register reassignment or an alternate path cannot supply the proof.
+    private static bool IsZeroOnEntry(Block block, IOperand value, Dictionary<LocalVariable, Instruction> defs)
+    {
+        var local = MetadataResolver.ChaseCopies(defs, value) as LocalVariable;
+        if (local == null)
+            return false;
+
+        for (var depth = 0; depth < 16 && block.Predecessors is [var predecessor]; depth++)
+        {
+            if (TryMatchZeroBranch(predecessor, defs, out var tested, out var zero, out _)
+                && zero == block && ReferenceEquals(MetadataResolver.ChaseCopies(defs, tested), local))
+                return true;
+            block = predecessor;
+        }
+        return false;
     }
 
     private static bool TryRemoveGuard(ISILControlFlowGraph cfg, Block guard, long initialisedFlagOffset,
@@ -413,7 +440,7 @@ public static class MetadataInitGuardRemover
             && i.Operands is [_, MemoryOperand { Index: null, Scale: 0, Base: LocalVariable } flag, { } mask]
             && flag.Addend == initialisedFlagOffset && IsOne(mask));
 
-        if (TryMatchZeroBranch(guard, defs, out var operand, out var init, out var merge)
+        if (TryMatchZeroBranch(guard, defs, out var operand, out var init, out var merge, useIncomingProof: true)
             && TraceMetadataFlag(operand, defs) is { } metadataFlag
             && (TryExcise(cfg, guard, init, merge, false, defs, metadataFlag)
                 || TryRemoveMetadataReturn(cfg, guard, init, merge, metadataFlag, defs)))

@@ -71,7 +71,7 @@ public static class DeadCodeEliminator
     /// is excluded. Memory and field operands always contribute their address/object locals as
     /// reads, even when they are the destination of a store.
     /// </summary>
-    private static IEnumerable<LocalVariable> UsedLocals(Instruction instruction)
+    internal static IEnumerable<LocalVariable> UsedLocals(Instruction instruction)
     {
         var destination = instruction.Destination as LocalVariable;
 
@@ -90,12 +90,15 @@ public static class DeadCodeEliminator
                     break;
                 // A static field access doesn't read the storage pointer it was resolved from, so that
                 // pointer (and the class load feeding it) is free to die.
-                case FieldReference { Field.IsStatic: false, Local: { } fieldLocal }:
+                case FieldReference { RootField.IsStatic: false, Local: { } fieldLocal }:
                     yield return fieldLocal;
                     break;
                 // Handing out a slot's address is a read of it as far as we can tell, whatever the callee then does with it.
                 case AddressOf { Target: LocalVariable addressed }:
                     yield return addressed;
+                    break;
+                case AddressOf { Target: FieldReference { RootField.IsStatic: false, Local: { } fieldLocal } }:
+                    yield return fieldLocal;
                     break;
                 case AddressOf { Target: ArrayAccess addressedElement }:
                     foreach (var used in ArrayAccessLocals(addressedElement))

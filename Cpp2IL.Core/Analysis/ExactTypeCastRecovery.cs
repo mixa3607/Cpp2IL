@@ -197,7 +197,7 @@ public static class ExactTypeCastRecovery
         LocalVariable local when aliases.Contains(local) => narrowed,
         MemoryOperand { Base: LocalVariable local } memory when aliases.Contains(local)
             => new MemoryOperand(narrowed, memory.Index, memory.Addend, memory.Scale),
-        FieldReference field when aliases.Contains(field.Local) => new FieldReference(field.Field, narrowed, field.Offset),
+        FieldReference field when !field.RootField.IsStatic && aliases.Contains(field.Local) => new FieldReference(field.Chain, narrowed, field.Offset),
         ArrayAccess access when aliases.Contains(access.Array) => new ArrayAccess(narrowed, access.Index),
         ArrayLength length when aliases.Contains(length.Array) => new ArrayLength(narrowed),
         AddressOf { Target: not LocalVariable } address => new AddressOf(Replace(address.Target, aliases, narrowed)),
