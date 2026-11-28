@@ -24,13 +24,10 @@ public static class DelegateInvokeRecovery
                 if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
                     continue;
 
-                if (GetInvokeImplLoad(instruction, instructions) is not { } memory)
+                if (GetInvokeImplDelegate(instruction, instructions, invokeImplOffset) is not { } delegateLocal)
                     continue;
 
-                if (memory.Addend != invokeImplOffset || memory.Index != null || memory.Scale != 0)
-                    continue;
-
-                if (memory.Base is not LocalVariable delegateLocal || delegateLocal.Type is not { IsDelegate: true } delegateType)
+                if (delegateLocal.Type is not { IsDelegate: true } delegateType)
                     continue;
 
                 if (delegateType.Methods.FirstOrDefault(m => m.Name == "Invoke") is not { } invoke)
@@ -44,21 +41,25 @@ public static class DelegateInvokeRecovery
             DeadCodeEliminator.Run(method);
     }
 
-    // The address being called, whether it is still a separate load or has been inlined
-    private static MemoryOperand? GetInvokeImplLoad(Instruction call, List<Instruction> instructions)
+    // The delegate whose invoke_impl is being called, whether raw [delegate+0x18] or resolved FieldReference.
+    private static LocalVariable? GetInvokeImplDelegate(Instruction call, List<Instruction> instructions, long invokeImplOffset)
     {
         if (call.Operands.Count == 0)
             return null;
 
-        if (call.Operands[0] is MemoryOperand folded)
-            return folded;
+        IOperand? loaded = call.Operands[0];
+        if (loaded is LocalVariable target)
+        {
+            var definition = instructions.FirstOrDefault(i => ReferenceEquals(i.Destination, target));
+            loaded = definition is { OpCode: OpCode.Move, Operands: [_, var src] } ? src : null;
+        }
 
-        if (call.Operands[0] is not LocalVariable target)
-            return null;
-
-        var definition = instructions.FirstOrDefault(i => ReferenceEquals(i.Destination, target));
-
-        return definition is { OpCode: OpCode.Move, Operands: [_, MemoryOperand loaded] } ? loaded : null;
+        return loaded switch
+        {
+            MemoryOperand mem when mem.Addend == invokeImplOffset && mem.Index == null && mem.Scale == 0 => mem.Base as LocalVariable,
+            FieldReference { Field.Name: "invoke_impl", Local: { } local } => local,
+            _ => null,
+        };
     }
 
     private static bool RewriteAsInvoke(MethodAnalysisContext caller, Graphs.Block block, Instruction call, LocalVariable delegateLocal, MethodAnalysisContext invoke)

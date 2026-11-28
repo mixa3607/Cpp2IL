@@ -230,10 +230,12 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
             // Verify baseReg holds imageBase from an earlier `lea baseReg, [rip+disp]`
             var hasImageBase = false;
-            for (var k = movIdx - 1; k >= Math.Max(0, movIdx - 50); k--)
+            var nonVolatileBase = IsNonVolatile(baseReg);
+            var minSearch = nonVolatileBase ? 0 : Math.Max(0, movIdx - 80);
+            for (var k = movIdx - 1; k >= minSearch; k--)
             {
                 var cur = x86Insns[k];
-                if (cur.Mnemonic == Mnemonic.Call || cur.FlowControl == FlowControl.Return)
+                if (!nonVolatileBase && (cur.Mnemonic == Mnemonic.Call || cur.FlowControl == FlowControl.Return))
                     break;
                 if (cur.Mnemonic == Mnemonic.Lea && cur.Op0Kind == OpKind.Register && CanonicalReg64(cur.Op0Register) == baseReg)
                 {
@@ -249,22 +251,36 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             // Walk back from movIdx - 1 tracking idxReg back to `cmp cmpReg, maxCase; ja defaultTarget`
             var trackedIdx = idxReg;
             var jaIdx = -1;
+            var cmpPreIdx = -1;
             for (var k = movIdx - 1; k >= Math.Max(1, movIdx - 12); k--)
             {
                 var cur = x86Insns[k];
                 if (cur.Mnemonic == Mnemonic.Ja && cur.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
                 {
                     jaIdx = k;
+                    cmpPreIdx = k - 1;
                     break;
                 }
+            }
+            if (jaIdx <= 0)
+                continue;
+
+            if (x86Insns[cmpPreIdx].Mnemonic == Mnemonic.Nop && cmpPreIdx > 0)
+                cmpPreIdx--;
+            var cmpInsn = x86Insns[cmpPreIdx];
+
+            for (var k = movIdx - 1; k > jaIdx; k--)
+            {
+                var cur = x86Insns[k];
                 if (cur.FlowControl != FlowControl.Next)
+                {
+                    trackedIdx = Register.None;
                     break;
+                }
 
                 if (cur.Mnemonic == Mnemonic.Cdqe && trackedIdx == Register.RAX)
-                {
-                    trackedIdx = Register.RAX;
                     continue;
-                }
+
                 if (cur.Mnemonic is Mnemonic.Mov or Mnemonic.Movsxd or Mnemonic.Movzx
                     && cur.Op0Kind == OpKind.Register && CanonicalReg64(cur.Op0Register) == trackedIdx
                     && cur.Op1Kind == OpKind.Register)
@@ -272,16 +288,26 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     trackedIdx = CanonicalReg64(cur.Op1Register);
                     continue;
                 }
+
+                // Allow re-computation of trackedIdx via `lea` identical to the instruction right before `cmp`
+                if (cur.Mnemonic == Mnemonic.Lea
+                    && cur.Op0Kind == OpKind.Register && CanonicalReg64(cur.Op0Register) == trackedIdx
+                    && cmpPreIdx > 0
+                    && x86Insns[cmpPreIdx - 1].Mnemonic == Mnemonic.Lea
+                    && x86Insns[cmpPreIdx - 1].Op0Kind == OpKind.Register
+                    && CanonicalReg64(x86Insns[cmpPreIdx - 1].Op0Register) == trackedIdx
+                    && SameMemOperand(cur, x86Insns[cmpPreIdx - 1]))
+                    continue;
+
                 if (WritesRegister(cur, trackedIdx))
+                {
+                    trackedIdx = Register.None;
                     break;
+                }
             }
-            if (jaIdx <= 0)
+            if (trackedIdx == Register.None)
                 continue;
 
-            var cmpIdx = jaIdx - 1;
-            if (x86Insns[cmpIdx].Mnemonic == Mnemonic.Nop && cmpIdx > 0)
-                cmpIdx--;
-            var cmpInsn = x86Insns[cmpIdx];
             if (cmpInsn.Mnemonic != Mnemonic.Cmp || cmpInsn.Op0Kind != OpKind.Register || !cmpInsn.Op1Kind.IsImmediate())
                 continue;
             if (CanonicalReg64(cmpInsn.Op0Register) != trackedIdx)
@@ -338,6 +364,15 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
         return plan;
     }
+
+    private static bool IsNonVolatile(Register canonical64) =>
+        canonical64 is Register.RBX or Register.RBP or Register.RDI or Register.RSI
+            or Register.R12 or Register.R13 or Register.R14 or Register.R15;
+
+    private static bool SameMemOperand(Instruction a, Instruction b) =>
+        a.Op1Kind == OpKind.Memory && b.Op1Kind == OpKind.Memory
+        && a.MemoryBase == b.MemoryBase && a.MemoryIndex == b.MemoryIndex
+        && a.MemoryIndexScale == b.MemoryIndexScale && a.MemoryDisplacement64 == b.MemoryDisplacement64;
 
     private static bool WritesRegister(Instruction insn, Register canonical64) =>
         insn.OpCount > 0 && insn.Op0Kind == OpKind.Register && CanonicalReg64(insn.Op0Register) == canonical64
@@ -684,11 +719,21 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                             Add(instruction.IP, ISIL.OpCode.Multiply, Register.AX.MakeIndependent(), ConvertOperand(instruction, 0), Register.AL.MakeIndependent());
                             return;
                         case 2: // Op0 * AX -> DX:AX
-
-                            break;
+                        {
+                            var temp = new ISIL.Register(null, "TEMP");
+                            Add(instruction.IP, ISIL.OpCode.Multiply, temp, Register.AX.MakeIndependent(), ConvertOperand(instruction, 0));
+                            Add(instruction.IP, ISIL.OpCode.Move, Register.AX.MakeIndependent(), temp);
+                            Add(instruction.IP, ISIL.OpCode.ShiftRight, Register.DX.MakeIndependent(), temp, Imm(16));
+                            return;
+                        }
                         case 4: // Op0 * EAX -> EDX:EAX
-
-                            break;
+                        {
+                            var temp = new ISIL.Register(null, "TEMP");
+                            Add(instruction.IP, ISIL.OpCode.Multiply, temp, Register.EAX.MakeIndependent(), ConvertOperand(instruction, 0));
+                            Add(instruction.IP, ISIL.OpCode.Move, Register.EAX.MakeIndependent(), temp);
+                            Add(instruction.IP, ISIL.OpCode.ShiftRight, Register.EDX.MakeIndependent(), temp, Imm(32));
+                            return;
+                        }
                         case 8: // Op0 * RAX -> RDX:RAX
 
                             break;
