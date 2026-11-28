@@ -38,9 +38,7 @@ public static partial class IlGenerator
             case OpCode.Move:
                 if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
                 {
-                    if (!field.Field.IsStatic)
-                        LoadLocal(field.Local, method, locals);
-
+                    LoadFieldReceiver(field, method, locals);
                     LoadOperand(instruction.Operands[1], method, locals, writeLine, field.Field.FieldType);
                     instructions.Add(field.Field.IsStatic ? CilOpCodes.Stsfld : CilOpCodes.Stfld, field.Field.ToFieldDescriptor());
                     break;
@@ -51,7 +49,7 @@ public static partial class IlGenerator
                 if (instruction.Operands[0] is ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: { } stored } } target)
                 {
                     LoadLocal(target.Array, method, locals);
-                    LoadOperand(target.Index, method, locals, writeLine);
+                    LoadArrayIndex(target, method, locals, writeLine);
                     LoadOperand(instruction.Operands[1], method, locals, writeLine, stored);
                     instructions.Add(CilOpCodes.Stelem, stored.ToTypeSignature().ToTypeDefOrRef());
                     break;
@@ -144,6 +142,26 @@ public static partial class IlGenerator
                     instructions.Add(CilOpCodes.Ldnull);
 
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
+            case OpCode.Unbox:
+                if (instruction.Operands is [LocalVariable unboxed, TypeAnalysisContext unboxedType, var box])
+                {
+                    LoadOperand(box, method, locals, writeLine, context.AppContext.SystemTypes.SystemObjectType);
+                    var unbox = new CilInstruction(CilOpCodes.Unbox_Any, unboxedType.ToTypeSignature().ToTypeDefOrRef());
+                    if (unboxedType is GenericParameterTypeAnalysisContext)
+                    {
+                        // The native class check dereferences the box, even though unbox.any
+                        // on a generic parameter instantiated with a reference type accepts null.
+                        instructions.Add(CilOpCodes.Dup);
+                        instructions.Add(CilOpCodes.Brtrue, new CilInstructionLabel(unbox));
+                        instructions.Add(CilOpCodes.Pop);
+                        instructions.Add(CilOpCodes.Ldnull);
+                        instructions.Add(CilOpCodes.Throw);
+                    }
+                    instructions.Add(unbox);
+                    StoreToOperand(unboxed, method, locals, writeLine);
+                }
                 break;
 
             case OpCode.Throw:
@@ -300,7 +318,7 @@ public static partial class IlGenerator
                 LoadOperand(instruction.Operands[1], method, locals, writeLine);
                 if (floatConversion is { } conv1)
                     instructions.Add(conv1);
-                LoadOperand(instruction.Operands[2], method, locals, writeLine);
+                LoadOperand(instruction.Operands[2], method, locals, writeLine, instruction.ResultTypeHint);
                 if (floatConversion is { } conv2)
                     instructions.Add(conv2);
 

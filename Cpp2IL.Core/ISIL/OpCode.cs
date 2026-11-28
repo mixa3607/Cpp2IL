@@ -130,5 +130,10 @@ public enum OpCode
     /// <summary>
     /// Throws a new instance of the exception type described by op 1.
     /// </summary>
-    Throw
+    Throw,
+
+    /// <summary>
+    /// Late IL recovery operation: unbox op 3 as the type in op 2 and store it in op 1.
+    /// </summary>
+    Unbox
 }

@@ -4,7 +4,6 @@ using System.Linq;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
-using Cpp2IL.Core.Utils;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -32,27 +31,164 @@ public static class ArrayRecovery
     private static void RecoverAccesses(MethodAnalysisContext method)
     {
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
-
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
-        {
+        var cfg = method.ControlFlowGraph!;
+        foreach (var instruction in cfg.Instructions)
             RecoverAllocation(instruction);
 
-            for (var i = 0; i < instruction.Operands.Count; i++)
+        var definitions = SingleDefinitions(cfg);
+        Dictionary<LocalVariable, List<Instruction>>? writes = null;
+        foreach (var block in cfg.Blocks)
+        {
+            foreach (var instruction in block.Instructions.ToArray())
             {
-                if (instruction.Operands[i] is not MemoryOperand memory
-                    || memory.Base is not LocalVariable { Type: SzArrayTypeAnalysisContext arrayType } array)
-                    continue;
-
-                if (memory.Index == null && memory.Scale == 0 && memory.Addend == LengthOffset(pointerSize))
+                for (var i = 0; i < instruction.Operands.Count; i++)
                 {
-                    instruction.SetOperand(i, new ArrayLength(array));
-                    continue;
-                }
+                    if (instruction.Operands[i] is not MemoryOperand memory)
+                        continue;
 
-                if (ElementIndex(memory, arrayType, pointerSize) is { } index)
-                    instruction.SetOperand(i, new ArrayAccess(array, index));
+                    if (memory is { Base: LocalVariable { Type: SzArrayTypeAnalysisContext } directArray,
+                        Index: null, Scale: 0 } && memory.Addend == LengthOffset(pointerSize))
+                    {
+                        instruction.SetOperand(i, new ArrayLength(directArray));
+                        continue;
+                    }
+
+                    if (DirectAccess(memory, pointerSize) is { } direct)
+                    {
+                        SetAccess(instruction, i, direct);
+                        continue;
+                    }
+
+                    if (EvaluateLea(memory, definitions, 0) is not { Array.Type: SzArrayTypeAnalysisContext arrayType } address)
+                        continue;
+
+                    var elementType = arrayType.ElementType;
+                    var primitiveSize = ElementSize(elementType, pointerSize);
+                    var elementSize = primitiveSize > 0 ? primitiveSize : MetadataElementSize(elementType, pointerSize);
+                    if (elementSize <= 0)
+                        continue;
+
+                    var offset = address.Offset - ElementsOffset(pointerSize);
+                    // A byte-offset induction variable, as in `[array + cursor]` with
+                    // cursor initially 0x20 and advanced by the element size.
+                    if (address.Root is { } cursor && address.Multiplier == 1 && elementSize > 1)
+                    {
+                        writes ??= cfg.Instructions.Where(insn => insn.Destination is LocalVariable)
+                            .GroupBy(insn => (LocalVariable)insn.Destination!)
+                            .ToDictionary(group => group.Key, group => group.ToList());
+                        if (primitiveSize > 0 && IsByteCursor(cursor, elementSize, offset, writes))
+                        {
+                            if (cursor.Type == null)
+                                cursor.Type = method.AppContext.SystemTypes.SystemInt64Type;
+                            foreach (var write in writes[cursor].Where(write => write.OpCode == OpCode.Add))
+                                write.ResultTypeHint = cursor.Type;
+                            SetAccess(instruction, i, new ByteOffsetAccess(address.Array, cursor, offset, elementSize));
+                        }
+                        continue;
+                    }
+
+                    if (offset < 0 || address.Root != null && address.Multiplier != elementSize)
+                        continue;
+
+                    var fieldOffset = offset % elementSize;
+                    var elementOffset = offset / elementSize;
+                    if (address.Root != null && elementOffset != 0)
+                        continue;
+
+                    var access = new ArrayAccess(address.Array, address.Root is { } index ? index : new Immediate(elementOffset));
+                    if (primitiveSize > 0)
+                    {
+                        if (fieldOffset == 0)
+                            SetAccess(instruction, i, access);
+                        continue;
+                    }
+
+                    // At sub-offset zero a whole struct load and a load of its first field
+                    // share an address. Only use the latter if the managed operand type agrees.
+                    if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2
+                        || MetadataResolver.FindFieldChain(elementType, false, fieldOffset) is not { } chain)
+                        continue;
+                    var otherType = instruction.Operands[1 - i] switch
+                    {
+                        LocalVariable other => other.Type,
+                        FieldReference field => field.Field.FieldType,
+                        _ => null
+                    };
+                    if (fieldOffset == 0 && (otherType == null || otherType.FullName != chain[^1].FieldType.FullName))
+                        continue;
+                    if (otherType?.FullName == elementType.FullName)
+                        continue;
+
+                    var name = $"elementAddress{method.Locals.Count}";
+                    var pointer = new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(elementType));
+                    method.Locals.Add(pointer);
+                    var takeAddress = new Instruction(-1, OpCode.Move, pointer, new AddressOf(access));
+                    block.Instructions.Insert(block.Instructions.IndexOf(instruction), takeAddress);
+                    instruction.SetOperand(i, new FieldReference(chain, pointer, (int)fieldOffset));
+                }
             }
         }
+    }
+
+    private static void SetAccess(Instruction instruction, int operandIndex, ArrayAccess access)
+    {
+        instruction.SetOperand(operandIndex, access);
+        if (operandIndex == 1 && instruction is { OpCode: OpCode.Move, Operands: [LocalVariable { Type: null } result, _] }
+            && access.Array.Type is SzArrayTypeAnalysisContext array)
+            result.Type = array.ElementType;
+    }
+
+    private static ArrayAccess? DirectAccess(MemoryOperand memory, int pointerSize)
+    {
+        if (memory.Base is not LocalVariable { Type: SzArrayTypeAnalysisContext type } array)
+            return null;
+
+        var size = ElementSize(type.ElementType, pointerSize);
+        var offset = memory.Addend - ElementsOffset(pointerSize);
+        if (size == 0 || offset < 0 || offset % size != 0)
+            return null;
+        if (memory.Index == null && memory.Scale == 0)
+            return new ArrayAccess(array, new Immediate(offset / size));
+
+        return memory.Index != null && memory.Scale == size && offset == 0
+            ? new ArrayAccess(array, memory.Index)
+            : null;
+    }
+
+    internal sealed class ByteOffsetAccess(LocalVariable array, LocalVariable cursor, long bias, long stride)
+        : ArrayAccess(array, cursor)
+    {
+        public long Bias { get; } = bias;
+        public long Stride { get; } = stride;
+    }
+
+    private static bool IsByteCursor(LocalVariable cursor, long stride, long bias,
+        Dictionary<LocalVariable, List<Instruction>> writes)
+    {
+        if (cursor.Type is { FullName: not ("System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64"
+            or "System.IntPtr" or "System.UIntPtr") } || !writes.TryGetValue(cursor, out var definitions))
+            return false;
+
+        var initialized = false;
+        var stepped = false;
+        foreach (var definition in definitions)
+        {
+            switch (definition)
+            {
+                case { OpCode: OpCode.Move, Operands: [_, Immediate start] } when start.Value + bias >= 0
+                    && (start.Value + bias) % stride == 0:
+                    initialized = true;
+                    break;
+                case { OpCode: OpCode.Add, Operands: [_, LocalVariable previous, Immediate step] }
+                    when previous == cursor && step.Value > 0 && step.Value % stride == 0:
+                    stepped = true;
+                    break;
+                default:
+                    return false;
+            }
+        }
+
+        return initialized && stepped;
     }
 
     // Group initializers after an array allocation together so ILSpy decompiles them better
@@ -167,20 +303,6 @@ public static class ArrayRecovery
             result.Type = type;
     }
 
-    private static IOperand? ElementIndex(MemoryOperand memory, SzArrayTypeAnalysisContext arrayType, int pointerSize)
-    {
-        var elementSize = ElementSize(arrayType.ElementType, pointerSize);
-        var offset = memory.Addend - ElementsOffset(pointerSize);
-
-        if (offset < 0 || elementSize == 0 || offset % elementSize != 0)
-            return null;
-
-        if (memory.Index == null)
-            return memory.Scale == 0 ? new Immediate(offset / elementSize) : null;
-
-        return memory.Scale == elementSize && offset == 0 ? memory.Index : null;
-    }
-
     private static long ElementSize(TypeAnalysisContext elementType, int pointerSize)
     {
         if (!elementType.IsValueType)
@@ -233,7 +355,11 @@ public static class ArrayRecovery
                 continue;
 
             if (MatchElementAddress(instruction.Operands[1], pointerSize, definitions) is { } address)
+            {
                 instruction.SetOperand(1, address);
+                if (address.Target is ArrayAccess { Array.Type: SzArrayTypeAnalysisContext type })
+                    destination.Type = new ByRefTypeAnalysisContext(type.ElementType);
+            }
         }
     }
 
@@ -260,7 +386,7 @@ public static class ArrayRecovery
         => operand is MemoryOperand { Base: LocalVariable baseLocal } && ReferenceEquals(baseLocal, local);
 
     private static long MetadataElementSize(TypeAnalysisContext elementType, int pointerSize)
-        => TypeSizes.UnboxedSize(elementType, pointerSize);
+        => GenericInstanceFieldLayout.ValueTypeSize(elementType, pointerSize);
 
     private static IOperand? StructElementIndex(MemoryOperand memory, LocalVariable array, long elementSize, int pointerSize,
         Dictionary<LocalVariable, Instruction?> definitions)
@@ -272,7 +398,7 @@ public static class ArrayRecovery
         if (Sum(indexAffine, new Affine(null, 0, memory.Addend)) is not { } address)
             return null;
 
-        if (ReferenceEquals(address.Root, array))
+        if (address.Array != null || ReferenceEquals(address.Root, array))
             return null;
 
         var offset = address.Offset - ElementsOffset(pointerSize);
@@ -283,8 +409,8 @@ public static class ArrayRecovery
         return offset >= 0 && offset % elementSize == 0 ? new Immediate(offset / elementSize) : null;
     }
 
-    // value = Multiplier * Root + Offset (a null Root means it's just a constant)
-    private readonly record struct Affine(LocalVariable? Root, long Multiplier, long Offset);
+    // address = Array + Multiplier * Root + Offset, with at most one of each local.
+    private readonly record struct Affine(LocalVariable? Root, long Multiplier, long Offset, LocalVariable? Array = null);
 
     private static Affine? Evaluate(IOperand operand, Dictionary<LocalVariable, Instruction?> definitions, int depth)
     {
@@ -296,6 +422,9 @@ public static class ArrayRecovery
             case Immediate { Value: var value }:
                 return new Affine(null, 0, value);
 
+            case LocalVariable { Type: SzArrayTypeAnalysisContext } array:
+                return new Affine(null, 0, 0, array);
+
             case LocalVariable local:
             {
                 if (!definitions.TryGetValue(local, out var definition) || definition == null)
@@ -303,9 +432,10 @@ public static class ArrayRecovery
 
                 return definition switch
                 {
-                    { OpCode: OpCode.Move, Operands: [_, MemoryOperand lea] } => EvaluateLea(lea, definitions, depth + 1),
+                    { OpCode: OpCode.Move, Operands: [_, MemoryOperand] } => new Affine(local, 1, 0),
                     { OpCode: OpCode.Move, Operands: [_, var source] } => Evaluate(source, definitions, depth + 1),
                     { OpCode: OpCode.Add, Operands: [_, var left, var right] } => Sum(Evaluate(left, definitions, depth + 1), Evaluate(right, definitions, depth + 1)),
+                    { OpCode: OpCode.Subtract, Operands: [_, var left, Immediate right] } => Sum(Evaluate(left, definitions, depth + 1), new Affine(null, 0, -right.Value)),
                     { OpCode: OpCode.ShiftLeft, Operands: [_, var left, Immediate { Value: >= 0 and < 32 } shift] } => ScaleBy(Evaluate(left, definitions, depth + 1), 1L << (int)shift.Value),
                     { OpCode: OpCode.Multiply, Operands: [_, var left, Immediate factor] } => ScaleBy(Evaluate(left, definitions, depth + 1), factor.Value),
                     _ => new Affine(local, 1, 0)
@@ -335,14 +465,17 @@ public static class ArrayRecovery
         if (left is not { } l || right is not { } r)
             return null;
 
-        if (l.Root != null && r.Root != null && !ReferenceEquals(l.Root, r.Root))
+        if ((l.Root != null && r.Root != null && !ReferenceEquals(l.Root, r.Root))
+            || l.Array != null && r.Array != null)
             return null;
 
-        return new Affine(l.Root ?? r.Root, l.Multiplier + r.Multiplier, l.Offset + r.Offset);
+        return new Affine(l.Root ?? r.Root, l.Multiplier + r.Multiplier, l.Offset + r.Offset, l.Array ?? r.Array);
     }
 
     private static Affine? ScaleBy(Affine? value, long factor)
-        => value is { } affine ? new Affine(affine.Root, affine.Multiplier * factor, affine.Offset * factor) : null;
+        => value is { } affine && (affine.Array == null || factor == 1)
+            ? new Affine(affine.Root, affine.Multiplier * factor, affine.Offset * factor, affine.Array)
+            : null;
 
     // null means the local has more than one definition
     private static Dictionary<LocalVariable, Instruction?> SingleDefinitions(ISILControlFlowGraph cfg)

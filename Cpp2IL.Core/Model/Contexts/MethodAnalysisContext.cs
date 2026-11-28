@@ -462,11 +462,23 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // drop dead locals.
         Simplifier.Simplify(this);
 
-        // Fix float literals
-        FloatLiteralRecovery.Run(this);
+        LocalVariables.TypeAddressedLocals(this);
+        StackStructRecovery.Run(this);
+        // The copy simplifier recreates FieldReference operands from their leaf, so expose
+        // nested chains after it has finished forwarding receivers.
+        while (LocalVariables.PropagateTypesSweep(this) | MetadataResolver.ResolveFieldOffsets(this, includeNested: true))
+        {
+        }
 
         // Runs late so the array type and length reach the allocation call as operands after copy propagation has inlined them
         ArrayRecovery.Run(this);
+
+        // Array element typing can expose additional managed receivers.
+        while (LocalVariables.PropagateTypesSweep(this) | MetadataResolver.ResolveFieldOffsets(this, includeNested: true))
+        {
+        }
+
+        FloatLiteralRecovery.Run(this);
 
         LocalVariables.TypeAddressedLocals(this);
         NativeHelperRecovery.RecoverVectorAngles(this);
@@ -481,6 +493,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // not using are just keeping their definitions alive, so drop them.
         CallArgumentTrimmer.Run(this);
         DeadCodeEliminator.Run(this);
+
+        // Lower proven unboxing guards after the general ISIL value transformations.
+        UnboxRecovery.Run(this);
 
         LocalVariables.RemoveUnused(this);
     }

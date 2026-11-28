@@ -4,6 +4,7 @@ using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
+using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils.AsmResolver;
@@ -30,6 +31,9 @@ public static partial class IlGenerator
 
         switch (operand)
         {
+            case Immediate immediate when expectedType?.FullName is "System.Int64" or "System.UInt64":
+                instructions.Add(CilOpCodes.Ldc_I8, immediate.Value);
+                break;
             case Immediate { Value: >= int.MinValue and <= int.MaxValue } immediate:
                 instructions.Add(CilOpCodes.Ldc_I4, (int)immediate.Value);
                 break;
@@ -54,29 +58,23 @@ public static partial class IlGenerator
                 instructions.Add(CilOpCodes.Conv_I4);
                 break;
             case AddressOf { Target: LocalVariable addressed }:
-                instructions.Add(CilOpCodes.Ldloca, locals[addressed]);
+                LoadLocalAddress(addressed, method, locals);
                 break;
             case AddressOf { Target: ArrayAccess elementAddress }:
                 LoadLocal(elementAddress.Array, method, locals);
-                LoadOperand(elementAddress.Index, method, locals, writeLine);
+                LoadArrayIndex(elementAddress, method, locals, writeLine);
                 instructions.Add(CilOpCodes.Ldelema,
                     ((SzArrayTypeAnalysisContext)elementAddress.Array.Type!).ElementType.ToTypeSignature().ToTypeDefOrRef());
                 break;
             case ArrayAccess arrayAccess:
                 LoadLocal(arrayAccess.Array, method, locals);
-                LoadOperand(arrayAccess.Index, method, locals, writeLine);
+                LoadArrayIndex(arrayAccess, method, locals, writeLine);
                 instructions.Add(CilOpCodes.Ldelem,
                     ((SzArrayTypeAnalysisContext)arrayAccess.Array.Type!).ElementType.ToTypeSignature().ToTypeDefOrRef());
                 break;
             case FieldReference field:
-                if (field.Field.IsStatic)
-                {
-                    instructions.Add(CilOpCodes.Ldsfld, field.Field.ToFieldDescriptor());
-                    break;
-                }
-
-                LoadLocal(field.Local, method, locals);
-                instructions.Add(CilOpCodes.Ldfld, field.Field.ToFieldDescriptor());
+                LoadFieldReceiver(field, method, locals);
+                instructions.Add(field.Field.IsStatic ? CilOpCodes.Ldsfld : CilOpCodes.Ldfld, field.Field.ToFieldDescriptor());
                 break;
             case MemoryOperand memory:
                 if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
@@ -198,6 +196,32 @@ public static partial class IlGenerator
             _ => null
         };
 
+    private static void LoadArrayIndex(ArrayAccess access, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        LoadOperand(access.Index, method, locals, writeLine);
+        var instructions = method.CilMethodBody!.Instructions;
+        if (access is ArrayRecovery.ByteOffsetAccess translated)
+        {
+            instructions.Add(translated.Index is LocalVariable { Type.FullName: "System.UInt32" or "System.UInt64" or "System.UIntPtr" }
+                ? CilOpCodes.Conv_U8
+                : CilOpCodes.Conv_I8);
+            if (translated.Bias != 0)
+            {
+                instructions.Add(CilOpCodes.Ldc_I8, translated.Bias);
+                instructions.Add(CilOpCodes.Add);
+            }
+            instructions.Add(CilOpCodes.Ldc_I8, translated.Stride);
+            instructions.Add(CilOpCodes.Div);
+            instructions.Add(CilOpCodes.Conv_I);
+        }
+        else if (access.Index is Immediate { Value: < int.MinValue or > int.MaxValue }
+                 or LocalVariable { Type.FullName: "System.Int64" or "System.UInt64" })
+        {
+            instructions.Add(CilOpCodes.Conv_I);
+        }
+    }
+
     private static void LoadLocal(LocalVariable local, MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
     {
         var instructions = method.CilMethodBody!.Instructions;
@@ -214,6 +238,37 @@ public static partial class IlGenerator
             instructions.Add(CilOpCodes.Ldarg, parameter);
         else
             instructions.Add(CilOpCodes.Ldloc, locals[local]);
+    }
+
+    private static void LoadLocalAddress(LocalVariable local, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        var instructions = method.CilMethodBody!.Instructions;
+        var parameter = method.Parameters.FirstOrDefault(p => p.Name == local.Name);
+        if (parameter != null)
+            instructions.Add(CilOpCodes.Ldarga, parameter);
+        else
+            instructions.Add(CilOpCodes.Ldloca, locals[local]);
+    }
+
+    private static void LoadFieldReceiver(FieldReference field, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        if (!field.RootField.IsStatic)
+        {
+            // Value-type this and explicit ref parameters already arrive as managed pointers.
+            if (field.Local is { IsThis: false, Type.IsValueType: true })
+                LoadLocalAddress(field.Local, method, locals);
+            else
+                LoadLocal(field.Local, method, locals);
+        }
+
+        var instructions = method.CilMethodBody!.Instructions;
+        for (var i = 0; i < field.Chain.Count - 1; i++)
+        {
+            var parent = field.Chain[i];
+            instructions.Add(parent.IsStatic ? CilOpCodes.Ldsflda : CilOpCodes.Ldflda, parent.ToFieldDescriptor());
+        }
     }
 
     private static void StoreToOperand(IOperand operand, MethodDefinition method,
@@ -238,11 +293,11 @@ public static partial class IlGenerator
 
                 // stfld wants the object underneath the value, but the value is already on the stack, so
                 // park it in a temporary while we load the object.
-                var scratch = new CilLocalVariable(fieldDescriptor.Signature!.FieldType);
+                var scratch = new CilLocalVariable(field.Field.FieldType.ToTypeSignature());
                 method.CilMethodBody!.LocalVariables.Add(scratch);
 
                 instructions.Add(CilOpCodes.Stloc, scratch);
-                LoadLocal(field.Local, method, locals);
+                LoadFieldReceiver(field, method, locals);
                 instructions.Add(CilOpCodes.Ldloc, scratch);
                 instructions.Add(CilOpCodes.Stfld, fieldDescriptor);
                 break;
@@ -255,7 +310,7 @@ public static partial class IlGenerator
 
                 instructions.Add(CilOpCodes.Stloc, elementScratch);
                 LoadLocal(arrayAccess.Array, method, locals);
-                LoadOperand(arrayAccess.Index, method, locals, writeLine);
+                LoadArrayIndex(arrayAccess, method, locals, writeLine);
                 instructions.Add(CilOpCodes.Ldloc, elementScratch);
                 instructions.Add(CilOpCodes.Stelem, elementType.ToTypeSignature().ToTypeDefOrRef());
                 break;

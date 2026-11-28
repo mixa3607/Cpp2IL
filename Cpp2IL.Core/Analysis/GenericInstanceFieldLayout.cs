@@ -3,7 +3,6 @@ using System.Linq;
 using System.Reflection;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
-using LibCpp2IL.BinaryStructures;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -11,22 +10,29 @@ namespace Cpp2IL.Core.Analysis;
 public static class GenericInstanceFieldLayout
 {
     public static FieldAnalysisContext? FindFieldAtOffset(TypeAnalysisContext definition, long targetOffset)
-        => FindFieldAtOffset(definition, [], targetOffset);
+        => FieldsWithOffsets(definition, []).FirstOrDefault(f => f.Offset == targetOffset).Field;
 
     public static FieldAnalysisContext? FindFieldAtOffset(GenericInstanceTypeAnalysisContext instance, long targetOffset)
-        => FindFieldAtOffset(instance.GenericType, instance.GenericArguments, targetOffset);
+        => FieldsWithOffsets(instance.GenericType, instance.GenericArguments).FirstOrDefault(f => f.Offset == targetOffset).Field;
 
-    private static FieldAnalysisContext? FindFieldAtOffset(
+    internal static IEnumerable<(FieldAnalysisContext Field, long Offset)> FieldsWithOffsets(TypeAnalysisContext owner)
+        => owner is GenericInstanceTypeAnalysisContext instance
+            ? FieldsWithOffsets(instance.GenericType, instance.GenericArguments)
+            : FieldsWithOffsets(owner, []);
+
+    private static IEnumerable<(FieldAnalysisContext Field, long Offset)> FieldsWithOffsets(
         TypeAnalysisContext definition,
-        IReadOnlyList<TypeAnalysisContext> typeArguments,
-        long targetOffset)
+        IReadOnlyList<TypeAnalysisContext> typeArguments)
     {
+        if ((definition.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.ExplicitLayout)
+            yield break;
+
         var pointerSize = definition.AppContext.Binary.PointerSizeBytes;
 
         // TODO Support anything outside single-class / empty-base hierarchies.
         for (var baseType = definition.BaseType; baseType != null; baseType = baseType.BaseType)
             if (baseType.Fields.Any(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0))
-                return null;
+                yield break;
 
         // Unboxed value-type structs start at offset 0; heap objects start after the 2-pointer Il2CppObject header.
         var offset = definition.IsValueType ? 0L : 2L * pointerSize;
@@ -39,17 +45,15 @@ public static class GenericInstanceFieldLayout
 
             var fieldType = Substitute(field.FieldType, typeArguments);
             if (GetSizeAndAlignment(fieldType, pointerSize, visited) is not var (size, alignment))
-                return null;
+                yield break;
 
             offset = (offset + alignment - 1) & ~(alignment - 1);
 
-            if (offset == targetOffset)
-                return field;
+            yield return (field, offset);
 
             offset += size;
         }
 
-        return null;
     }
 
     private static TypeAnalysisContext Substitute(TypeAnalysisContext type, IReadOnlyList<TypeAnalysisContext> typeArguments)
@@ -58,6 +62,14 @@ public static class GenericInstanceFieldLayout
             return type;
 
         return GenericInstantiation.Instantiate(type, typeArguments, []);
+    }
+
+    internal static long ValueTypeSize(TypeAnalysisContext type, int pointerSize)
+    {
+        if (type is not GenericInstanceTypeAnalysisContext)
+            return TypeSizes.UnboxedSize(type, pointerSize);
+
+        return GetSizeAndAlignment(type, pointerSize, [])?.Size ?? 0;
     }
 
     private static (long Size, long Alignment)? GetSizeAndAlignment(
@@ -88,7 +100,7 @@ public static class GenericInstanceFieldLayout
             ? (g.GenericType, (IReadOnlyList<TypeAnalysisContext>)g.GenericArguments)
             : (fieldType, []);
 
-        if (!visited.Add(def))
+        if ((def.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.ExplicitLayout || !visited.Add(def))
             return null;
 
         try

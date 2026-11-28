@@ -1,7 +1,9 @@
+using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using LibCpp2IL.BinaryStructures;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -14,7 +16,7 @@ public static partial class MetadataResolver
     /// typed (a field load types its result, which is the base of the next load), more offsets
     /// resolve, so this is re-run until it stops finding new fields.
     /// </summary>
-    public static bool ResolveFieldOffsets(MethodAnalysisContext method)
+    public static bool ResolveFieldOffsets(MethodAnalysisContext method, bool includeNested = false)
     {
         var changed = false;
 
@@ -31,49 +33,132 @@ public static partial class MetadataResolver
                 if (memory.Index != null || memory.Scale != 0)
                     continue;
 
-                if (memory.Base is not LocalVariable local || local?.Type == null)
+                if (memory.Base is not LocalVariable { Type: { } localType } local
+                    || memory.Addend is < 0 or > int.MaxValue)
                     continue;
 
-                // check if static field access
-                var staticOwner = (local.Type as StaticFieldStorageTypeAnalysisContext)?.OwnerType;
-                var owner = staticOwner ?? local.Type;
-                var genericOwner = owner as GenericInstanceTypeAnalysisContext;
+                var isStatic = localType is StaticFieldStorageTypeAnalysisContext;
+                var owner = localType switch
+                {
+                    StaticFieldStorageTypeAnalysisContext storage => storage.OwnerType,
+                    ByRefTypeAnalysisContext { ElementType: { IsValueType: true } element } => element,
+                    _ => localType
+                };
 
-                FieldAnalysisContext? field;
-                if (genericOwner != null && staticOwner == null)
-                {
-                    // metadata has all-0 offsets for generic definitions, so recompute layout
-                    field = GenericInstanceFieldLayout.FindFieldAtOffset(genericOwner, memory.Addend);
-                }
-                else if (staticOwner == null && owner.GenericParameters.Count > 0)
-                {
-                    field = GenericInstanceFieldLayout.FindFieldAtOffset(owner, memory.Addend);
-                }
-                else
-                {
-                    // an inherited field exists on the base type but sits at the same offset in the
-                    // derived layout, so the whole chain is searched
-                    field = null;
-                    for (var candidateOwner = genericOwner?.GenericType ?? owner; candidateOwner != null && field == null; candidateOwner = candidateOwner.BaseType)
-                        field = candidateOwner.Fields.FirstOrDefault(f => f.IsStatic == (staticOwner != null)
-                            && (f.Attributes & FieldAttributes.Literal) == 0 // consts have no storage but their metadata offset is 0, which would match
-                            && f.BackingData?.FieldOffset == memory.Addend);
-                }
-
-                if (field == null) // TODO: Support nested fields (Field1.Field2.Field3)
+                if (localType is ByRefTypeAnalysisContext && memory.Addend == 0
+                    && (owner.Type.IsIl2CppPrimitive() || owner.IsEnumType || IsWholeValueAccess(instruction, i, owner, method)))
                     continue;
 
-                // make sure we have a full GIT for field access. open type is bad.
-                if (genericOwner != null)
-                    field = new ConcreteGenericFieldAnalysisContext(field, genericOwner);
+                if (FindFieldChain(owner, isStatic, memory.Addend, includeNested) is not { } chain)
+                    continue;
 
-                instruction.SetOperand(i, new FieldReference(field, local, (int)memory.Addend));
+                instruction.SetOperand(i, new FieldReference(chain, local, (int)memory.Addend));
                 changed = true;
             }
         }
 
         return changed;
     }
+
+    private static bool IsWholeValueAccess(Instruction instruction, int operandIndex,
+        TypeAnalysisContext element, MethodAnalysisContext method) =>
+        instruction.OpCode switch
+        {
+            OpCode.Move => instruction.Operands[1 - operandIndex] switch
+            {
+                LocalVariable { Type: { } type } => type.FullName == element.FullName,
+                FieldReference field => field.Field.FieldType.FullName == element.FullName,
+                _ => false
+            },
+            OpCode.Return => method.ReturnType.FullName == element.FullName,
+            _ => false
+        };
+
+    internal static IReadOnlyList<FieldAnalysisContext>? FindFieldChain(TypeAnalysisContext owner,
+        bool isStatic, long targetOffset, bool includeNested = true)
+    {
+        if (FindExactField(owner, isStatic, targetOffset) is { } exact)
+            return [exact];
+        if (!includeNested || (owner.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.ExplicitLayout)
+            return null;
+
+        var pointerSize = owner.AppContext.Binary.PointerSizeBytes;
+        FieldAnalysisContext? match = null;
+        long innerOffset = 0;
+
+        foreach (var (field, offset) in EnumerateFields(owner, isStatic))
+        {
+            if (offset >= targetOffset || offset < 0)
+                continue;
+
+            var relativeOffset = targetOffset - offset;
+            if (!field.FieldType.IsValueType
+                || field.FieldType.IsEnumType
+                || relativeOffset >= GenericInstanceFieldLayout.ValueTypeSize(field.FieldType, pointerSize))
+                continue;
+
+            // Never guess when two fields describe this address.
+            if (match != null)
+                return null;
+
+            match = field;
+            innerOffset = relativeOffset;
+        }
+
+        if (match == null || (match.FieldType.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.ExplicitLayout)
+            return null;
+
+        return FindFieldChain(match.FieldType, false, innerOffset) is { } children
+            ? [match, ..children]
+            : null;
+    }
+
+    private static FieldAnalysisContext? FindExactField(TypeAnalysisContext owner, bool isStatic, long offset)
+    {
+        if (!isStatic && owner is GenericInstanceTypeAnalysisContext instance)
+            return GenericInstanceFieldLayout.FindFieldAtOffset(instance, offset) is { } field ? OnOwner(field, owner) : null;
+        if (!isStatic && owner.GenericParameters.Count > 0)
+            return GenericInstanceFieldLayout.FindFieldAtOffset(owner, offset);
+
+        // Keep the existing nearest declaring type's exact match, except for an
+        // ambiguous field in an explicit-layout value type.
+        for (var current = owner; current != null; current = current.BaseType)
+        {
+            var matches = DeclaredFields(current, isStatic).Where(field => field.Offset == offset);
+            var match = current.IsValueType && (current.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.ExplicitLayout
+                ? matches.Take(2).ToArray() is [var unique] ? unique : null
+                : matches.FirstOrDefault();
+            if (match != null)
+                return OnOwner(match, current);
+        }
+        return null;
+    }
+
+    private static IEnumerable<(FieldAnalysisContext Field, long Offset)> EnumerateFields(TypeAnalysisContext owner, bool isStatic)
+    {
+        if (!isStatic && (owner is GenericInstanceTypeAnalysisContext || owner.GenericParameters.Count > 0))
+        {
+            foreach (var (field, offset) in GenericInstanceFieldLayout.FieldsWithOffsets(owner))
+                yield return (OnOwner(field, owner), offset);
+            yield break;
+        }
+
+        // Field offsets from metadata already have the object header removed for value types.
+        for (var current = owner; current != null; current = isStatic ? null : current.BaseType)
+        {
+            foreach (var field in DeclaredFields(current, isStatic))
+                yield return (OnOwner(field, current), field.Offset);
+        }
+    }
+
+    private static IEnumerable<FieldAnalysisContext> DeclaredFields(TypeAnalysisContext owner, bool isStatic)
+        => ((owner as GenericInstanceTypeAnalysisContext)?.GenericType ?? owner).Fields
+            .Where(field => field.IsStatic == isStatic && (field.Attributes & FieldAttributes.Literal) == 0);
+
+    private static FieldAnalysisContext OnOwner(FieldAnalysisContext field, TypeAnalysisContext owner)
+        => owner is GenericInstanceTypeAnalysisContext instance
+            ? new ConcreteGenericFieldAnalysisContext(field, instance)
+            : field;
 
     // Because of il2cpp fields (like cctor_finished_or_no_cctor) [local @ reg+offset] sometimes can't be resolved, but this works for now
     private static void ResolveGetter(MethodAnalysisContext method)
