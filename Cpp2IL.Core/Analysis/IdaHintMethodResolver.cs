@@ -9,6 +9,7 @@ namespace Cpp2IL.Core.Analysis;
 public static class IdaHintMethodResolver
 {
     private static readonly ConcurrentDictionary<ApplicationAnalysisContext, ConcurrentDictionary<ulong, MethodAnalysisContext?>> CallCache = new();
+    private static readonly ConcurrentDictionary<(ApplicationAnalysisContext App, string Symbol), MethodAnalysisContext?> MathCache = new();
 
     private static readonly Dictionary<string, (string[] TypeNames, string MethodName, int ParamCount, bool IsDouble)> CrtMathAllowlist = new(StringComparer.Ordinal)
     {
@@ -90,26 +91,34 @@ public static class IdaHintMethodResolver
                 return resolved;
         }
 
-        if (GetNormalizedSymbol(app, target) is { } sym && CrtMathAllowlist.TryGetValue(sym, out var spec))
+        return GetNormalizedSymbol(app, target) is { } symbol ? ResolveMathMethod(app, symbol) : null;
+    }
+
+    internal static MethodAnalysisContext? ResolveMathMethod(ApplicationAnalysisContext app, string symbol)
+        => CrtMathAllowlist.ContainsKey(symbol)
+            ? MathCache.GetOrAdd((app, symbol), key => ResolveMathMethodUncached(key.App, CrtMathAllowlist[key.Symbol]))
+            : null;
+
+    private static MethodAnalysisContext? ResolveMathMethodUncached(ApplicationAnalysisContext app,
+        (string[] TypeNames, string MethodName, int ParamCount, bool IsDouble) spec)
+    {
+        var expectedType = spec.IsDouble ? "System.Double" : "System.Single";
+        foreach (var typeName in spec.TypeNames)
         {
-            var expectedType = spec.IsDouble ? "System.Double" : "System.Single";
-            foreach (var typeName in spec.TypeNames)
-            {
-                if (app.LibCpp2IlContext.ReflectionCache.GetTypeByFullName(typeName) is not { } typeDef
-                    || app.ResolveContextForType(typeDef) is not { } typeCtx)
-                    continue;
+            if (app.LibCpp2IlContext.ReflectionCache.GetTypeByFullName(typeName) is not { } typeDef
+                || app.ResolveContextForType(typeDef) is not { } typeCtx)
+                continue;
 
-                var methodName = typeName == "System.MathF" && spec.MethodName == "Ceil" ? "Ceiling" : spec.MethodName;
-                var match = typeCtx.Methods.FirstOrDefault(m =>
-                    m.IsStatic
-                    && m.Name == methodName
-                    && m.ReturnType.FullName == expectedType
-                    && m.Parameters.Count == spec.ParamCount
-                    && m.Parameters.All(p => p.ParameterType.FullName == expectedType));
+            var methodName = typeName == "System.MathF" && spec.MethodName == "Ceil" ? "Ceiling" : spec.MethodName;
+            var match = typeCtx.Methods.FirstOrDefault(m =>
+                m.IsStatic
+                && m.Name == methodName
+                && m.ReturnType.FullName == expectedType
+                && m.Parameters.Count == spec.ParamCount
+                && m.Parameters.All(p => p.ParameterType.FullName == expectedType));
 
-                if (match != null)
-                    return match;
-            }
+            if (match != null)
+                return match;
         }
 
         return null;
