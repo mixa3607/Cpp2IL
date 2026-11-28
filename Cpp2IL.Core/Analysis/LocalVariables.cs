@@ -70,6 +70,9 @@ public static class LocalVariables
         }
 
         method.Locals = locals.Select(kv => kv.Value).ToList();
+        StackStructRecovery.CaptureStackCopies(method);
+        StackStructRecovery.CaptureHiddenReturnBuffers(method);
+        ArrayRecovery.CaptureStructCopies(method);
 
         // Return local names
         var retValIndex = 0;
@@ -147,6 +150,7 @@ public static class LocalVariables
         }
 
         method.ParameterLocals = paramLocals;
+        PreserveAddressedThisSpill(method);
 
         // the hidden return buffer takes the first argument register. we type it as the return
         // type so stores into it resolve to fields
@@ -156,6 +160,38 @@ public static class LocalVariables
         {
             bufferLocal.Name = "returnBuffer";
             bufferLocal.Type = method.ReturnType;
+        }
+    }
+
+    // A stack address alone does not overwrite a saved receiver. SSA splits the
+    // spill because the address may be used for a later write; initialize the new
+    // storage from the old version when the receiver is its sole reaching write.
+    private static void PreserveAddressedThisSpill(MethodAnalysisContext method)
+    {
+        if (method.IsStatic || method.ParameterLocals.FirstOrDefault(local => local.IsThis) is not { } receiver)
+            return;
+
+        var cfg = method.ControlFlowGraph!;
+        foreach (var spill in cfg.Instructions.Where(instruction => instruction is
+                     { OpCode: OpCode.Move, Operands: [LocalVariable, var source] } && source == receiver).ToArray())
+        {
+            var original = (LocalVariable)spill.Operands[0];
+            if (StackStructRecovery.StackOffsetOf(original) == null
+                || cfg.Instructions.Any(instruction => instruction != spill && instruction.Destination is LocalVariable written
+                    && written.Register.Number == original.Register.Number))
+                continue;
+
+            var addresses = cfg.Instructions.SelectMany(instruction => instruction.Operands.OfType<AddressOf>()
+                .Where(address => address.Target is LocalVariable local && local.Register.Number == original.Register.Number)
+                .Select(address => (Instruction: instruction, Slot: (LocalVariable)address.Target))).Take(2).ToArray();
+            if (addresses is not [(var takeAddress, var slot)] || slot == original
+                || takeAddress.OpCode != OpCode.Move || cfg.FindBlockByInstruction(takeAddress) is not { } block
+                || cfg.FindBlockByInstruction(spill) is not { } producer
+                || (producer == block ? block.Instructions.IndexOf(spill) >= block.Instructions.IndexOf(takeAddress)
+                    : method.DominatorInfo?.Dominates(producer, block) != true))
+                continue;
+
+            block.Instructions.Insert(block.Instructions.IndexOf(takeAddress), new Instruction(-1, OpCode.Move, slot, original));
         }
     }
 
@@ -355,32 +391,31 @@ public static class LocalVariables
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
-            if (!instruction.IsCall || instruction.Operands[0] is not MethodAnalysisContext calledMethod)
+            if (!instruction.IsCall)
                 continue;
 
             var firstArg = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
-
-            // the receiver of a value type's instance method is a pointer to the value
-            if (!calledMethod.IsStatic && firstArg < instruction.Operands.Count
-                && instruction.Operands[firstArg] is AddressOf { Target: LocalVariable receiver }
-                && calledMethod.DeclaringType is { IsValueType: true } declaringType)
-                changed |= SetTypeIfUnknown(receiver, declaringType);
-
-            var paramOffset = firstArg + (calledMethod.IsStatic ? 0 : 1);
-
-            for (var i = paramOffset; i < instruction.Operands.Count; i++)
-            {
-                var parameterIndex = i - paramOffset;
-                if (parameterIndex > calledMethod.Parameters.Count - 1) // Probably MethodInfo*
-                    continue;
-
+            for (var i = firstArg; i < instruction.Operands.Count; i++)
                 if (instruction.Operands[i] is AddressOf { Target: LocalVariable referenced }
-                    && calledMethod.Parameters[parameterIndex].ParameterType is ByRefTypeAnalysisContext { ElementType: { } referencedType })
-                    changed |= SetTypeIfUnknown(referenced, referencedType);
-            }
+                    && ManagedAddressedType(instruction, i) is { } type)
+                    changed |= SetTypeIfUnknown(referenced, type);
         }
 
         return changed;
+    }
+
+    internal static TypeAnalysisContext? ManagedAddressedType(Instruction instruction, int operandIndex)
+    {
+        if (!instruction.IsCall || instruction.Operands[0] is not MethodAnalysisContext calledMethod)
+            return null;
+
+        var firstArg = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (!calledMethod.IsStatic && operandIndex == firstArg)
+            return calledMethod.DeclaringType is { IsValueType: true } declaringType ? declaringType : null;
+
+        var index = operandIndex - firstArg - (calledMethod.IsStatic ? 0 : 1);
+        return index >= 0 && index < calledMethod.Parameters.Count
+            && calledMethod.Parameters[index].ParameterType is ByRefTypeAnalysisContext byRef ? byRef.ElementType : null;
     }
 
     // Fills in a local's type only when it is currently unknown, keeping propagation monotonic (a

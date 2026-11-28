@@ -77,47 +77,41 @@ public static class UnboxRecovery
                 for (var i = 0; i < candidate.Instructions.Count; i++)
                 {
                     var instruction = candidate.Instructions[i];
-                    if (instruction is not { OpCode: OpCode.Move or OpCode.Return }
-                        || instruction.Operands.Count == 0
-                        || instruction.Operands[^1] is not MemoryOperand
-                        {
-                            Index: null, Scale: 0, Base: LocalVariable source, Addend: >= PayloadOffset and <= int.MaxValue
-                        } memory || source != cast.Object)
-                        continue;
-
-                    var readType = instruction.OpCode == OpCode.Return ? method.ReturnType
-                        : instruction.Destination switch
-                        {
-                            LocalVariable destination => destination.Type,
-                            FieldReference field => field.Field.FieldType,
-                            _ => null,
-                        };
-                    var box = instruction is { OpCode: OpCode.Move, Destination: LocalVariable slot }
-                        ? FindImmediateBox(cfg, candidate, i, slot)
-                        : null;
-                    if (box != null)
-                        readType = (TypeAnalysisContext)box.Operands[1];
-
-                    var offset = memory.Addend - PayloadOffset;
-                    IOperand? payload = null;
-                    if (offset == 0 && SameType(readType, cast.Type))
-                        payload = unboxed;
-                    else if (cast.Type.IsValueType
-                        && MetadataResolver.FindFieldChain(cast.Type, false, offset) is { } chain
-                        && SameType(readType, chain[^1].FieldType))
-                        payload = new FieldReference(chain, unboxed, (int)offset);
-
-                    if (payload != null)
+                    for (var operandIndex = 0; operandIndex < instruction.Operands.Count; operandIndex++)
                     {
+                        if (instruction.Operands[operandIndex] is not MemoryOperand
+                            {
+                                Index: null, Scale: 0, Base: LocalVariable source, Addend: >= PayloadOffset and <= int.MaxValue
+                            } memory || source != cast.Object)
+                            continue;
+
+                        var box = instruction is { OpCode: OpCode.Move, Destination: LocalVariable slot } && operandIndex == 1
+                            ? FindImmediateBox(cfg, candidate, i, slot)
+                            : null;
+                        var readType = box?.Operands[1] as TypeAnalysisContext
+                            ?? OperandReadType(method, instruction, operandIndex);
+                        if (readType == null)
+                            continue;
+
+                        var offset = memory.Addend - PayloadOffset;
+                        IOperand? payload = null;
+                        if (offset == 0 && SameType(readType, cast.Type))
+                            payload = unboxed;
+                        else if (cast.Type.IsValueType && MetadataResolver.FindFieldChainForAccess(cast.Type, offset, readType) is { } chain)
+                            payload = new FieldReference(chain, unboxed, (int)offset);
+
+                        if (payload == null)
+                            continue;
+
                         recoveredPayload = true;
-                        if (box != null)
+                        if (box == null)
+                            instruction.SetOperand(operandIndex, payload);
+                        else
                         {
                             box.SetOperand(2, payload);
                             instruction.OpCode = OpCode.Nop;
                             instruction.SetOperands();
                         }
-                        else
-                            instruction.SetOperand(instruction.Operands.Count - 1, payload);
                     }
                 }
             }
@@ -140,6 +134,26 @@ public static class UnboxRecovery
             cfg.RemoveUnreachableBlocks();
             DeadCodeEliminator.Run(cfg);
         }
+    }
+
+    private static TypeAnalysisContext? OperandReadType(MethodAnalysisContext method, Instruction instruction, int operandIndex)
+    {
+        if (instruction.OpCode == OpCode.Return)
+            return method.ReturnType;
+        if (instruction.OpCode == OpCode.Move && operandIndex == 1)
+            return instruction.Destination switch
+            {
+                LocalVariable destination => destination.Type,
+                FieldReference field => field.Field.FieldType,
+                _ => null
+            };
+        if (!instruction.IsCall || instruction.Operands[0] is not MethodAnalysisContext target)
+            return null;
+
+        var parameterIndex = operandIndex - (instruction.OpCode == OpCode.Call ? 2 : 1) - (target.IsStatic ? 0 : 1);
+        return parameterIndex >= 0 && parameterIndex < target.Parameters.Count
+            ? target.Parameters[parameterIndex].ParameterType
+            : null;
     }
 
     private static Instruction? FindImmediateBox(ISILControlFlowGraph cfg, Block block, int index, LocalVariable slot)

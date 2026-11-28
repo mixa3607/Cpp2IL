@@ -113,6 +113,24 @@ public static partial class MetadataResolver
             : null;
     }
 
+    // At the start of a nested value both the whole value and its first field
+    // share an address. An expected access type can distinguish those cases.
+    internal static IReadOnlyList<FieldAnalysisContext>? FindFieldChainForAccess(
+        TypeAnalysisContext owner, long targetOffset, TypeAnalysisContext? expectedType)
+    {
+        if (FindFieldChain(owner, false, targetOffset) is not { } chain)
+            return null;
+        var fieldType = chain[^1].FieldType;
+        if (expectedType == null || fieldType.FullName == expectedType.FullName
+            || expectedType.FullName == "System.Object" && !fieldType.IsValueType && fieldType is not GenericParameterTypeAnalysisContext)
+            return chain;
+
+        if (!fieldType.IsValueType || fieldType.IsEnumType || fieldType.FullName == owner.FullName
+            || FindFieldChainForAccess(fieldType, 0, expectedType) is not { } firstField)
+            return null;
+        return [.. chain, .. firstField];
+    }
+
     private static FieldAnalysisContext? FindExactField(TypeAnalysisContext owner, bool isStatic, long offset)
     {
         if (!isStatic && owner is GenericInstanceTypeAnalysisContext instance)

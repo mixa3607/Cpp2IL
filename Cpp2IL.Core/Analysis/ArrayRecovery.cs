@@ -10,6 +10,8 @@ namespace Cpp2IL.Core.Analysis;
 // Turns the raw Il2CppArray layout (header, then length, then inline elements) back into array ops
 public static class ArrayRecovery
 {
+    private const string StructCopyTailsKey = "ArrayRecovery.StructCopyTails";
+
     private static readonly HashSet<string> ArrayNewFunctions =
     [
         "SzArrayNew",
@@ -23,9 +25,195 @@ public static class ArrayRecovery
 
     public static void Run(MethodAnalysisContext method)
     {
+        RecoverPointerLoops(method);
         RecoverAccesses(method);
+        RemoveCopiedTails(method);
         RecoverStructElementAddresses(method);
         GroupInitialisers(method.ControlFlowGraph!);
+    }
+
+    // A 24-byte native copy can be lifted as a typed aggregate move followed by
+    // an unrelated-looking scalar store. Preserve the original shared source.
+    internal static void CaptureStructCopies(MethodAnalysisContext method)
+    {
+        Dictionary<Instruction, Instruction>? copies = null;
+        foreach (var block in method.ControlFlowGraph!.Blocks)
+        {
+            for (var i = 0; i + 3 < block.Instructions.Count; i++)
+            {
+                if (block.Instructions[i] is not { OpCode: OpCode.Move, Operands: [LocalVariable head, LocalVariable source] }
+                    || !head.Register.Name.StartsWith("xmm", StringComparison.Ordinal)
+                    || StackStructRecovery.StackOffsetOf(source) is not { } sourceOffset
+                    || block.Instructions[i + 1] is not { OpCode: OpCode.Move, Operands: [LocalVariable tail, LocalVariable sourceTail] }
+                    || !tail.Register.Name.StartsWith("xmm", StringComparison.Ordinal)
+                    || StackStructRecovery.StackOffsetOf(sourceTail) != sourceOffset + 16
+                    || block.Instructions[i + 2] is not { OpCode: OpCode.Move, Operands: [MemoryOperand output, var headValue] }
+                    || headValue != head
+                    || block.Instructions[i + 3] is not { OpCode: OpCode.Move, Operands: [MemoryOperand outputTail, var tailValue] }
+                    || tailValue != tail || outputTail.Base != output.Base || outputTail.Index != output.Index
+                    || outputTail.Scale != output.Scale || outputTail.Addend != output.Addend + 16)
+                    continue;
+
+                (copies ??= []).Add(block.Instructions[i + 2], block.Instructions[i + 3]);
+            }
+        }
+        if (copies != null)
+            method.PutExtraData(StructCopyTailsKey, copies);
+    }
+
+    private static void RemoveCopiedTails(MethodAnalysisContext method)
+    {
+        if (method.GetExtraData<Dictionary<Instruction, Instruction>>(StructCopyTailsKey) is not { Count: > 0 } copies)
+            return;
+        foreach (var (head, tail) in copies)
+        {
+            if (head is not { OpCode: OpCode.Move, Operands: [ArrayAccess { Array.Type: SzArrayTypeAnalysisContext type }, _] }
+                || !type.ElementType.IsValueType || MetadataElementSize(type.ElementType, method.AppContext.Binary.PointerSizeBytes) != 24
+                || tail.OpCode != OpCode.Move)
+                continue;
+
+            tail.OpCode = OpCode.Nop;
+            tail.SetOperands();
+        }
+        copies.Clear();
+    }
+
+    // Replace the native cursor itself with an element index when all its uses are
+    // element accesses and fixed-stride increments. Snapshot the array at the point
+    // where the native address was formed, since its original source may be mutable.
+    private static void RecoverPointerLoops(MethodAnalysisContext method)
+    {
+        var cfg = method.ControlFlowGraph!;
+        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        var initializers = cfg.Instructions.Where(instruction => instruction is
+            { OpCode: OpCode.Add, Operands: [LocalVariable, var array, Immediate start] }
+            && start.Value == ElementsOffset(pointerSize) && OperandType(array) is SzArrayTypeAnalysisContext).ToArray();
+        if (initializers.Length == 0)
+            return;
+
+        var writes = cfg.Instructions.Where(instruction => instruction.Destination is LocalVariable)
+            .GroupBy(instruction => (LocalVariable)instruction.Destination!)
+            .ToDictionary(group => group.Key, group => group.ToArray());
+        var blocks = cfg.Blocks.SelectMany(block => block.Instructions.Select(instruction => (block, instruction)))
+            .ToDictionary(site => site.instruction, site => site.block);
+        var uses = CollectUses(cfg);
+        DominatorInfo? dominators = null;
+
+        foreach (var initialize in initializers)
+        {
+            if (initialize is not { OpCode: OpCode.Add, Operands: [LocalVariable cursor, var source, _] }
+                || OperandType(source) is not SzArrayTypeAnalysisContext arrayType
+                || writes[cursor] is not { Length: >= 2 } definitions || !uses.TryGetValue(cursor, out var sites))
+                continue;
+
+            var elementType = arrayType.ElementType;
+            var primitiveSize = ElementSize(elementType, pointerSize);
+            var stride = primitiveSize > 0 ? primitiveSize : MetadataElementSize(elementType, pointerSize);
+            var steps = definitions.Where(instruction => instruction != initialize).ToHashSet();
+            if (stride <= 0 || !steps.All(instruction => instruction is
+                { OpCode: OpCode.Add, Operands: [_, LocalVariable previous, Immediate step] }
+                && previous == cursor && step.Value == stride))
+                continue;
+
+            var accesses = new List<(Instruction Instruction, int Index, MemoryOperand Memory)>();
+            var valid = true;
+            foreach (var (instruction, index) in sites)
+            {
+                if (steps.Contains(instruction))
+                    continue;
+                if (instruction.Operands[index] is not MemoryOperand { Index: null, Scale: 0 } memory
+                    || memory.Base != cursor || memory.Addend < 0 || memory.Addend >= stride
+                    || (primitiveSize > 0 ? memory.Addend != 0
+                        : !IsWholeStructAccess(instruction, index, elementType, memory.Addend)
+                          && StructElementField(instruction, index, elementType, memory.Addend) == null))
+                {
+                    valid = false;
+                    break;
+                }
+                accesses.Add((instruction, index, memory));
+            }
+
+            if (!valid || accesses.Count == 0)
+                continue;
+
+            dominators ??= new DominatorInfo(cfg);
+            var initializerBlock = blocks[initialize];
+            var initializerIndex = initializerBlock.Instructions.IndexOf(initialize);
+            if (!steps.Concat(accesses.Select(access => access.Instruction)).All(instruction => blocks[instruction] == initializerBlock
+                    ? initializerBlock.Instructions.IndexOf(instruction) > initializerIndex
+                    : dominators.Dominates(initializerBlock, blocks[instruction])))
+                continue;
+
+            var array = NewLocal(method, "steppedArray", arrayType);
+            initializerBlock.Instructions.Insert(initializerIndex, new Instruction(-1, OpCode.Move, array, source));
+            var counter = steps.Count == 1
+                ? FindLockstepCounter(writes, blocks, uses, initialize, steps.Single(), accesses.Select(access => access.Instruction))
+                : null;
+            if (counter == null)
+            {
+                counter = cursor;
+                counter.Type = method.AppContext.SystemTypes.SystemInt64Type;
+                initialize.OpCode = OpCode.Move;
+                initialize.ResultTypeHint = null;
+                initialize.SetOperands(counter, new Immediate(0));
+                foreach (var step in steps)
+                {
+                    step.ResultTypeHint = counter.Type;
+                    step.SetOperand(2, new Immediate(1));
+                }
+            }
+            else
+            {
+                counter.Type ??= method.AppContext.SystemTypes.SystemInt32Type;
+                foreach (var obsolete in definitions)
+                {
+                    obsolete.OpCode = OpCode.Nop;
+                    obsolete.SetOperands();
+                }
+            }
+            foreach (var (instruction, index, memory) in accesses)
+            {
+                var access = new ArrayAccess(array, counter);
+                if (primitiveSize > 0 || IsWholeStructAccess(instruction, index, elementType, memory.Addend))
+                    SetAccess(method, instruction, index, access,
+                        instruction.Destination is LocalVariable loaded && writes[loaded].Length == 1);
+                else
+                    SetStructField(method, blocks[instruction], instruction, index, access, elementType, memory.Addend);
+            }
+        }
+    }
+
+    private static LocalVariable? FindLockstepCounter(Dictionary<LocalVariable, Instruction[]> writes,
+        Dictionary<Instruction, Block> blocks, Dictionary<LocalVariable, List<(Instruction Instruction, int OperandIndex)>> uses,
+        Instruction initialize, Instruction step, IEnumerable<Instruction> reads)
+    {
+        var initializerBlock = blocks[initialize];
+        var stepBlock = blocks[step];
+        if (initializerBlock == stepBlock)
+            return null;
+
+        foreach (var (counter, definitions) in writes)
+        {
+            if (definitions is not [var start, var increment]
+                || counter.Type is { FullName: not ("System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64") }
+                || start is not { OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] }
+                || increment is not { OpCode: OpCode.Add, Operands: [_, LocalVariable previous, Immediate { Value: 1 }] }
+                || previous != counter || blocks[start] != initializerBlock || blocks[increment] != stepBlock
+                || uses[counter].Any(use => use.Instruction.Operands[use.OperandIndex] is AddressOf))
+                continue;
+
+            if (!ReadsBetween(initializerBlock, initialize, start) && !ReadsBetween(stepBlock, step, increment))
+                return counter;
+        }
+
+        return null;
+
+        bool ReadsBetween(Block block, Instruction first, Instruction second)
+        {
+            var left = block.Instructions.IndexOf(first);
+            var right = block.Instructions.IndexOf(second);
+            return block.Instructions.Skip(Math.Min(left, right) + 1).Take(Math.Max(0, Math.Abs(left - right) - 1)).Any(reads.Contains);
+        }
     }
 
     private static void RecoverAccesses(MethodAnalysisContext method)
@@ -36,7 +224,7 @@ public static class ArrayRecovery
             RecoverAllocation(instruction);
 
         var definitions = SingleDefinitions(cfg);
-        Dictionary<LocalVariable, List<Instruction>>? writes = null;
+        Dictionary<LocalVariable, Instruction[]>? writes = null;
         foreach (var block in cfg.Blocks)
         {
             foreach (var instruction in block.Instructions.ToArray())
@@ -55,7 +243,7 @@ public static class ArrayRecovery
 
                     if (DirectAccess(memory, pointerSize) is { } direct)
                     {
-                        SetAccess(instruction, i, direct);
+                        SetAccess(method, instruction, i, direct, IsOnlyDefinition(instruction, definitions));
                         continue;
                     }
 
@@ -75,14 +263,15 @@ public static class ArrayRecovery
                     {
                         writes ??= cfg.Instructions.Where(insn => insn.Destination is LocalVariable)
                             .GroupBy(insn => (LocalVariable)insn.Destination!)
-                            .ToDictionary(group => group.Key, group => group.ToList());
+                            .ToDictionary(group => group.Key, group => group.ToArray());
                         if (primitiveSize > 0 && IsByteCursor(cursor, elementSize, offset, writes))
                         {
                             if (cursor.Type == null)
                                 cursor.Type = method.AppContext.SystemTypes.SystemInt64Type;
                             foreach (var write in writes[cursor].Where(write => write.OpCode == OpCode.Add))
                                 write.ResultTypeHint = cursor.Type;
-                            SetAccess(instruction, i, new ByteOffsetAccess(address.Array, cursor, offset, elementSize));
+                            SetAccess(method, instruction, i, new ByteOffsetAccess(address.Array, cursor, offset, elementSize),
+                                IsOnlyDefinition(instruction, definitions));
                         }
                         continue;
                     }
@@ -96,46 +285,76 @@ public static class ArrayRecovery
                         continue;
 
                     var access = new ArrayAccess(address.Array, address.Root is { } index ? index : new Immediate(elementOffset));
-                    if (primitiveSize > 0)
+                    if (primitiveSize > 0 || IsWholeStructAccess(instruction, i, elementType, fieldOffset))
                     {
                         if (fieldOffset == 0)
-                            SetAccess(instruction, i, access);
+                            SetAccess(method, instruction, i, access, IsOnlyDefinition(instruction, definitions));
                         continue;
                     }
 
-                    // At sub-offset zero a whole struct load and a load of its first field
-                    // share an address. Only use the latter if the managed operand type agrees.
-                    if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2
-                        || MetadataResolver.FindFieldChain(elementType, false, fieldOffset) is not { } chain)
-                        continue;
-                    var otherType = instruction.Operands[1 - i] switch
-                    {
-                        LocalVariable other => other.Type,
-                        FieldReference field => field.Field.FieldType,
-                        _ => null
-                    };
-                    if (fieldOffset == 0 && (otherType == null || otherType.FullName != chain[^1].FieldType.FullName))
-                        continue;
-                    if (otherType?.FullName == elementType.FullName)
-                        continue;
-
-                    var name = $"elementAddress{method.Locals.Count}";
-                    var pointer = new LocalVariable(name, new Register(null, name), new ByRefTypeAnalysisContext(elementType));
-                    method.Locals.Add(pointer);
-                    var takeAddress = new Instruction(-1, OpCode.Move, pointer, new AddressOf(access));
-                    block.Instructions.Insert(block.Instructions.IndexOf(instruction), takeAddress);
-                    instruction.SetOperand(i, new FieldReference(chain, pointer, (int)fieldOffset));
+                    SetStructField(method, block, instruction, i, access, elementType, fieldOffset);
                 }
             }
         }
     }
 
-    private static void SetAccess(Instruction instruction, int operandIndex, ArrayAccess access)
+    private static void SetStructField(MethodAnalysisContext method, Block block, Instruction instruction, int operandIndex,
+        ArrayAccess access, TypeAnalysisContext elementType, long offset)
+    {
+        if (StructElementField(instruction, operandIndex, elementType, offset) is not { } chain)
+            return;
+
+        var pointer = NewLocal(method, "elementAddress", new ByRefTypeAnalysisContext(elementType));
+        block.Instructions.Insert(block.Instructions.IndexOf(instruction),
+            new Instruction(-1, OpCode.Move, pointer, new AddressOf(access)));
+        instruction.SetOperand(operandIndex, new FieldReference(chain, pointer, (int)offset));
+    }
+
+    private static bool IsWholeStructAccess(Instruction instruction, int operandIndex, TypeAnalysisContext elementType, long offset)
+        => offset == 0 && instruction.OpCode == OpCode.Move
+            && OperandType(instruction.Operands[1 - operandIndex])?.FullName == elementType.FullName;
+
+    private static IReadOnlyList<FieldAnalysisContext>? StructElementField(Instruction instruction, int operandIndex,
+        TypeAnalysisContext elementType, long offset)
+    {
+        if (instruction.OpCode != OpCode.Move)
+            return null;
+        var otherType = OperandType(instruction.Operands[1 - operandIndex]);
+        return otherType?.FullName != elementType.FullName
+            && (offset != 0 || otherType != null)
+            ? MetadataResolver.FindFieldChainForAccess(elementType, offset, otherType)
+            : null;
+    }
+
+    private static TypeAnalysisContext? OperandType(IOperand operand) => operand switch
+    {
+        LocalVariable local => local.Type,
+        FieldReference field => field.Field.FieldType,
+        _ => null
+    };
+
+    private static LocalVariable NewLocal(MethodAnalysisContext method, string prefix, TypeAnalysisContext type)
+    {
+        var name = $"{prefix}{method.Locals.Count}";
+        var local = new LocalVariable(name, new Register(null, name), type);
+        method.Locals.Add(local);
+        return local;
+    }
+
+    private static bool IsOnlyDefinition(Instruction instruction, Dictionary<LocalVariable, Instruction?> definitions)
+        => instruction.Destination is LocalVariable local && definitions.TryGetValue(local, out var definition)
+            && definition == instruction;
+
+    private static void SetAccess(MethodAnalysisContext method, Instruction instruction, int operandIndex, ArrayAccess access, bool onlyDefinition)
     {
         instruction.SetOperand(operandIndex, access);
-        if (operandIndex == 1 && instruction is { OpCode: OpCode.Move, Operands: [LocalVariable { Type: null } result, _] }
+        if (operandIndex == 1 && instruction is { OpCode: OpCode.Move, Operands: [LocalVariable result, _] }
             && access.Array.Type is SzArrayTypeAnalysisContext array)
-            result.Type = array.ElementType;
+        {
+            if (result.Type == null || (onlyDefinition && result.Type.FullName == "System.Object" && !array.ElementType.IsValueType
+                                        && !method.ParameterLocals.Contains(result)))
+                result.Type = array.ElementType;
+        }
     }
 
     private static ArrayAccess? DirectAccess(MemoryOperand memory, int pointerSize)
@@ -163,7 +382,7 @@ public static class ArrayRecovery
     }
 
     private static bool IsByteCursor(LocalVariable cursor, long stride, long bias,
-        Dictionary<LocalVariable, List<Instruction>> writes)
+        Dictionary<LocalVariable, Instruction[]> writes)
     {
         if (cursor.Type is { FullName: not ("System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64"
             or "System.IntPtr" or "System.UIntPtr") } || !writes.TryGetValue(cursor, out var definitions))
@@ -307,6 +526,8 @@ public static class ArrayRecovery
     {
         if (!elementType.IsValueType)
             return pointerSize;
+        if (elementType.IsEnumType)
+            return GenericInstanceFieldLayout.ValueTypeSize(elementType, pointerSize);
 
         return elementType.FullName switch
         {
@@ -430,7 +651,7 @@ public static class ArrayRecovery
                 if (!definitions.TryGetValue(local, out var definition) || definition == null)
                     return new Affine(local, 1, 0);
 
-                return definition switch
+                return (definition switch
                 {
                     { OpCode: OpCode.Move, Operands: [_, MemoryOperand] } => new Affine(local, 1, 0),
                     { OpCode: OpCode.Move, Operands: [_, var source] } => Evaluate(source, definitions, depth + 1),
@@ -439,7 +660,7 @@ public static class ArrayRecovery
                     { OpCode: OpCode.ShiftLeft, Operands: [_, var left, Immediate { Value: >= 0 and < 32 } shift] } => ScaleBy(Evaluate(left, definitions, depth + 1), 1L << (int)shift.Value),
                     { OpCode: OpCode.Multiply, Operands: [_, var left, Immediate factor] } => ScaleBy(Evaluate(left, definitions, depth + 1), factor.Value),
                     _ => new Affine(local, 1, 0)
-                };
+                }) ?? new Affine(local, 1, 0);
             }
 
             default:
@@ -499,7 +720,8 @@ public static class ArrayRecovery
             {
                 var operand = instruction.Operands[i];
 
-                if (ReferenceEquals(operand, instruction.Destination))
+                if (operand is LocalVariable && ReferenceEquals(operand, instruction.Destination)
+                    && i == (instruction.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0))
                     continue;
 
                 foreach (var local in OperandLocals(operand))
@@ -529,6 +751,21 @@ public static class ArrayRecovery
                 break;
             case AddressOf { Target: LocalVariable addressed }:
                 yield return addressed;
+                break;
+            case AddressOf address:
+                foreach (var local in OperandLocals(address.Target))
+                    yield return local;
+                break;
+            case ArrayAccess access:
+                yield return access.Array;
+                foreach (var local in OperandLocals(access.Index))
+                    yield return local;
+                break;
+            case ArrayLength length:
+                yield return length.Array;
+                break;
+            case FieldReference field:
+                yield return field.Local;
                 break;
         }
     }
