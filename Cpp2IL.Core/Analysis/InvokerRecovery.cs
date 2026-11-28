@@ -25,6 +25,7 @@ public static class InvokerRecovery
         InterfaceActionInvoker0,
         SzArrayRefSet,
         ListRefGetItem,
+        ListRefAdd,
     }
 
     private static readonly ConcurrentDictionary<ApplicationAnalysisContext, ConcurrentDictionary<ulong, WrapperKind>> Cache = new();
@@ -74,6 +75,9 @@ public static class InvokerRecovery
                     break;
                 case WrapperKind.ListRefGetItem:
                     changed |= TryRecoverListGetItem(instruction, callingConventions);
+                    break;
+                case WrapperKind.ListRefAdd:
+                    changed |= TryRecoverListAdd(instruction, callingConventions);
                     break;
             }
         }
@@ -194,6 +198,32 @@ public static class InvokerRecovery
         return true;
     }
 
+    private static bool TryRecoverListAdd(Instruction call, BaseCallingConventionResolver cc)
+    {
+        var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (call.Operands.Count < argBase + 2)
+            return false;
+
+        if (call.Operands[argBase] is not LocalVariable { Type: GenericInstanceTypeAnalysisContext { GenericType.FullName: "System.Collections.Generic.List`1" } listType })
+            return false;
+
+        if (listType.GenericArguments.Count == 1 && listType.GenericArguments[0].IsValueType)
+            return false;
+
+        var baseMethod = listType.GenericType.Methods.FirstOrDefault(m => m is { Name: "Add", Parameters.Count: 1 });
+        if (baseMethod == null)
+            return false;
+
+        var resolved = new ConcreteGenericMethodAnalysisContext(baseMethod, listType.GenericArguments, []);
+        if (!cc.RemapWrapperArguments(call, resolved, prefixSlots: 0))
+            return false;
+
+        if (resolved.IsVoid)
+            call.OpCode = OpCode.CallVoid;
+        call.SetOperand(0, resolved);
+        return true;
+    }
+
     private static Immediate? ChaseImmediate(Dictionary<LocalVariable, Instruction> defs, IOperand operand)
     {
         var visited = new HashSet<LocalVariable>();
@@ -235,6 +265,8 @@ public static class InvokerRecovery
         var hasTailJmpReg = false;
         var hasArrayLenCmp = false;
         var hasListItemsLoad = false;
+        var hasListVersionInc = false;
+        var hasListSizeLoad = false;
         var hasArrayRefStore = false;
         var hasArrayRefLoadToRax = false;
         var hasRet = false;
@@ -282,6 +314,14 @@ public static class InvokerRecovery
                 && i.MemoryBase == IcedReg.RCX && i.MemoryDisplacement64 == 0x10)
                 hasListItemsLoad = true;
 
+            if (i.Mnemonic == Mnemonic.Inc && i.Op0Kind == OpKind.Memory
+                && i.MemoryBase == IcedReg.RCX && i.MemoryDisplacement64 == 0x1C)
+                hasListVersionInc = true;
+
+            if (i.Mnemonic == Mnemonic.Mov && i.Op1Kind == OpKind.Memory
+                && i.MemoryBase == IcedReg.RCX && i.MemoryDisplacement64 == 0x18)
+                hasListSizeLoad = true;
+
             if (i.Mnemonic == Mnemonic.Mov && i.Op0Kind == OpKind.Memory
                 && i.MemoryBase == IcedReg.RCX && i.MemoryIndex == IcedReg.RDX && i.MemoryIndexScale == 8
                 && i.MemoryDisplacement64 == 0x20 && i.Op1Register == IcedReg.R8)
@@ -303,6 +343,9 @@ public static class InvokerRecovery
 
         if (hasArrayLenCmp && hasListItemsLoad && hasArrayRefLoadToRax && hasRet)
             return WrapperKind.ListRefGetItem;
+
+        if (hasListVersionInc && hasListSizeLoad && !hasArrayLenCmp && hasRet)
+            return WrapperKind.ListRefAdd;
 
         return WrapperKind.None;
     }

@@ -391,6 +391,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // field-resolution fixpoint - all while still in SSA form, so every local is
         // single-assignment and a type, once known, is stable for that value.
         MetadataResolver.ResolveAll(this);
+        StaticGetterAliasRecovery.Run(this);
 
         // Resolve KeyFunctionAddress calls, then collect what removing the write barriers left dead.
         KeyFunctionRecovery.Run(this);
