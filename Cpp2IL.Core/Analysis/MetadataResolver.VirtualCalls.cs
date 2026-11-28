@@ -5,6 +5,10 @@ using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
 using LibCpp2IL.PE;
+using NativeCode = Iced.Intel.Code;
+using NativeInstruction = Iced.Intel.Instruction;
+using NativeMnemonic = Iced.Intel.Mnemonic;
+using NativeOperandKind = Iced.Intel.OpKind;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -29,42 +33,86 @@ public static partial class MetadataResolver
             {
                 var instruction = block.Instructions[index];
                 if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump)
-                    || SlotLoad(instruction.Operands[0]) is not { } target
-                    || target.Base is not LocalVariable klassLocal
-                    || GetRuntimeClassType(klassLocal) is not { } receiverType)
+                    || !CollectSlotLoads(instruction.Operands[0], out var targets))
                     continue;
 
-                var offset = target.Addend - vtableOffset;
-                if (offset < 0 || offset % invokeDataSize != 0 || offset / invokeDataSize > ushort.MaxValue)
+                var resolved = ResolveLoad(targets[0]);
+                if (resolved == null || targets.Any(target => ResolveLoad(target) is not { } other || !IsSameMethod(resolved, other)))
                     continue;
 
-                var slot = (int)(offset / invokeDataSize);
-                if (ResolveVTableSlot(receiverType, slot) is not { IsStatic: false } resolved
-                    || !RewriteIndirectDispatch(method, block, instruction, resolved))
+                var genericReceiver = targets.Any(target => target.Base is LocalVariable klass
+                    && GetRuntimeClassType(klass) is GenericParameterTypeAnalysisContext);
+                var receiver = genericReceiver ? GetReceiver(instruction) : null;
+                if (genericReceiver && receiver?.Type is not GenericParameterTypeAnalysisContext
+                    && !ReferenceEquals(receiver?.Type, method.AppContext.SystemTypes.SystemObjectType))
                     continue;
+
+                if (!RewriteIndirectDispatch(method, block, instruction, resolved))
+                    continue;
+
+                if (receiver?.Type is GenericParameterTypeAnalysisContext parameter)
+                {
+                    var boxed = new LocalVariable($"boxedReceiver_{method.Locals.Count}", receiver.Register, method.AppContext.SystemTypes.SystemObjectType);
+                    method.Locals.Add(boxed);
+                    block.Instructions.Insert(index++, new Instruction(-1, OpCode.Box, boxed, parameter, receiver));
+                    instruction.SetOperand(resolved.IsVoid ? 1 : 2, boxed);
+                }
 
                 changed = true;
                 var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
-                for (var i = resolved.IsVoid ? 1 : 2; i < instruction.Operands.Count && assembly != null; i++)
+                var methodInfoIndex = (resolved.IsVoid ? 1 : 2) + 1 + resolved.Parameters.Count;
+                if (assembly != null && methodInfoIndex < instruction.Operands.Count
+                    && CollectSlotLoads(instruction.Operands[methodInfoIndex], out var infoLoads)
+                    && infoLoads.All(info => targets.Any(target => Corresponds(info, target)))
+                    && targets.All(target => infoLoads.Any(info => Corresponds(info, target))))
                 {
-                    if (SlotLoad(instruction.Operands[i]) is { Base: LocalVariable loadBase } methodInfoLoad
-                        && methodInfoLoad.Addend == target.Addend + pointerSize
-                        && ReferenceEquals(ChaseCopies(definitions, loadBase), ChaseCopies(definitions, klassLocal)))
-                        instruction.SetOperand(i, new RuntimeMethodInfoAnalysisContext(resolved, assembly));
+                    instruction.SetOperand(methodInfoIndex, new RuntimeMethodInfoAnalysisContext(resolved, assembly));
                 }
             }
         }
 
         return changed;
 
-        MemoryOperand? SlotLoad(IOperand operand)
-        {
-            if (ChaseCopies(definitions, operand) is LocalVariable local
-                && definitions.TryGetValue(local, out var definition)
-                && definition is { OpCode: OpCode.Move, Operands: [_, MemoryOperand source] })
-                operand = source;
+        bool Corresponds(MemoryOperand info, MemoryOperand target) =>
+            info.Addend == target.Addend + pointerSize
+            && info.Base is LocalVariable infoClass && target.Base is LocalVariable targetClass
+            && ReferenceEquals(ChaseCopies(definitions, infoClass), ChaseCopies(definitions, targetClass));
 
-            return operand is MemoryOperand { Index: null, Scale: 0 } load ? load : null;
+        MethodAnalysisContext? ResolveLoad(MemoryOperand target)
+        {
+            var offset = target.Addend - vtableOffset;
+            return offset >= 0 && offset % invokeDataSize == 0 && offset / invokeDataSize <= ushort.MaxValue
+                && target.Base is LocalVariable klass && GetRuntimeClassType(klass) is { } type
+                && ResolveVTableSlot(type, (int)(offset / invokeDataSize)) is { IsStatic: false } callee
+                ? callee : null;
+        }
+
+        bool CollectSlotLoads(IOperand operand, out List<MemoryOperand> loads)
+        {
+            loads = [];
+            return AddSlotLoads(operand, loads, []);
+        }
+
+        bool AddSlotLoads(IOperand operand, List<MemoryOperand> loads, HashSet<LocalVariable> active)
+        {
+            var source = ChaseCallCopies(definitions, operand);
+            if (source is LocalVariable local
+                && definitions.TryGetValue(local, out var definition)
+                && definition.OpCode == OpCode.Phi)
+            {
+                if (definition.Operands.Count < 2 || !active.Add(local))
+                    return false;
+
+                var allSlots = definition.Operands.Skip(1).All(arm => AddSlotLoads(arm, loads, active));
+                active.Remove(local);
+                return allSlots;
+            }
+
+            if (source is not MemoryOperand { Index: null, Scale: 0 } load)
+                return false;
+
+            loads.Add(load);
+            return true;
         }
 
         TypeAnalysisContext? GetRuntimeClassType(LocalVariable local) =>
@@ -74,6 +122,9 @@ public static partial class MetadataResolver
 
     private static MethodAnalysisContext? ResolveVTableSlot(TypeAnalysisContext type, int slot)
     {
+        if (type is GenericParameterTypeAnalysisContext)
+            type = type.AppContext.SystemTypes.SystemObjectType;
+
         var definition = ((type as GenericInstanceTypeAnalysisContext)?.GenericType ?? type).Definition;
         if (definition == null || slot >= definition.VtableCount)
             return null;
@@ -117,6 +168,47 @@ public static partial class MetadataResolver
         // base type from their definition. Substitute it before resolving the next vtable owner.
         var baseType = generic.BaseType ?? generic.GenericType.BaseType;
         return baseType == null ? null : GenericInstantiation.Instantiate(baseType, generic.GenericArguments, []);
+    }
+
+    private static MethodAnalysisContext? MatchClonedBaseMethod(MethodAnalysisContext caller, ulong target)
+    {
+        var app = caller.AppContext;
+        if (!NativeHelperRecovery.IsWin64(app) || caller.IsStatic || caller.DeclaringType is not { } owner
+            || caller.Definition?.slot is not { } slot || slot == ushort.MaxValue
+            || DispatchBaseType(owner) is not { Definition: { } baseDefinition } baseType || slot >= baseDefinition.VtableCount
+            || ResolveVTableSlot(baseType, slot) is not { UnderlyingPointer: not 0 } candidate
+            || candidate.IsStatic || !candidate.IsVoid || candidate.Name != caller.Name
+            || candidate.Parameters.Count != caller.Parameters.Count || !SameParameterTypes(candidate, caller))
+            return null;
+
+        // MSVC can outline an already inlined base call. Only the once-only metadata
+        // initialization flag is private to the clone; preserve all other targets.
+        var nativeBody = ReadGuardedBody(target);
+        return nativeBody != null && ReadGuardedBody(candidate.UnderlyingPointer) is { } baseBody
+            && nativeBody.SequenceEqual(baseBody) ? candidate : null;
+
+        NativeInstruction[]? ReadGuardedBody(ulong start)
+        {
+            var code = NativeHelperRecovery.ReadInstructions(app, start, 0x180);
+            var body = code.TakeWhile(i => i.Mnemonic is not (NativeMnemonic.Ret or NativeMnemonic.Int3 or NativeMnemonic.INVALID)).ToArray();
+            if (body.Length == 0 || code.Count <= body.Length || code[body.Length].Mnemonic != NativeMnemonic.Ret
+                || body.FirstOrDefault(i => i.IsIPRelativeMemoryOperand) is not { Code: NativeCode.Cmp_rm8_imm8, Immediate8: 0 } guard
+                || body.Count(i => i.IsIPRelativeMemoryOperand && i.IPRelativeMemoryAddress == guard.IPRelativeMemoryAddress) != 2
+                || !body.Any(i => i is { Code: NativeCode.Mov_rm8_imm8, Immediate8: 1, IsIPRelativeMemoryOperand: true }
+                    && i.IPRelativeMemoryAddress == guard.IPRelativeMemoryAddress))
+                return null;
+
+            var end = code[body.Length].NextIP;
+            return code.Take(body.Length + 1).Select(i =>
+            {
+                if (i.IsIPRelativeMemoryOperand && i.IPRelativeMemoryAddress == guard.IPRelativeMemoryAddress)
+                    i.MemoryDisplacement64 = 0;
+                if (i.Op0Kind == NativeOperandKind.NearBranch64 && i.NearBranch64 >= start && i.NearBranch64 < end)
+                    i.NearBranch64 -= start;
+                i.NextIP -= start;
+                return i;
+            }).ToArray();
+        }
     }
 
     internal static Dictionary<LocalVariable, Instruction> GetSsaDefinitions(ISILControlFlowGraph cfg)

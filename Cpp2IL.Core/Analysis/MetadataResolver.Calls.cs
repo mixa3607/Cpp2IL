@@ -5,6 +5,8 @@ using Cpp2IL.Core.Il2CppApiFunctions;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
+using NativeCode = Iced.Intel.Code;
+using NativeRegister = Iced.Intel.Register;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -42,6 +44,14 @@ public static partial class MetadataResolver
             //Non-key function call. Try to find a single match
             if (!method.AppContext.MethodsByAddress.TryGetValue(target, out var targetMethods))
             {
+                if (IsConditionalClassInit(method.AppContext, target, keyFunctionAddresses)
+                    && callInstruction is { OpCode: OpCode.Call, Operands: [_, _, var klassArg, ..] })
+                {
+                    callInstruction.OpCode = OpCode.CallVoid;
+                    callInstruction.SetOperands(new StringLiteral(nameof(keyFunctionAddresses.il2cpp_codegen_runtime_class_init)), klassArg);
+                    continue;
+                }
+
                 if (NativeHelperRecovery.IsClassInitWrapper(method.AppContext, target))
                 {
                     var name = new StringLiteral(nameof(keyFunctionAddresses.il2cpp_codegen_runtime_class_init));
@@ -79,6 +89,13 @@ public static partial class MetadataResolver
 
                 if (DelegateConstructorRecovery.IsOutlinedHelper(method.AppContext, target))
                     continue;
+
+                if (MatchClonedBaseMethod(method, target) is { } baseMethod && callInstruction.TrySelectFloatingCallResult(baseMethod))
+                {
+                    callInstruction.SetOperand(0, baseMethod);
+                    baseMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, baseMethod);
+                    continue;
+                }
 
                 if (IdaHintMethodResolver.GetNormalizedSymbol(method.AppContext, target) is ("il2cpp_get_exception_argument_null" or "il2cpp_class_get_static_field_data") and var idaKeyFn)
                 {
@@ -129,6 +146,16 @@ public static partial class MetadataResolver
         method.ControlFlowGraph.MergeCallBlocks();
     }
 
+    private static bool IsConditionalClassInit(ApplicationAnalysisContext app, ulong address, BaseKeyFunctionAddresses keys) =>
+        NativeHelperRecovery.IsWin64(app)
+        && NativeHelperRecovery.ReadInstructions(app, address, 0x10).ToArray() is
+        [
+            { Code: NativeCode.Cmp_rm32_imm8, MemoryBase: NativeRegister.RCX, MemoryIndex: NativeRegister.None, MemoryDisplacement64: 0xE0, Immediate8: 0 },
+            { Code: NativeCode.Je_rel32_64, NearBranchTarget: var destination },
+            { Code: NativeCode.Retnq },
+            ..
+        ] && destination != 0 && (destination == keys.il2cpp_runtime_class_init_export
+            || destination == keys.il2cpp_runtime_class_init_actual || destination == keys.il2cpp_codegen_runtime_class_init);
 
     /// <summary>
     /// Resolves calls whose address maps to more than one method by matching the receiver's known
@@ -142,6 +169,7 @@ public static partial class MetadataResolver
     public static bool ResolveAmbiguousCalls(MethodAnalysisContext method)
     {
         var changed = false;
+        Dictionary<LocalVariable, Instruction>? definitions = null;
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -155,8 +183,12 @@ public static partial class MetadataResolver
             if (!method.AppContext.MethodsByAddress.TryGetValue(target.UnsignedValue, out var candidates) || candidates.Count < 2)
                 continue;
 
+            definitions ??= GetSsaDefinitions(method.ControlFlowGraph);
             var match = MatchIcallCandidate(method.AppContext, target.UnsignedValue, candidates)
-                ?? (AreInterchangeable(candidates) ? PreferredOf(candidates) : MatchReceiver(method, instruction, candidates));
+                ?? MatchAllocatedConstructor(instruction, candidates, definitions)
+                ?? MatchSharedGenericCall(method, instruction, candidates, definitions)
+                ?? (AreInterchangeable(candidates) ? PreferredOf(candidates) : MatchReceiver(method, instruction, candidates, definitions))
+                ?? MatchReturnType(method, instruction, candidates, definitions);
             if (match == null || !instruction.TrySelectFloatingCallResult(match))
                 continue;
 
@@ -168,7 +200,8 @@ public static partial class MetadataResolver
         return changed;
     }
 
-    private static MethodAnalysisContext? MatchReceiver(MethodAnalysisContext caller, Instruction call, List<MethodAnalysisContext> candidates)
+    private static MethodAnalysisContext? MatchReceiver(MethodAnalysisContext caller, Instruction call, List<MethodAnalysisContext> candidates,
+        Dictionary<LocalVariable, Instruction> definitions)
     {
         var cc = caller.AppContext.InstructionSet.CallingConventionResolver;
         MethodAnalysisContext? match = null;
@@ -180,22 +213,25 @@ public static partial class MetadataResolver
             rawArguments && cc?.HiddenReturnBufferRegister(c) is { Name: "rcx" or "rdi" });
         foreach (var abi in abis)
         {
-            if (GetReceiver(call, abi.Key) is not { Type: { } receiverType } receiver)
+            if (GetReceiver(call, abi.Key) is not { } receiver || OperandType(receiver, definitions, unwrapAddress: true) is not { } receiverType)
                 continue;
 
             for (var type = receiverType; type != null; type = DispatchBaseType(type))
             {
-                var matches = abi.Where(c => IsSameType(c.DeclaringType, type)).ToList();
+                var matches = abi.Where(c => IsSameType(c.DeclaringType, type)
+                    && CompatibleCall(call, c, ManagedCallArguments(call, c), definitions)).ToList();
                 if (matches.Count > 1 && caller.Name == ".ctor" && receiver.IsThis)
                     matches = matches.Where(c => c.Name == ".ctor").ToList();
 
                 if (matches.Count == 0)
                     continue;
 
-                if (match != null || !AreInterchangeable(matches))
+                if (match != null)
                     return null;
 
-                match = PreferredOf(matches);
+                match = AreInterchangeable(matches) ? PreferredOf(matches) : MatchReturnType(caller, call, matches, definitions);
+                if (match == null)
+                    return null;
                 break;
             }
         }
@@ -203,13 +239,27 @@ public static partial class MetadataResolver
         return match;
     }
 
+    private static MethodAnalysisContext? MatchReturnType(MethodAnalysisContext caller, Instruction call, List<MethodAnalysisContext> candidates,
+        Dictionary<LocalVariable, Instruction> definitions)
+    {
+        var argumentShape = candidates[0];
+        if (!candidates.All(c => c.IsStatic == argumentShape.IsStatic && IsSameType(c.DeclaringType, argumentShape.DeclaringType)
+                && c.Parameters.Count == argumentShape.Parameters.Count && SameParameterTypes(c, argumentShape))
+            || GetReturnConstraint(caller, call, definitions) is not { } result)
+            return null;
+
+        var compatible = candidates.Where(c => IsSameType(c.ReturnType, result)
+            && CompatibleCall(call, c, ManagedCallArguments(call, c), definitions)).ToList();
+        return compatible.Count > 0 && AreInterchangeable(compatible) ? PreferredOf(compatible) : null;
+    }
+
     private static bool AreInterchangeable(List<MethodAnalysisContext> candidates)
     {
         var first = candidates[0];
 
         return candidates.All(c => c.IsStatic == first.IsStatic
-            && ReferenceEquals(c.DeclaringType, first.DeclaringType)
-            && ReferenceEquals(c.ReturnType, first.ReturnType)
+            && IsSameType(c.DeclaringType, first.DeclaringType)
+            && IsSameType(c.ReturnType, first.ReturnType)
             && c.Parameters.Count == first.Parameters.Count
             && SameParameterTypes(c, first));
     }
@@ -218,7 +268,7 @@ public static partial class MetadataResolver
     {
         for (var i = 0; i < a.Parameters.Count; i++)
         {
-            if (!ReferenceEquals(a.Parameters[i].ParameterType, b.Parameters[i].ParameterType))
+            if (!IsSameType(a.Parameters[i].ParameterType, b.Parameters[i].ParameterType))
                 return false;
         }
 
@@ -247,29 +297,6 @@ public static partial class MetadataResolver
             : null;
     }
 
-    // Concrete generic method contexts build their declaring type fresh rather than via the
-    // GetOrCreate cache, so generic instances also need comparing structurally.
-    // TODO Fix this, concrete generic methods should use GetOrCreate
-    private static bool IsSameType(TypeAnalysisContext? a, TypeAnalysisContext? b)
-    {
-        if (ReferenceEquals(a, b))
-            return true;
-
-        if (a is not GenericInstanceTypeAnalysisContext leftInstance
-            || b is not GenericInstanceTypeAnalysisContext rightInstance
-            || !ReferenceEquals(leftInstance.GenericType, rightInstance.GenericType)
-            || leftInstance.GenericArguments.Count != rightInstance.GenericArguments.Count)
-            return false;
-
-        for (var i = 0; i < leftInstance.GenericArguments.Count; i++)
-        {
-            if (!IsSameType(leftInstance.GenericArguments[i], rightInstance.GenericArguments[i]))
-                return false;
-        }
-
-        return true;
-    }
-
     /// <summary>
     /// Resolves any Call (theoretically should always be a CallVoid) target directly after a Newobj to a constructor call.
     /// </summary>
@@ -290,11 +317,7 @@ public static partial class MetadataResolver
             if (!method.AppContext.MethodsByAddress.TryGetValue(callTarget.UnsignedValue, out var candidates))
                 continue;
 
-            if (GetReceiver(instruction) is not { } receiver || AllocatedType(receiver, definitions) is not { } allocatedType)
-                continue;
-
-            var constructor = candidates.FirstOrDefault(c => !c.IsStatic && c.Name == ".ctor" && ReferenceEquals(c.DeclaringType, allocatedType))
-                              ?? FindConstructorForSharedBody(allocatedType, candidates);
+            var constructor = MatchAllocatedConstructor(instruction, candidates, definitions);
             if (constructor == null)
                 continue;
 
@@ -306,19 +329,36 @@ public static partial class MetadataResolver
         return changed;
     }
 
-    private static MethodAnalysisContext? FindConstructorForSharedBody(TypeAnalysisContext allocatedType, List<MethodAnalysisContext> candidates)
+    private static MethodAnalysisContext? MatchAllocatedConstructor(Instruction call, List<MethodAnalysisContext> candidates,
+        Dictionary<LocalVariable, Instruction> definitions)
     {
-        var candidateParamCounts = new HashSet<int>(candidates
-            .Where(c => c is { IsStatic: false, Name: ".ctor" })
-            .Select(c => c.Parameters.Count));
+        if (!candidates.Any(c => c is { IsStatic: false, Name: ".ctor" })
+            || GetReceiver(call) is not { } receiver || AllocatedType(receiver, definitions) is not { } allocatedType)
+            return null;
 
-        if (candidateParamCounts.Count == 0)
+        var constructors = candidates.Where(c => !c.IsStatic && c.Name == ".ctor" && IsSameType(c.DeclaringType, allocatedType)).ToList();
+        if (constructors.Count > 1)
+            constructors.RemoveAll(c => !CompatibleCall(call, c, ManagedCallArguments(call, c), definitions));
+        return constructors.Count > 0 && AreInterchangeable(constructors)
+            ? constructors[0] : FindConstructorForSharedBody(call, allocatedType, candidates, definitions);
+    }
+
+    private static MethodAnalysisContext? FindConstructorForSharedBody(Instruction call, TypeAnalysisContext allocatedType,
+        List<MethodAnalysisContext> candidates, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        var signatures = candidates.Where(c => c is { IsStatic: false, Name: ".ctor" }).ToList();
+
+        if (signatures.Count == 0)
             return null;
 
         var definition = allocatedType is GenericInstanceTypeAnalysisContext genericInstance ? genericInstance.GenericType : allocatedType;
         var matches = definition.Methods
-            .Where(m => m is { IsStatic: false, Name: ".ctor" } && candidateParamCounts.Contains(m.Parameters.Count))
+            .Where(m => m is { IsStatic: false, Name: ".ctor" }
+                && signatures.Any(signature => signature.Parameters.Count == m.Parameters.Count && SameParameterTypes(signature, m)))
             .ToList();
+
+        if (matches.Count > 1)
+            matches.RemoveAll(m => !CompatibleCall(call, m, ManagedCallArguments(call, m), definitions));
 
         if (matches is not [{ } match])
             return null;
@@ -328,118 +368,37 @@ public static partial class MetadataResolver
             : match;
     }
 
-    // Follow SSA copies from a local back to the Newobj that produced the value
+    // Every arm of a merged allocation must have the same allocated type.
     private static TypeAnalysisContext? AllocatedType(LocalVariable local, Dictionary<LocalVariable, Instruction> definitions)
     {
-        var visited = new HashSet<LocalVariable>();
+        return Follow(local, []);
 
-        while (visited.Add(local) && definitions.TryGetValue(local, out var definition))
+        TypeAnalysisContext? Follow(IOperand operand, HashSet<LocalVariable> active)
         {
-            switch (definition.OpCode)
+            if (ChaseCopies(definitions, operand) is not LocalVariable reached
+                || !definitions.TryGetValue(reached, out var definition) || !active.Add(reached))
+                return null;
+
+            var allocated = definition.OpCode switch
             {
-                case OpCode.Newobj:
-                    return (definition.Operands[0] as LocalVariable)?.Type;
-                case OpCode.Move when definition.Operands[1] is LocalVariable source:
-                    local = source;
-                    continue;
-            }
-
-            break;
+                OpCode.Newobj => ChaseCallCopies(definitions, definition.Operands[1]) switch
+                {
+                    RuntimeClassTypeAnalysisContext klass => klass.RepresentedType,
+                    LocalVariable { Type: RuntimeClassTypeAnalysisContext klass } => klass.RepresentedType,
+                    MethodAnalysisContext ctor => ctor.DeclaringType,
+                    TypeAnalysisContext type => type,
+                    _ => reached.Type,
+                },
+                OpCode.Phi when definition.Operands.Count > 1 => Follow(definition.Operands[1], active),
+                _ => null,
+            };
+            if (allocated != null && definition.OpCode == OpCode.Phi
+                && definition.Operands.Skip(2).Any(arm => !IsSameType(Follow(arm, active), allocated)))
+                allocated = null;
+            active.Remove(reached);
+            return allocated;
         }
-
-        return null;
     }
-
-    /// <summary>
-    /// Resolves calls whose address maps to more than one method by reading the runtime
-    /// <c>MethodInfo*</c> the caller passes in, if there is one.
-    /// </summary>
-    public static bool ResolveCallsViaMethodInfo(MethodAnalysisContext method)
-    {
-        var changed = false;
-
-        foreach (var instruction in method.ControlFlowGraph!.Instructions)
-        {
-            if (!instruction.IsCall)
-                continue;
-
-            if (instruction.Operands[0] is not Immediate target)
-                //Already resolved
-                continue;
-
-            if (GetMethodInfoArgument(instruction) is not { RepresentedMethod: { } representedMethod })
-                //No MethodInfo to work with
-                continue;
-
-            if (!method.AppContext.MethodsByAddress.TryGetValue(target.UnsignedValue, out var candidates))
-            {
-                if (DelegateConstructorRecovery.IsOutlinedHelper(method.AppContext, target.UnsignedValue))
-                    continue;
-
-                // Some shared generic bodies aren't in the address map at all (todo investigate?).
-                // Il2cpp still passes the concrete MethodInfo as the hidden final parameter, so we can use a methodof there if we have one.
-                // However, make sure it isn't our OWN hidden MethodInfo arg, because that would turn all unknown calls into recursion
-                if (ReferenceEquals(representedMethod, method))
-                    continue;
-
-                var firstArg = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
-                var hiddenParamIndex = firstArg
-                    + (representedMethod.AppContext.InstructionSet.CallingConventionResolver?.ReturnsViaHiddenBuffer(representedMethod) == true ? 1 : 0)
-                    + (representedMethod.IsStatic ? 0 : 1) + representedMethod.Parameters.Count;
-
-                if (hiddenParamIndex >= instruction.Operands.Count
-                    || AsMethodInfo(instruction.Operands[hiddenParamIndex]) == null)
-                    continue;
-
-                if (!instruction.TrySelectFloatingCallResult(representedMethod))
-                    continue;
-
-                instruction.SetOperand(0, representedMethod);
-                representedMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, representedMethod);
-                changed = true;
-                continue;
-            }
-
-            if (candidates.Count < 2)
-                continue;
-
-            //Try to actually match on the method name so we don't just replace a call with something else.
-            var representedBase = BaseMethodOf(representedMethod);
-            if (!candidates.Any(candidate => ReferenceEquals(BaseMethodOf(candidate), representedBase))
-                || !instruction.TrySelectFloatingCallResult(representedMethod))
-                continue;
-
-            instruction.SetOperand(0, representedMethod);
-            representedMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, representedMethod);
-            changed = true;
-        }
-
-        return changed;
-    }
-
-    private static MethodAnalysisContext BaseMethodOf(MethodAnalysisContext method) =>
-        method is ConcreteGenericMethodAnalysisContext { BaseMethodContext: { } baseMethod } ? baseMethod : method;
-
-    private static RuntimeMethodInfoAnalysisContext? GetMethodInfoArgument(Instruction call)
-    {
-        var firstArg = call.OpCode == OpCode.CallVoid ? 1 : 2;
-
-        for (var i = call.Operands.Count - 1; i >= firstArg; i--)
-        {
-            if (AsMethodInfo(call.Operands[i]) is { } methodInfo)
-                return methodInfo;
-        }
-
-        return null;
-    }
-
-    private static RuntimeMethodInfoAnalysisContext? AsMethodInfo(IOperand operand) =>
-        operand switch
-        {
-            RuntimeMethodInfoAnalysisContext methodInfo => methodInfo,
-            LocalVariable { Type: RuntimeMethodInfoAnalysisContext methodInfoLocal } => methodInfoLocal,
-            _ => null
-        };
 
     private static void HandleKeyFunction(ApplicationAnalysisContext appContext, Instruction instruction, ulong target, BaseKeyFunctionAddresses kFA)
     {

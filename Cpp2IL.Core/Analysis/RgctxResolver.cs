@@ -93,7 +93,9 @@ public static class RgctxResolver
         if (definition.Definition is not { } typeDefinition)
             return null;
 
-        var typeArguments = (instance as GenericInstanceTypeAnalysisContext)?.GenericArguments ?? [];
+        IReadOnlyList<TypeAnalysisContext> typeArguments = instance is GenericInstanceTypeAnalysisContext inflated
+            ? inflated.GenericArguments
+            : instance.GenericParameters;
 
         return ResolveEntry(typeDefinition.RgctXs, index, typeArguments, [], instance.AppContext);
     }
@@ -134,9 +136,10 @@ public static class RgctxResolver
             switch (entry.type)
             {
                 case Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_CLASS or Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_TYPE:
+                case Il2CppRGCTXDataType.IL2CPP_\u0052GCTX_DATA_ARRAY:
                 {
                     var inflated = GenericInstantiation.Instantiate(appContext.ResolveIl2CppType(entry.Type), typeArguments, methodArguments);
-                    return entry.type == Il2CppRGCTXDataType.IL2CPP_\u0052GCTX_DATA_CLASS
+                    return entry.type != Il2CppRGCTXDataType.IL2CPP_\u0052GCTX_DATA_TYPE
                         ? new RuntimeClassTypeAnalysisContext(inflated, inflated.DeclaringAssembly)
                         : new RuntimeTypeAnalysisContext(inflated);
                 }
