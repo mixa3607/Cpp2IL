@@ -391,14 +391,15 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // field-resolution fixpoint - all while still in SSA form, so every local is
         // single-assignment and a type, once known, is stable for that value.
         MetadataResolver.ResolveAll(this);
+
+        // ResolveAll can turn metadata initializer calls into literal moves. Keep those moves
+        // available as evidence until the matching one-time guards have been removed.
+        MetadataInitGuardRemover.Run(this);
         StaticGetterAliasRecovery.Run(this);
 
         // Resolve KeyFunctionAddress calls, then collect what removing the write barriers left dead.
         KeyFunctionRecovery.Run(this);
         DeadCodeEliminator.Run(this);
-
-        // Delete any il2cpp_codegen_initialize_runtime_metadata/il2cpp_codegen_initialize_method
-        MetadataInitGuardRemover.Run(this);
 
         // Delete inlined GC write barriers
         WriteBarrierRecovery.Run(this);
@@ -411,6 +412,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         // Needs the MethodInfo* receivers typed, so runs after resolution unlike the class-init guards
         MetadataInitGuardRemover.RunRgctx(this);
+        KeyFunctionRecovery.Run(this);
 
         MetadataInitGuardRemover.RewriteUnguardedInits(this);
 
@@ -435,6 +437,17 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
             LocalVariables.PropagateTypesSweep(this);
 
         InlinedIsInstRecovery.Run(this);
+        ExactTypeCastRecovery.Run(this);
+        InjectedCheckRemover.Run(this);
+
+        // Narrowed receivers can resolve fields whose result is itself a virtual/delegate receiver.
+        bool resolved;
+        do
+        {
+            resolved = MetadataResolver.ResolveFieldOffsets(this) | LocalVariables.PropagateTypesSweep(this)
+                       | MetadataResolver.ResolveVirtualCalls(this);
+            DelegateInvokeRecovery.Run(this);
+        } while (resolved);
 
         InternalCallGuardRemover.Run(this);
         KeyFunctionRecovery.Run(this);

@@ -287,7 +287,8 @@ public static class LocalVariables
 
             if (instruction.Operands[0] is LocalVariable destination
                 && destination.Type?.FullName != "System.Type"
-                && instruction.Operands[1] is TypeAnalysisContext type and not (RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or RuntimeClassTypeAnalysisContext or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext))
+                && instruction.Operands[1] is TypeAnalysisContext type && !IsRuntimeHandleType(type)
+                && destination.Type != method.AppContext.SystemTypes.SystemTypeType)
                 destination.Type = new RuntimeClassTypeAnalysisContext(type, type.DeclaringAssembly);
         }
     }
@@ -615,7 +616,7 @@ public static class LocalVariables
 
     private static bool IsRuntimeHandleType(TypeAnalysisContext type) =>
         type is RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
-            or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
+            or RuntimeClassTypeAnalysisContext or RuntimeTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
             or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext;
 
     private static bool AreEquivalentTypes(TypeAnalysisContext a, TypeAnalysisContext b)
@@ -625,6 +626,9 @@ public static class LocalVariables
 
         if (a is RuntimeClassTypeAnalysisContext ra && b is RuntimeClassTypeAnalysisContext rb)
             return AreEquivalentTypes(ra.RepresentedType, rb.RepresentedType);
+        if (a is RuntimeTypeAnalysisContext || b is RuntimeTypeAnalysisContext)
+            return a is RuntimeTypeAnalysisContext ta && b is RuntimeTypeAnalysisContext tb
+                   && AreEquivalentTypes(ta.RepresentedType, tb.RepresentedType);
         if (a is StaticFieldStorageTypeAnalysisContext sa && b is StaticFieldStorageTypeAnalysisContext sb)
             return AreEquivalentTypes(sa.OwnerType, sb.OwnerType);
         if (a is RuntimeMethodInfoAnalysisContext ma && b is RuntimeMethodInfoAnalysisContext mb)

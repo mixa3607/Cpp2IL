@@ -26,6 +26,8 @@ public static class MetadataInitGuardRemover
     // Offset of MethodInfo::rgctx_data
     private const long MethodRgctxOffset64 = 0x38;
     private const long MethodRgctxOffset32 = 0x1C;
+    // The Unity 2022.3 Win64 helper in this image lazily populates MethodInfo::rgctx_data.
+    private const long InitializeMethodRgctxAddress = 0x1803204F0;
 
     // Offset of Il2CppClass::cctor_finished
     private const long CctorFinishedOffset64 = 0xE0;
@@ -56,40 +58,75 @@ public static class MetadataInitGuardRemover
         var cfg = method.ControlFlowGraph!;
         var rgctxOffset = method.AppContext.Binary.is32Bit ? MethodRgctxOffset32 : MethodRgctxOffset64;
 
+        var defs = MetadataResolver.GetSsaDefinitions(cfg);
+        var changed = true;
         var removedAny = false;
-
-        foreach (var guard in cfg.Blocks.ToList())
-            removedAny |= TryRemoveRgctxGuard(cfg, guard, rgctxOffset);
+        while (changed)
+        {
+            changed = false;
+            foreach (var guard in cfg.Blocks.ToList())
+                changed |= TryRemoveRgctxGuard(cfg, guard, rgctxOffset, defs);
+            removedAny |= changed;
+        }
 
         if (removedAny)
             DeadCodeEliminator.Run(cfg);
     }
 
-    private static bool TryRemoveRgctxGuard(ISILControlFlowGraph cfg, Block guard, long rgctxOffset)
+    private static bool TryRemoveRgctxGuard(ISILControlFlowGraph cfg, Block guard, long rgctxOffset,
+        Dictionary<LocalVariable, Instruction> defs)
     {
-        if (guard.BlockType != BlockType.TwoWay || guard.Successors.Count != 2
-            || guard.Instructions.Count == 0 || guard.Instructions[^1].OpCode != OpCode.ConditionalJump)
+        if (!TryMatchZeroBranch(guard, defs, out var load, out var init, out var merge))
             return false;
 
-        var isRgctxGuard = guard.Instructions.Any(i =>
-            i.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual
-            && (IsRgctxLoad(i.Operands[1], rgctxOffset) && IsZero(i.Operands[2])
-                || IsRgctxLoad(i.Operands[2], rgctxOffset) && IsZero(i.Operands[1])));
-
-        if (!isRgctxGuard)
+        var traced = ExactTypeCastRecovery.ChaseMoves(load, defs);
+        var methodInfo = traced is MemoryOperand { Index: null, Scale: 0, Base: LocalVariable receiver } memory
+            && memory.Addend == rgctxOffset ? receiver : null;
+        var typed = IsRgctxLoad(load, traced, methodInfo);
+        if (!typed && methodInfo == null)
             return false;
 
-        var first = guard.Successors[0];
-        var second = guard.Successors[1];
+        var region = new HashSet<Block>();
+        var sawInitializer = false;
+        for (var block = init; block != merge; block = block.Successors[0])
+        {
+            if (block == guard || block == cfg.ExitBlock || block == cfg.EntryBlock
+                || block.Successors.Count != 1 || !region.Add(block)
+                || block.Predecessors.Any(p => p != guard && !region.Contains(p)))
+                return false;
 
-        // treat region calls as init boilerplate, exactly as the class-init flag test does
-        return TryExcise(cfg, guard, first, second, true)
-            || TryExcise(cfg, guard, second, first, true);
+            foreach (var instruction in block.Instructions)
+            {
+                if (instruction.IsCall && instruction.Operands[0] is Immediate { Value: InitializeMethodRgctxAddress }
+                    && (methodInfo is { } receiverLocal
+                        ? CallsWithMethodInfo(instruction, receiverLocal, defs)
+                        : typed))
+                    sawInitializer = true;
+                else if (instruction.OpCode != OpCode.Jump && !IsSideEffectFree(instruction)
+                    && !IsStackBarrier(instruction, defs)
+                    && !(typed && instruction.IsCall && instruction.Operands[0] is StringLiteral { Value: InitializeRuntimeMetadata or InitializeMethod }))
+                    return false;
+            }
+        }
+
+        if (!typed && !sawInitializer)
+            return false;
+
+        Excise(cfg, guard, init, merge, region);
+        return true;
     }
 
-    private static bool IsRgctxLoad(IOperand operand, long rgctxOffset) =>
-        operand is MemoryOperand { Index: null, Scale: 0, Base: LocalVariable { Type: RuntimeMethodInfoAnalysisContext } } memory
-        && memory.Addend == rgctxOffset;
+    private static bool IsRgctxLoad(IOperand operand, IOperand? traced, LocalVariable? methodInfo) =>
+        operand is LocalVariable { Type: MethodRgctxTableTypeAnalysisContext }
+        || traced is MethodRgctxTableTypeAnalysisContext or LocalVariable { Type: MethodRgctxTableTypeAnalysisContext }
+        || methodInfo?.Type is RuntimeMethodInfoAnalysisContext;
+
+    private static bool CallsWithMethodInfo(Instruction call, LocalVariable methodInfo, Dictionary<LocalVariable, Instruction> defs)
+    {
+        var index = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        return call.Operands.Count > index
+               && ReferenceEquals(MetadataResolver.ChaseCopies(defs, call.Operands[index]), MetadataResolver.ChaseCopies(defs, methodInfo));
+    }
 
     private static bool IsZero(IOperand operand) => operand is Immediate { Value: 0 };
 
@@ -97,8 +134,9 @@ public static class MetadataInitGuardRemover
     {
         var removedAny = false;
 
+        var defs = MetadataResolver.GetSsaDefinitions(cfg);
         foreach (var guard in cfg.Blocks.ToList())
-            removedAny |= TryRemoveGuard(cfg, guard, initialisedFlagOffset)
+            removedAny |= TryRemoveGuard(cfg, guard, initialisedFlagOffset, defs)
                           || TryRemoveTailCctorGuard(cfg, guard, cctorFinishedOffset);
 
         removedAny |= RemoveBareClassInitCalls(cfg);
@@ -329,7 +367,30 @@ public static class MetadataInitGuardRemover
         return removedAny;
     }
 
-    private static bool TryRemoveGuard(ISILControlFlowGraph cfg, Block guard, long initialisedFlagOffset)
+    private static bool TryMatchZeroBranch(Block guard, Dictionary<LocalVariable, Instruction> defs,
+        out IOperand operand, out Block zero, out Block nonzero)
+    {
+        operand = null!;
+        zero = nonzero = null!;
+        if (guard.Successors is not [var first, var second] || guard.Instructions.Count == 0
+            || guard.Instructions[^1] is not { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable condition] }
+            || !defs.TryGetValue(condition, out var test) || test.OpCode is not (OpCode.CheckEqual or OpCode.CheckNotEqual)
+            || test.Operands is not [_, var left, var right])
+            return false;
+
+        var value = ExactTypeCastRecovery.ChaseMoves(right, defs) is Immediate { Value: 0 } ? left
+            : ExactTypeCastRecovery.ChaseMoves(left, defs) is Immediate { Value: 0 } ? right : null;
+        if (value == null)
+            return false;
+
+        var other = taken == first ? second : first;
+        (zero, nonzero) = test.OpCode == OpCode.CheckEqual ? (taken, other) : (other, taken);
+        operand = value;
+        return true;
+    }
+
+    private static bool TryRemoveGuard(ISILControlFlowGraph cfg, Block guard, long initialisedFlagOffset,
+        Dictionary<LocalVariable, Instruction> defs)
     {
         if (guard.BlockType != BlockType.TwoWay || guard.Successors.Count != 2
             || guard.Instructions.Count == 0 || guard.Instructions[^1].OpCode != OpCode.ConditionalJump)
@@ -341,17 +402,23 @@ public static class MetadataInitGuardRemover
             && i.Operands is [_, MemoryOperand { Index: null, Scale: 0, Base: LocalVariable } flag, { } mask]
             && flag.Addend == initialisedFlagOffset && IsOne(mask));
 
-        // Either successor could be the init entry; the other is then the merge.
+        if (TryMatchZeroBranch(guard, defs, out var operand, out var init, out var merge)
+            && ExactTypeCastRecovery.ChaseMoves(operand, defs) is MemoryOperand { IsConstant: true } metadataFlag
+            && TryExcise(cfg, guard, init, merge, false, defs, metadataFlag))
+            return true;
+
+        // Either successor of the class-init test could be the init entry.
         var first = guard.Successors[0];
         var second = guard.Successors[1];
 
-        return TryExcise(cfg, guard, first, second, initialisedFlagTest)
-            || TryExcise(cfg, guard, second, first, initialisedFlagTest);
+        return TryExcise(cfg, guard, first, second, initialisedFlagTest, defs)
+            || TryExcise(cfg, guard, second, first, initialisedFlagTest, defs);
     }
 
     private static bool IsOne(IOperand operand) => operand is Immediate { Value: 1 };
 
-    private static bool TryExcise(ISILControlFlowGraph cfg, Block guard, Block initEntry, Block merge, bool initialisedFlagTest)
+    private static bool TryExcise(ISILControlFlowGraph cfg, Block guard, Block initEntry, Block merge, bool initialisedFlagTest,
+        Dictionary<LocalVariable, Instruction> defs, MemoryOperand? metadataFlag = null)
     {
         if (merge == cfg.EntryBlock)
             return false;
@@ -371,7 +438,7 @@ public static class MetadataInitGuardRemover
             return false;
         }
 
-        if (!TryCollectRegion(cfg, guard, initEntry, merge, initialisedFlagTest, out var region))
+        if (!TryCollectRegion(cfg, guard, initEntry, merge, initialisedFlagTest, metadataFlag, defs, out var region))
             return false;
 
         Excise(cfg, guard, initEntry, merge, region);
@@ -409,7 +476,7 @@ public static class MetadataInitGuardRemover
     }
 
     private static bool TryCollectRegion(ISILControlFlowGraph cfg, Block guard, Block initEntry, Block merge,
-        bool initialisedFlagTest, out HashSet<Block> region)
+        bool initialisedFlagTest, MemoryOperand? metadataFlag, Dictionary<LocalVariable, Instruction> defs, out HashSet<Block> region)
     {
         region = [];
 
@@ -419,54 +486,27 @@ public static class MetadataInitGuardRemover
         var sawMetadataInit = false;
         var sawClassInit = false;
         var sawFlagStore = false;
-        var reconverges = false;
-
-        var queue = new Queue<Block>();
-        queue.Enqueue(initEntry);
-
-        while (queue.Count > 0)
+        for (var block = initEntry; block != merge; block = block.Successors[0])
         {
-            var block = queue.Dequeue();
-
-            if (block == merge)
-            {
-                reconverges = true;
-                continue;
-            }
-
             // The region must not run into the method boundary or loop back through the guard.
-            if (block == cfg.EntryBlock || block == cfg.ExitBlock || block == guard)
+            if (block == cfg.EntryBlock || block == cfg.ExitBlock || block == guard
+                || !region.Add(block) || block.Successors.Count != 1)
                 return false;
 
-            if (!region.Add(block))
-                continue;
-
-            if (!ClassifyBlock(block, initialisedFlagTest, ref sawMetadataInit, ref sawClassInit, ref sawFlagStore))
+            if (!ClassifyBlock(block, initialisedFlagTest, metadataFlag, defs, ref sawMetadataInit, ref sawClassInit, ref sawFlagStore))
                 return false;
-
-            foreach (var successor in block.Successors)
-                queue.Enqueue(successor);
         }
-
-        if (!reconverges || !(sawClassInit || (sawMetadataInit && sawFlagStore)))
-            return false;
 
         var collected = region;
-        foreach (var block in collected)
-        {
-            if (block.Predecessors.Any(predecessor => predecessor != guard && !collected.Contains(predecessor)))
-                return false;
-            if (block.Successors.Any(successor => successor != merge && !collected.Contains(successor)))
-                return false;
-        }
-
-        return true;
+        return (metadataFlag != null ? sawMetadataInit && sawFlagStore : sawClassInit)
+               && collected.All(block => block.Predecessors.All(predecessor => predecessor == guard || collected.Contains(predecessor)));
     }
 
     // A region block is acceptable only if every instruction is intra-region control flow, an init
     // call, the flag store, or otherwise side-effect-free (writes a local, not memory). A managed call
     // or any other store would have an effect we cannot silently drop, so it disqualifies the region.
-    private static bool ClassifyBlock(Block block, bool initialisedFlagTest, ref bool sawMetadataInit, ref bool sawClassInit, ref bool sawFlagStore)
+    private static bool ClassifyBlock(Block block, bool initialisedFlagTest, MemoryOperand? metadataFlag,
+        Dictionary<LocalVariable, Instruction> defs, ref bool sawMetadataInit, ref bool sawClassInit, ref bool sawFlagStore)
     {
         foreach (var instruction in block.Instructions)
         {
@@ -494,8 +534,21 @@ public static class MetadataInitGuardRemover
 
                     break;
 
-                case OpCode.Move when instruction.Operands is [MemoryOperand { IsConstant: true }, _]:
+                case OpCode.Move when metadataFlag is { } flag
+                    && instruction.Operands is [MemoryOperand destination, var value] && destination.Equals(flag)
+                    && IsOne(ExactTypeCastRecovery.ChaseMoves(value, defs) ?? value):
                     sawFlagStore = true;
+                    break;
+
+                // x64's lock or [rsp], 0 serializes metadata initialization. The lifted stack SSA
+                // versions differ, but it only reads and writes the same slot without changing it.
+                case OpCode.Or when metadataFlag != null && IsStackBarrier(instruction, defs):
+                    sawMetadataInit = true;
+                    break;
+
+                case OpCode.Move when metadataFlag != null && instruction.Operands is [LocalVariable, var source]
+                    && ExactTypeCastRecovery.ChaseMoves(source, defs) is StringLiteral or TypeAnalysisContext:
+                    sawMetadataInit = true;
                     break;
 
                 default:
@@ -506,6 +559,21 @@ public static class MetadataInitGuardRemover
         }
 
         return true;
+    }
+
+    private static bool IsStackBarrier(Instruction instruction, Dictionary<LocalVariable, Instruction> defs)
+    {
+        if (instruction.OpCode != OpCode.Or || instruction.Operands is not [var write, var read, var mask]
+            || ExactTypeCastRecovery.ChaseMoves(mask, defs) is not Immediate { Value: 0 })
+            return false;
+
+        return write switch
+        {
+            LocalVariable slot when read is LocalVariable source
+                => slot.Register.Copy() == source.Register.Copy() && slot.Register.Name.StartsWith("stack_", System.StringComparison.Ordinal),
+            MemoryOperand { Index: null, Scale: 0, Base: LocalVariable { Register.Name: "rsp" or "esp" } } memory => memory.Equals(read),
+            _ => false,
+        };
     }
 
     // True for instructions that only compute a value into a local (or do nothing). A store - any

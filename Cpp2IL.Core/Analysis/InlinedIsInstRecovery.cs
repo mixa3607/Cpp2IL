@@ -22,7 +22,7 @@ public static class InlinedIsInstRecovery
 
         var cfg = method.ControlFlowGraph!;
         var changed = false;
-        var provenOnOkBlocks = new List<(Block OkBlock, LocalVariable ObjLocal, TypeAnalysisContext TargetType)>();
+        var provenOnOkBlocks = new List<(Block Guard, Block OkBlock, LocalVariable ObjLocal, LocalVariable IsInstResult)>();
 
         // Iterate until no more inlined fast-path checks remain (methods often have multiple casts).
         while (TryRewriteOnce(cfg, method, provenOnOkBlocks))
@@ -32,25 +32,21 @@ public static class InlinedIsInstRecovery
             changed = true;
 
         if (changed)
+        {
+            var defs = MetadataResolver.GetSsaDefinitions(cfg);
+            foreach (var (guard, okBlock, obj, result) in provenOnOkBlocks)
+                if (cfg.Blocks.Contains(guard) && guard.Successors.Contains(okBlock))
+                    ExactTypeCastRecovery.NarrowUses(cfg, guard, okBlock, obj, result, defs);
             DeadCodeEliminator.Run(cfg);
+        }
     }
 
     private static bool TryRewriteOnce(
         ISILControlFlowGraph cfg,
         MethodAnalysisContext method,
-        List<(Block OkBlock, LocalVariable ObjLocal, TypeAnalysisContext TargetType)> provenOnOkBlocks)
+        List<(Block Guard, Block OkBlock, LocalVariable ObjLocal, LocalVariable IsInstResult)> provenOnOkBlocks)
     {
-        var defs = new Dictionary<LocalVariable, Instruction>();
-        var homeBlock = new Dictionary<Instruction, Block>();
-        foreach (var block in cfg.Blocks)
-        {
-            foreach (var insn in block.Instructions)
-            {
-                homeBlock[insn] = block;
-                if (insn.Destination is LocalVariable d)
-                    defs[d] = insn;
-            }
-        }
+        var defs = MetadataResolver.GetSsaDefinitions(cfg);
 
         foreach (var hierarchyBlock in cfg.Blocks.ToList())
         {
@@ -119,7 +115,7 @@ public static class InlinedIsInstRecovery
             if (ChaseMoveToMem(objKlassLocal, defs) is not { Index: null, Scale: 0, Addend: 0, Base: LocalVariable objLocal }
                 || objLocal.Type is { IsValueType: true }
                 or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
-                or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext)
+                or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or RuntimeTypeAnalysisContext)
                 continue;
 
             // Trace depthIndexLocal = [targetKlass + 0x130] where targetKlass represents targetType
@@ -139,9 +135,8 @@ public static class InlinedIsInstRecovery
                 continue;
 
             // Rewrite depthGuard to: IsInst(isInstRes, targetType, objLocal); CheckNotEqual(isMatch, isInstRes, 0); ConditionalJump(okBlock, isMatch);
-            RewriteBlocks(cfg, method, depthGuard, hierarchyBlock, okBlock, failFromHierarchy, objLocal, targetType);
-            if (okBlock.Predecessors.Count == 1 && okBlock.Predecessors[0] == depthGuard)
-                provenOnOkBlocks.Add((okBlock, objLocal, targetType));
+            var result = RewriteBlocks(cfg, method, depthGuard, hierarchyBlock, okBlock, failFromHierarchy, objLocal, targetType);
+            provenOnOkBlocks.Add((depthGuard, okBlock, objLocal, result));
             return true;
         }
 
@@ -172,33 +167,8 @@ public static class InlinedIsInstRecovery
         return true;
     }
 
-    private static TypeAnalysisContext? ResolveTargetType(IOperand operand, Dictionary<LocalVariable, Instruction> defs)
-    {
-        var visited = new HashSet<LocalVariable>();
-        var cur = operand;
-        while (true)
-        {
-            switch (cur)
-            {
-                case RuntimeClassTypeAnalysisContext { RepresentedType: var rt }:
-                    return rt;
-                case TypeAnalysisContext t when t is not (RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext
-                    or StaticFieldStorageTypeAnalysisContext or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext):
-                    return t;
-                case LocalVariable local when visited.Add(local):
-                    if (local.Type is RuntimeClassTypeAnalysisContext { RepresentedType: var lt })
-                        return lt;
-                    if (defs.TryGetValue(local, out var def) && def is { OpCode: OpCode.Move, Operands: [_, var src] })
-                    {
-                        cur = src;
-                        continue;
-                    }
-                    return null;
-                default:
-                    return null;
-            }
-        }
-    }
+    private static TypeAnalysisContext? ResolveTargetType(IOperand operand, Dictionary<LocalVariable, Instruction> defs) =>
+        KeyFunctionRecovery.ResolveClassMetadata(operand, defs);
 
     private static bool IsKlassForTargetType(LocalVariable targetKlassLocal, TypeAnalysisContext targetType, Dictionary<LocalVariable, Instruction> defs)
         => ReferenceEquals(ResolveTargetType(targetKlassLocal, defs), targetType);
@@ -303,7 +273,7 @@ public static class InlinedIsInstRecovery
 
     private static bool FoldDominatedHierarchyChecks(
         ISILControlFlowGraph cfg,
-        List<(Block OkBlock, LocalVariable ObjLocal, TypeAnalysisContext TargetType)> provenOnOkBlocks)
+        List<(Block Guard, Block OkBlock, LocalVariable ObjLocal, LocalVariable IsInstResult)> provenOnOkBlocks)
     {
         if (provenOnOkBlocks.Count == 0)
             return false;
@@ -316,27 +286,12 @@ public static class InlinedIsInstRecovery
 
         var changed = false;
 
-        foreach (var (okBlock, objLocal, targetType) in provenOnOkBlocks)
+        foreach (var (guard, okBlock, objLocal, result) in provenOnOkBlocks)
         {
-            if (!cfg.Blocks.Contains(okBlock))
+            if (!cfg.Blocks.Contains(guard) || !guard.Successors.Contains(okBlock))
                 continue;
 
-            // Collect blocks reachable exclusively from okBlock (dominated by okBlock)
-            var dominated = new HashSet<Block> { okBlock };
-            var grew = true;
-            while (grew)
-            {
-                grew = false;
-                foreach (var b in cfg.Blocks)
-                {
-                    if (b == cfg.EntryBlock || b == cfg.ExitBlock || dominated.Contains(b) || b.Predecessors.Count == 0)
-                        continue;
-                    if (b.Predecessors.All(dominated.Contains) && dominated.Add(b))
-                        grew = true;
-                }
-            }
-
-            foreach (var b in dominated)
+            foreach (var b in ExactTypeCastRecovery.EdgeDominatedBlocks(cfg, guard, okBlock))
             {
                 foreach (var insn in b.Instructions)
                 {
@@ -346,7 +301,7 @@ public static class InlinedIsInstRecovery
 
                     if ((!TryMatchHierarchyCheck(left, right, defs, out var hierarchyLocal, out var depthIndexLocal, out var matchedTarget)
                          && !TryMatchHierarchyCheck(right, left, defs, out hierarchyLocal, out depthIndexLocal, out matchedTarget))
-                        || !ReferenceEquals(matchedTarget, targetType))
+                        || !ReferenceEquals(matchedTarget, result.Type))
                         continue;
 
                     if (ChaseMoveToMem(hierarchyLocal, defs) is not { Index: null, Scale: 0, Addend: TypeHierarchyOffset64, Base: LocalVariable objKlassLocal }
@@ -355,7 +310,7 @@ public static class InlinedIsInstRecovery
                         continue;
 
                     if (ChaseMoveToMem(depthIndexLocal, defs) is not { Index: null, Scale: 0, Addend: TypeHierarchyDepthOffset64, Base: LocalVariable targetKlassLocal }
-                        || !IsKlassForTargetType(targetKlassLocal, targetType, defs))
+                        || !IsKlassForTargetType(targetKlassLocal, matchedTarget, defs))
                         continue;
 
                     var resultVal = insn.OpCode == OpCode.CheckEqual ? 1L : 0L;
@@ -400,18 +355,28 @@ public static class InlinedIsInstRecovery
                 return false;
         }
 
-        foreach (var block in cfg.Blocks)
-        {
-            if (block == hierarchyBlock) continue;
-            foreach (var u in block.Use.OfType<LocalVariable>())
-                if (defined.Contains(u))
-                    return false;
-        }
-
-        return true;
+        return cfg.Blocks.Where(block => block != hierarchyBlock)
+            .SelectMany(block => block.Instructions)
+            .All(instruction => instruction.Operands.All(operand =>
+                ReferenceEquals(instruction.Destination, operand) && operand is LocalVariable
+                || !ReferencesLocal(operand, defined)));
     }
 
-    private static void RewriteBlocks(
+    private static bool ReferencesLocal(IOperand? operand, HashSet<LocalVariable> locals)
+    {
+        return operand switch
+        {
+            LocalVariable local => locals.Contains(local),
+            MemoryOperand memory => ReferencesLocal(memory.Base, locals) || ReferencesLocal(memory.Index, locals),
+            FieldReference field => locals.Contains(field.Local),
+            ArrayAccess access => locals.Contains(access.Array) || ReferencesLocal(access.Index, locals),
+            ArrayLength length => locals.Contains(length.Array),
+            AddressOf address => ReferencesLocal(address.Target, locals),
+            _ => false,
+        };
+    }
+
+    private static LocalVariable RewriteBlocks(
         ISILControlFlowGraph cfg,
         MethodAnalysisContext method,
         Block depthGuard,
@@ -457,5 +422,6 @@ public static class InlinedIsInstRecovery
         hierarchyBlock.Predecessors.Clear();
         hierarchyBlock.Successors.Clear();
         cfg.Blocks.Remove(hierarchyBlock);
+        return isInstRes;
     }
 }

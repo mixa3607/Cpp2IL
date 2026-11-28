@@ -72,6 +72,7 @@ public static class RgctxResolver
         (existing, candidate) switch
         {
             (RuntimeClassTypeAnalysisContext a, RuntimeClassTypeAnalysisContext b) => ReferenceEquals(a.RepresentedType, b.RepresentedType),
+            (RuntimeTypeAnalysisContext a, RuntimeTypeAnalysisContext b) => ReferenceEquals(a.RepresentedType, b.RepresentedType),
             (RgctxTableTypeAnalysisContext a, RgctxTableTypeAnalysisContext b) => ReferenceEquals(a.OwnerType, b.OwnerType),
             (MethodRgctxTableTypeAnalysisContext a, MethodRgctxTableTypeAnalysisContext b) => ReferenceEquals(a.OwnerMethod, b.OwnerMethod),
             _ => ReferenceEquals(existing, candidate),
@@ -135,7 +136,9 @@ public static class RgctxResolver
                 case Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_CLASS or Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_TYPE:
                 {
                     var inflated = GenericInstantiation.Instantiate(appContext.ResolveIl2CppType(entry.Type), typeArguments, methodArguments);
-                    return new RuntimeClassTypeAnalysisContext(inflated, inflated.DeclaringAssembly);
+                    return entry.type == Il2CppRGCTXDataType.IL2CPP_\u0052GCTX_DATA_CLASS
+                        ? new RuntimeClassTypeAnalysisContext(inflated, inflated.DeclaringAssembly)
+                        : new RuntimeTypeAnalysisContext(inflated);
                 }
 
                 case Il2CppRGCTXDataType.IL2CPP_RGCTX_DATA_METHOD:
