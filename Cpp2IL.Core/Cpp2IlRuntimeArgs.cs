@@ -15,6 +15,7 @@ public class Cpp2IlRuntimeArgs
     public string PathToMetadata = null!;
 
     public string? WasmFrameworkJsFile;
+    public string? IdaHintsPath;
 
     public List<Cpp2IlProcessingLayer> ProcessingLayersToRun = [];
     public readonly Dictionary<string, string> ProcessingLayerConfigurationOptions = new();

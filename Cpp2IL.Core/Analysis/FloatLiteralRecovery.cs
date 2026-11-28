@@ -19,6 +19,12 @@ public static class FloatLiteralRecovery
                 TryConvert(instruction, 1, field.Field.FieldType);
             else if (instruction.IsCall && instruction.Operands is [MethodAnalysisContext target, ..])
                 ConvertArguments(instruction, target);
+            else if (instruction.OpCode == OpCode.Modulo
+                && (instruction.ResultTypeHint ?? (instruction.Operands[0] as LocalVariable)?.Type) is { FullName: "System.Single" or "System.Double" } modType)
+            {
+                TryConvert(instruction, 1, modType);
+                TryConvert(instruction, 2, modType);
+            }
         }
     }
 

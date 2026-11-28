@@ -365,10 +365,12 @@ public class ISILControlFlowGraph
                     }
                     else
                     {
-                        AddDirectedEdge(currentBlock, ExitBlock);
-
-                        if (instructions[i].OpCode == OpCode.Jump)
+                        if (instructions[i].OpCode == OpCode.Jump && TryGetTargetJumpInstructionIndex(instructions[i], out _))
                             currentBlock.Dirty = true;
+                        else
+                            AddDirectedEdge(currentBlock, ExitBlock);
+
+                        currentBlock.CalculateBlockType();
                     }
 
                     break;
@@ -376,7 +378,7 @@ public class ISILControlFlowGraph
                 case OpCode.Call:
                 case OpCode.CallVoid:
                 case OpCode.Return:
-                    var isReturn = instructions[i].OpCode == OpCode.Return;
+                    var endsAtExit = instructions[i].OpCode == OpCode.Return || instructions[i].IsTerminalCall;
 
                     currentBlock.AddInstruction(instructions[i]);
 
@@ -384,7 +386,7 @@ public class ISILControlFlowGraph
                     {
                         newBlock = new Block() { ID = idCounter++ };
                         AddBlock(newBlock);
-                        AddDirectedEdge(currentBlock, isReturn ? ExitBlock : newBlock);
+                        AddDirectedEdge(currentBlock, endsAtExit ? ExitBlock : newBlock);
                         currentBlock.CalculateBlockType();
                         currentBlock = newBlock;
                     }

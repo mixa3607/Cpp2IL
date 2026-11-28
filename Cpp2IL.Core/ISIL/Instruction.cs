@@ -32,7 +32,7 @@ public class Instruction : IOperand
     public Register? ImplicitDefinition;
 
     public bool IsFallThrough =>
-        OpCode switch
+        !IsTerminalCall && OpCode switch
         {
             OpCode.Return or OpCode.Jump or OpCode.ConditionalJump or OpCode.IndirectJump or OpCode.Throw => false,
             _ => true
@@ -82,6 +82,16 @@ public class Instruction : IOperand
     }
 
     public bool IsVirtualCall { get; set; }
+
+    /// <summary>
+    /// True for a direct Call/CallVoid targeting a known non-returning function (e.g. from IDA noreturn hints).
+    /// </summary>
+    public bool IsTerminalCall { get; set; }
+
+    /// <summary>
+    /// Optional semantic result type hint for non-call instructions (e.g. float/double Modulo from CRT fmodf/fmod).
+    /// </summary>
+    public TypeAnalysisContext? ResultTypeHint { get; set; }
 
     public IOperand? Destination
     {
@@ -154,8 +164,11 @@ public class Instruction : IOperand
         {
             OpCode.Move or OpCode.ConditionalJump
                 or OpCode.ShiftStack or OpCode.Not or OpCode.Negate
-                or OpCode.Newobj
                 => [_operands[1]],
+
+            OpCode.Newobj => _operands is [_, MethodAnalysisContext, ..]
+                ? _operands.Skip(2).ToList()
+                : [_operands[1]],
 
             OpCode.Box or OpCode.IsInst => [_operands[2]],
 

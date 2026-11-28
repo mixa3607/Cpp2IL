@@ -223,6 +223,18 @@ public static class MetadataResolver
             //Non-key function call. Try to find a single match
             if (!method.AppContext.MethodsByAddress.TryGetValue(target, out var targetMethods))
             {
+                if (IdaHintMethodResolver.ResolveHintedNativeCall(method.AppContext, target) is { } hintedMethod)
+                {
+                    callInstruction.SetOperand(0, hintedMethod);
+                    continue;
+                }
+
+                if (IdaHintMethodResolver.GetNormalizedSymbol(method.AppContext, target) is ("il2cpp_get_exception_argument_null" or "il2cpp_class_get_static_field_data") and var idaKeyFn)
+                {
+                    callInstruction.SetOperand(0, new StringLiteral(idaKeyFn));
+                    continue;
+                }
+
                 // Not a managed method at all. It may be one of the runtime helpers built around an exception
                 // type, which either throw it themselves or build it and hand it back for the caller to raise.
                 if (ThrowHelperRecovery.GetThrownException(method.AppContext, target) is { } thrown)

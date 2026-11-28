@@ -20,6 +20,9 @@ public abstract class BaseCallingConventionResolver
 
     public abstract IOperand[] ResolveForManaged(MethodAnalysisContext ctx);
 
+    public virtual IOperand[] ResolveForManaged(MethodAnalysisContext ctx, bool includeMethodInfo)
+        => ResolveForManaged(ctx);
+
     protected abstract (string[] Integer, string[] Float) RawRegisters(ApplicationAnalysisContext app);
 
     // MSVC style: argument slot n is integer register n or float register n, not both

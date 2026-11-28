@@ -185,6 +185,9 @@ public class StackAnalyzer
             // Visit successors
             foreach (var successor in block.Successors)
             {
+                if (successor.BlockType == BlockType.Exit && block.Instructions is [.., { IsTerminalCall: true }])
+                    continue;
+
                 // Already visited
                 if (_inComingState.TryGetValue(successor, out var existingState))
                 {

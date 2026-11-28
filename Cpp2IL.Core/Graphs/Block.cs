@@ -53,7 +53,7 @@ public class Block : ISIL.IOperand
             _ => BlockType.Fall,
         };
 
-        if (BlockType == BlockType.Call && Successors.Count > 0)
+        if (BlockType == BlockType.Call && !instruction.IsTerminalCall && Successors.Count > 0)
         {
             if (Successors[0].BlockType == BlockType.Exit)
                 BlockType = BlockType.TailCall;

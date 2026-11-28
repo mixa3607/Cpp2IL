@@ -555,6 +555,7 @@ internal static class Program
         }
 
         result.WasmFrameworkJsFile = options.WasmFrameworkFilePath;
+        result.IdaHintsPath = options.IdaHintsPath;
 
         result.OutputRootDirectory = options.OutputRootDir;
 

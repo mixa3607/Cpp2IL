@@ -69,6 +69,17 @@ public static class X86Utils
             return BinarySlice.Empty;
 
         var virtStartNextFunc = appContext.GetAddressOfNextFunctionStart(ptr);
+        if (appContext.IdaHints?.Functions.TryGetValue(ptr, out var idaEnd) == true && idaEnd > ptr)
+        {
+            var clampedEnd = virtStartNextFunc > ptr ? Math.Min(virtStartNextFunc, idaEnd) : idaEnd;
+            var raLast = binary.MapVirtualAddressToRaw(clampedEnd - 1, false);
+            if (raLast >= rawAddr)
+            {
+                var idaEndRaw = raLast + 1;
+                if ((ulong)(idaEndRaw - rawAddr) == clampedEnd - ptr)
+                    virtStartNextFunc = clampedEnd;
+            }
+        }
 
         if (virtStartNextFunc == 0 || (isCaGen && virtStartNextFunc - ptr > 50000))
         {
@@ -76,7 +87,8 @@ public static class X86Utils
             return ret;
         }
 
-        var ra2 = binary.MapVirtualAddressToRaw(virtStartNextFunc, false);
+        var raLastNext = binary.MapVirtualAddressToRaw(virtStartNextFunc - 1, false);
+        var ra2 = raLastNext >= rawAddr ? raLastNext + 1 : binary.MapVirtualAddressToRaw(virtStartNextFunc, false);
 
         if (ra2 <= 0)
         {

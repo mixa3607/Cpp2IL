@@ -66,6 +66,16 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             var instruction = x86Insns[idx];
             if (switchPlan != null)
             {
+                if (switchPlan.PreCaptures.TryGetValue(idx, out var preCaptures))
+                {
+                    foreach (var pre in preCaptures)
+                    {
+                        addresses.Add(instruction.IP);
+                        instructions.Add(new ISIL.Instruction(instructions.Count, ISIL.OpCode.Move,
+                            new ISIL.Register(null, pre.SwitchReg), pre.Source));
+                    }
+                }
+
                 if (switchPlan.JaCaptures.TryGetValue(idx, out var capture))
                 {
                     addresses.Add(instruction.IP);
@@ -84,15 +94,14 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 if (switchPlan.JmpCascades.TryGetValue(idx, out var cascade))
                 {
                     var swReg = new ISIL.Register(null, cascade.SwitchReg);
-                    for (var c = 0; c < cascade.CaseTargets.Length; c++)
+                    foreach (var (caseVal, target) in cascade.Cases)
                     {
-                        var target = cascade.CaseTargets[c];
                         if (target == cascade.DefaultTarget)
                             continue;
 
                         var tmp = new ISIL.Register(null, "TEMP");
                         addresses.Add(instruction.IP);
-                        instructions.Add(new ISIL.Instruction(instructions.Count, ISIL.OpCode.CheckEqual, tmp, swReg, Imm(c)));
+                        instructions.Add(new ISIL.Instruction(instructions.Count, ISIL.OpCode.CheckEqual, tmp, swReg, Imm(caseVal)));
                         addresses.Add(instruction.IP);
                         instructions.Add(new ISIL.Instruction(instructions.Count, ISIL.OpCode.ConditionalJump, Imm(target), tmp));
                     }
@@ -106,8 +115,8 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             ConvertInstructionStatement(instruction, instructions, addresses, context);
         }
 
-        // Add return if the function doesn't end with one already
-        if (instructions.Count > 0 && instructions[^1].OpCode != ISIL.OpCode.Return)
+        // Add return if the function doesn't end with one (or a terminal call) already
+        if (instructions.Count > 0 && instructions[^1].OpCode != ISIL.OpCode.Return && !instructions[^1].IsTerminalCall)
         {
             var index = instructions[^1].Index + 1;
 
@@ -147,9 +156,10 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
     private sealed class SwitchPlan
     {
+        public readonly Dictionary<int, List<(string SwitchReg, ISIL.IOperand Source)>> PreCaptures = new();
         public readonly Dictionary<int, (string SwitchReg, ISIL.IOperand IndexOperand)> JaCaptures = new();
         public readonly HashSet<int> NopIndices = [];
-        public readonly Dictionary<int, (string SwitchReg, ulong DefaultTarget, ulong[] CaseTargets)> JmpCascades = new();
+        public readonly Dictionary<int, (string SwitchReg, ulong DefaultTarget, List<(long Value, ulong Target)> Cases)> JmpCascades = new();
     }
 
     private SwitchPlan? DetectRvaSwitches(List<Instruction> x86Insns, MethodAnalysisContext context)
@@ -355,14 +365,101 @@ public class X86InstructionSet : Cpp2IlInstructionSet
             var jaInsn = x86Insns[jaIdx];
             var defaultTarget = jaInsn.NearBranchTarget;
             var switchReg = $"SWITCH_IDX_{jaIdx}";
+            var pairs = new List<(long Value, ulong Target)>(caseTargets.Length);
+            for (var c = 0; c < caseTargets.Length; c++)
+                pairs.Add((c, caseTargets[c]));
+
             plan ??= new SwitchPlan();
             plan.JaCaptures[jaIdx] = (switchReg, ConvertOperand(cmpInsn, 0));
             plan.NopIndices.Add(movIdx);
             plan.NopIndices.Add(addIdx);
-            plan.JmpCascades[jmpIdx] = (switchReg, defaultTarget, caseTargets);
+            plan.JmpCascades[jmpIdx] = (switchReg, defaultTarget, pairs);
         }
 
+        if (context.AppContext.IdaHints?.Switches is { Count: > 0 } idaSwitches)
+            ApplyIdaSwitchHints(x86Insns, validIps, idaSwitches, ref plan);
+
         return plan;
+    }
+
+    private static void ApplyIdaSwitchHints(
+        List<Instruction> x86Insns,
+        HashSet<ulong> validIps,
+        IReadOnlyDictionary<ulong, IdaSwitchHint> idaSwitches,
+        ref SwitchPlan? plan)
+    {
+        var ipToIndex = new Dictionary<ulong, int>(x86Insns.Count);
+        for (var i = 0; i < x86Insns.Count; i++)
+            ipToIndex.TryAdd(x86Insns[i].IP, i);
+
+        for (var jmpIdx = 0; jmpIdx < x86Insns.Count; jmpIdx++)
+        {
+            if (plan?.JmpCascades.ContainsKey(jmpIdx) == true)
+                continue;
+
+            var jmpInsn = x86Insns[jmpIdx];
+            if (jmpInsn.Mnemonic != Mnemonic.Jmp || jmpInsn.Op0Kind != OpKind.Register)
+                continue;
+
+            if (!idaSwitches.TryGetValue(jmpInsn.IP, out var swHint) || swHint.Cases.Count == 0)
+                continue;
+
+            if (!ipToIndex.TryGetValue(swHint.Start, out var startIdx) || startIdx > jmpIdx)
+                continue;
+
+            ulong defaultTarget;
+            if (swHint.Default is { } defVa)
+            {
+                if (!validIps.Contains(defVa))
+                    continue;
+                defaultTarget = defVa;
+            }
+            else
+            {
+                // When IDA leaves defjump unset, require a single `ja`/`jae` bounds guard in [startIdx, jmpIdx)
+                // whose branch target stays inside the method.
+                ulong? jaTarget = null;
+                var multipleGuards = false;
+                for (var k = startIdx; k < jmpIdx; k++)
+                {
+                    var cur = x86Insns[k];
+                    if (cur.Mnemonic is Mnemonic.Ja or Mnemonic.Jae && cur.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
+                    {
+                        if (jaTarget != null)
+                        {
+                            multipleGuards = true;
+                            break;
+                        }
+                        jaTarget = cur.NearBranchTarget;
+                    }
+                }
+                if (multipleGuards || jaTarget is not { } resolvedDefault || !validIps.Contains(resolvedDefault))
+                    continue;
+                defaultTarget = resolvedDefault;
+            }
+
+            var pairs = new List<(long Value, ulong Target)>();
+            var allTargetsValid = true;
+            foreach (var c in swHint.Cases)
+            {
+                if (!validIps.Contains(c.Target))
+                {
+                    allTargetsValid = false;
+                    break;
+                }
+                foreach (var v in c.Values)
+                    pairs.Add((v, c.Target));
+            }
+            if (!allTargetsValid || pairs.Count == 0)
+                continue;
+
+            var switchReg = $"SWITCH_IDX_IDA_{jmpIdx}";
+            plan ??= new SwitchPlan();
+            if (!plan.PreCaptures.TryGetValue(startIdx, out var list))
+                plan.PreCaptures[startIdx] = list = [];
+            list.Add((switchReg, new ISIL.Register(null, swHint.Reg)));
+            plan.JmpCascades[jmpIdx] = (switchReg, defaultTarget, pairs);
+        }
     }
 
     private static bool IsNonVolatile(Register canonical64) =>
@@ -517,14 +614,14 @@ public class X86InstructionSet : Cpp2IlInstructionSet
         void AddIndirectCall(Instruction source)
         {
             var call = Add(source.IP, ISIL.OpCode.IndirectCall, ConvertOperand(source, 0), new ISIL.Register(null, "rax") /* return value */);
-            call.AddOperands(CallingConventions.ResolveForUnmanaged(context.AppContext, source.IP));
+            call.AddOperands(CallingConventions.ResolveForUnmanaged(context!.AppContext, source.IP));
         }
         
         // Preserve all the argument registers as we don't know which ones are used
         void AddIndirectJmp(Instruction source)
         {
             var call = Add(source.IP, ISIL.OpCode.IndirectJump, ConvertOperand(source, 0), new ISIL.Register(null, "rax") /* return value */);
-            call.AddOperands(CallingConventions.ResolveForUnmanaged(context.AppContext, source.IP));
+            call.AddOperands(CallingConventions.ResolveForUnmanaged(context!.AppContext, source.IP));
         }
 
         switch (instruction.Mnemonic)
@@ -804,7 +901,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 // The x64 prototype should work.
                 // Are st* registers even used in il2cpp games?
 
-                if (context.IsVoid)
+                if (context!.IsVoid)
                     Add(instruction.IP, ISIL.OpCode.Return);
                 else if (context.Definition?.RawReturnType?.Type is Il2CppTypeEnum.IL2CPP_TYPE_R4 or Il2CppTypeEnum.IL2CPP_TYPE_R8)
                     Add(instruction.IP, ISIL.OpCode.Return, new ISIL.Register(null, "xmm0"));
@@ -971,12 +1068,14 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                 // I would hope that all of these methods have the same number of arguments, else how can they be inlined?
 
                 var target = instruction.NearBranchTarget;
+                var appContext = context?.AppContext;
+                var isTerminalTarget = appContext?.IdaHints?.Noreturn.Contains(target) == true;
 
                 if (instruction.Op0Kind == OpKind.Register || instruction.Op0Kind == OpKind.Memory)
                 {
                     AddIndirectCall(instruction);
                 }
-                else if (context.AppContext.MethodsByAddress.TryGetValue(target, out var possibleMethods))
+                else if (appContext != null && appContext.MethodsByAddress.TryGetValue(target, out var possibleMethods))
                 {
                     if (possibleMethods.Count == 1)
                     {
@@ -989,6 +1088,7 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
                         call.AddOperands(CallingConventions.ResolveForManaged(possibleMethods[0]));
                         call.ImplicitDefinition = ReturnRegisterClobberedBy(possibleMethods[0]);
+                        call.IsTerminalCall = isTerminalTarget;
                     }
                     else
                     {
@@ -1019,7 +1119,33 @@ public class X86InstructionSet : Cpp2IlInstructionSet
 
                         call.AddOperands(CallingConventions.ResolveForManaged(ctx));
                         call.ImplicitDefinition = ReturnRegisterClobberedBy(ctx);
+                        call.IsTerminalCall = isTerminalTarget;
                     }
+                }
+                else if (appContext != null && Analysis.IdaHintMethodResolver.IsFloatingModuloSymbol(appContext, target, out var isDoubleMod))
+                {
+                    var mod = Add(instruction.IP, ISIL.OpCode.Modulo,
+                        new ISIL.Register(null, "xmm0"),
+                        new ISIL.Register(null, "xmm0"),
+                        new ISIL.Register(null, "xmm1"));
+                    mod.ResultTypeHint = isDoubleMod ? appContext.SystemTypes.SystemDoubleType : appContext.SystemTypes.SystemSingleType;
+                    if (callNoReturn)
+                    {
+                        Add(instruction.IP, ISIL.OpCode.Return, new ISIL.Register(null, "xmm0"));
+                        break;
+                    }
+                }
+                else if (appContext != null && Analysis.IdaHintMethodResolver.ResolveHintedNativeCall(appContext, target) is { } hintedMethod)
+                {
+                    ISIL.Instruction call;
+                    if (hintedMethod.IsVoid)
+                        call = Add(instruction.IP, ISIL.OpCode.CallVoid, Imm(target));
+                    else
+                        call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), CallingConventions.ReturnRegister(hintedMethod));
+
+                    call.AddOperands(CallingConventions.ResolveForManaged(hintedMethod, includeMethodInfo: false));
+                    call.ImplicitDefinition = ReturnRegisterClobberedBy(hintedMethod);
+                    call.IsTerminalCall = isTerminalTarget;
                 }
                 else
                 {
@@ -1028,10 +1154,11 @@ public class X86InstructionSet : Cpp2IlInstructionSet
                     // These can be converted to dedicated ISIL instructions for specific API functions at a later stage. (by a post-processing step)
 
                     var call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), new ISIL.Register(null, "rax") /* return value */);
-                    call.AddOperands(CallingConventions.ResolveForUnmanaged(context.AppContext, target));
+                    call.AddOperands(CallingConventions.ResolveForUnmanaged(appContext!, target));
+                    call.IsTerminalCall = isTerminalTarget;
                 }
 
-                if (callNoReturn)
+                if (callNoReturn && !isTerminalTarget)
                 {
                     // Our function decided to jump into a thunk or do a funny return.
                     // We will insert a return after the call.

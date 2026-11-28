@@ -83,6 +83,10 @@ public static class KeyFunctionRecovery
                 RewriteIsInst(instruction, method);
             else if (keyFunction == nameof(BaseKeyFunctionAddresses.InternalCalls_Resolve))
                 RewriteInternalCallResolve(instruction, method);
+            else if (keyFunction == "il2cpp_get_exception_argument_null")
+                RewriteArgumentNullFactory(instruction, method, defs);
+            else if (keyFunction == "il2cpp_class_get_static_field_data")
+                RewriteGetStaticFieldData(instruction, method);
         }
     }
 
@@ -240,6 +244,66 @@ public static class KeyFunctionRecovery
         instruction.SetOperands(result, pointer);
 
         RewriteCachedPointerLoads(method, result, pointer);
+    }
+
+    private static void RewriteArgumentNullFactory(Instruction instruction, MethodAnalysisContext method, Dictionary<LocalVariable, Instruction> defs)
+    {
+        if (instruction.OpCode != OpCode.Call || instruction.Operands.Count < 3)
+            return;
+
+        if (method.AppContext.LibCpp2IlContext.ReflectionCache.GetType("ArgumentNullException", "System") is not { } argNullDef
+            || method.AppContext.ResolveContextForType(argNullDef) is not { } argNullType)
+            return;
+
+        var result = instruction.Operands[1];
+        var paramName = ResolveCStringOperand(instruction.Operands[2], method, defs);
+
+        if (paramName != null)
+        {
+            var strCtor = argNullType.Methods.FirstOrDefault(m =>
+                m.Name == ".ctor"
+                && m.Parameters.Count == 1
+                && m.Parameters[0].ParameterType.FullName == "System.String");
+            if (strCtor != null)
+            {
+                instruction.OpCode = OpCode.Newobj;
+                instruction.SetOperands(result, strCtor, new StringLiteral(paramName));
+                return;
+            }
+        }
+
+        instruction.OpCode = OpCode.Newobj;
+        instruction.SetOperands(result, argNullType);
+    }
+
+    private static string? ResolveCStringOperand(IOperand operand, MethodAnalysisContext method, Dictionary<LocalVariable, Instruction> defs)
+    {
+        var visited = new HashSet<LocalVariable>();
+        var cur = operand;
+        while (true)
+        {
+            if (cur is Immediate imm)
+                return ThrowHelperRecovery.ReadCStringAtVirtualAddress(method.AppContext, imm.UnsignedValue, 128);
+
+            if (cur is LocalVariable local && visited.Add(local) && defs.TryGetValue(local, out var def)
+                && def is { OpCode: OpCode.Move, Operands: [_, var src] })
+            {
+                cur = src;
+                continue;
+            }
+
+            return null;
+        }
+    }
+
+    private static void RewriteGetStaticFieldData(Instruction instruction, MethodAnalysisContext method)
+    {
+        if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, LocalVariable klassLocal, ..])
+            return;
+
+        var staticFieldsOffset = method.AppContext.Binary.is32Bit ? 0x5CL : 0xB8L;
+        instruction.OpCode = OpCode.Move;
+        instruction.SetOperands(result, new MemoryOperand(klassLocal, addend: staticFieldsOffset));
     }
 
     private static void RewriteCachedPointerLoads(MethodAnalysisContext method, IOperand result, RuntimeMethodInfoAnalysisContext pointer)

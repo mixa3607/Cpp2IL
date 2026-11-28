@@ -53,6 +53,9 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
     protected override bool UsesShadowedArgumentSlots(ApplicationAnalysisContext app) => app.Binary is PE;
 
     public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx)
+        => ResolveForManaged(ctx, includeMethodInfo: true);
+
+    public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx, bool includeMethodInfo)
     {
         // if (ctx.AppContext.Binary.is32Bit)
         //    throw new NotSupportedException("Resolution of 64-bit calling conventions in 32-bit binaries is not supported.");
@@ -195,7 +198,8 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
                 AddParameter(par);
             }
 
-            AddParameter(null); // The MethodInfo argument
+            if (includeMethodInfo)
+                AddParameter(null); // The MethodInfo argument
         }
         else // if (ctx.AppContext.Binary is ElfFile)
         {
@@ -262,7 +266,8 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
                 AddParameter(par);
             }
 
-            AddParameter(null); // The MethodInfo argument
+            if (includeMethodInfo)
+                AddParameter(null); // The MethodInfo argument
         }
         // else throw new NotSupportedException($"Resolution of 64-bit calling conventions is not supported for this binary type.");
 

@@ -107,9 +107,20 @@ public class ApplicationAnalysisContext : ContextWithDataStorage
     /// </summary>
     internal readonly ConcurrentDictionary<Il2CppType, Lazy<GenericInstanceTypeAnalysisContext>> GenericInstanceTypesByIl2CppType = new();
 
+    /// <summary>
+    /// Optional offline IDA Pro sidecar hints loaded before method slicing and lifting.
+    /// </summary>
+    public IdaHints? IdaHints { get; internal set; }
+
     public ApplicationAnalysisContext(LibCpp2IlContext context)
     {
         LibCpp2IlContext = context;
+
+        if (Cpp2IlApi.RuntimeOptions?.IdaHintsPath is { Length: > 0 } hintsPath)
+        {
+            Logger.InfoNewline($"Loading IDA hints from {hintsPath}...");
+            IdaHints = IdaHints.LoadFromFile(hintsPath);
+        }
 
         try
         {

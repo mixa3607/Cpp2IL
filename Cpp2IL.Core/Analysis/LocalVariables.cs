@@ -236,6 +236,7 @@ public static class LocalVariables
         SeedMethodInfoTypes(method);
         SeedComparisonResults(method);
         SeedFloatLiterals(method);
+        SeedResultTypeHints(method);
 
         // Everywhere there's a CallVoid after a Newobj, we can resolve the constructor call.
         MetadataResolver.ResolveConstructorCalls(method);
@@ -302,6 +303,7 @@ public static class LocalVariables
         {
             LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var t } } => t,
             RuntimeClassTypeAnalysisContext { RepresentedType: var t } => t,
+            MethodAnalysisContext ctor => ctor.DeclaringType,
             TypeAnalysisContext type => type, //not sure this is actually valid but for completeness
             _ => null,
         };
@@ -459,6 +461,15 @@ public static class LocalVariables
                 StringLiteral => method.AppContext.SystemTypes.SystemStringType,
                 _ => destination.Type,
             };
+        }
+    }
+
+    private static void SeedResultTypeHints(MethodAnalysisContext method)
+    {
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction.ResultTypeHint is { } hintType && instruction.Destination is LocalVariable destination && destination.Type == null)
+                destination.Type = hintType;
         }
     }
 

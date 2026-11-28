@@ -159,7 +159,7 @@ public static class IlGenerator
                 pendingBlockBranchFixups.Add((bridge, falseSuccessor));
             }
 
-            else if (lastInstruction.OpCode != OpCode.Jump && lastInstruction.OpCode != OpCode.Return && lastInstruction.OpCode != OpCode.IndirectJump)
+            else if (lastInstruction.OpCode is not (OpCode.Jump or OpCode.Return or OpCode.IndirectJump or OpCode.Throw) && !lastInstruction.IsTerminalCall)
             {
                 var successor = block.Successors.FirstOrDefault(s => s != context.ControlFlowGraph.ExitBlock);
                 if (successor == null) continue;
@@ -326,9 +326,18 @@ public static class IlGenerator
                 break;
 
             case OpCode.Newobj:
-                // Try and fuse our Newobj + the follow up constructor CallVoid into one IL newobj.
-                // If we can't, just fall back to an Ldnull.
-                if (FindConstructorCall(context, instruction) is { Operands: [MethodAnalysisContext constructor, _, ..] } constructorCall)
+                // Try explicit constructor-and-args Newobj first, then fuse Newobj + follow up .ctor,
+                // then parameterless .ctor, else fall back to Ldnull.
+                if (instruction.Operands is [_, MethodAnalysisContext directCtor, ..])
+                {
+                    var directArgs = instruction.Operands.Skip(2).Take(directCtor.Parameters.Count).ToList();
+                    for (var i = 0; i < directArgs.Count; i++)
+                        LoadOperand(directArgs[i], method, locals, writeLine, directCtor.Parameters[i].ParameterType);
+
+                    instructions.Add(CilOpCodes.Newobj, directCtor.ToMethodDescriptor());
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                }
+                else if (FindConstructorCall(context, instruction) is { Operands: [MethodAnalysisContext constructor, _, ..] } constructorCall)
                 {
                     // Operands run [ctor, newObject, arguments..., methodInfo], so take only as many as
                     // the constructor declares (i.e. drop methodInfo)
@@ -407,6 +416,11 @@ public static class IlGenerator
                         instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Unknown call target operand: {instruction.Operands[0]}"));
 
                     instructions.Add(CilOpCodes.Call, writeLine);
+                    if (instruction.IsTerminalCall)
+                    {
+                        instructions.Add(CilOpCodes.Ldnull);
+                        instructions.Add(CilOpCodes.Throw);
+                    }
                     break;
                 }
 
@@ -452,6 +466,12 @@ public static class IlGenerator
                         StoreToOperand(instruction.Operands[1], method, locals, writeLine);
                     else
                         instructions.Add(CilOpCodes.Pop);
+                }
+
+                if (instruction.IsTerminalCall)
+                {
+                    instructions.Add(CilOpCodes.Ldnull);
+                    instructions.Add(CilOpCodes.Throw);
                 }
 
                 break;
