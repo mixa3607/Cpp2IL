@@ -17,6 +17,8 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
     // This *will* break everything on x32.
 
     const int ptrSize = 8;
+    internal const int ReturnAddressSize = ptrSize;
+    private const int Win64HomeSize = 4 * ptrSize;
 
     private static bool IsXMM(ParameterAnalysisContext par) => IsFloatingPoint(par.ParameterType);
 
@@ -55,6 +57,8 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
     public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx)
         => ResolveForManaged(ctx, includeMethodInfo: true);
 
+    // Stack operands are relative to the callee's entry RSP. StackAnalyzer translates call
+    // arguments to the caller's pre-call RSP before matching them to the outgoing stores.
     public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx, bool includeMethodInfo)
     {
         // if (ctx.AppContext.Binary.is32Bit)
@@ -177,7 +181,7 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
                 }
                 else
                 {
-                    args.Add(new StackOffset((i - 4) * ptrSize));
+                    args.Add(new StackOffset(ReturnAddressSize + Win64HomeSize + (i - 4) * ptrSize));
                 }
 
                 i++;
@@ -227,7 +231,7 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
 
             LinuxNormalRegister nreg = 0;
             LinuxFloatingRegister freg = 0;
-            var stack = 0;
+            var stack = ReturnAddressSize;
 
             void AddParameter(ParameterAnalysisContext? par)
             {

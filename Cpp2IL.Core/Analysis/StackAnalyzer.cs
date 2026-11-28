@@ -1,240 +1,265 @@
 using System.Collections.Generic;
-using System.Diagnostics;
-using System.Linq;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
+using LibCpp2IL.PE;
 
 namespace Cpp2IL.Core.Analysis;
 
 public class StackAnalyzer
 {
-    [DebuggerDisplay("Size = {Size}")]
-    private class StackState
+    private sealed class StackState
     {
-        public int Size;
-        public StackState Copy() => new() { Size = this.Size };
+        // Known offsets from the entry stack pointer, including the stack pointer itself.
+        // An absent register is unknown; an absent block input is unvisited.
+        private readonly Dictionary<string, int> _offsets;
+
+        public StackState() => _offsets = new() { [StackPointer] = 0 };
+
+        private StackState(Dictionary<string, int> offsets) => _offsets = new(offsets);
+
+        public StackState Copy() => new(_offsets);
+
+        public int? Get(string register) => _offsets.TryGetValue(register, out var offset) ? offset : null;
+
+        public void Set(string register, int? offset)
+        {
+            if (offset is int value)
+                _offsets[register] = value;
+            else
+                _offsets.Remove(register);
+        }
+
+        public bool MergeFrom(StackState predecessor)
+        {
+            var changed = false;
+            foreach (var (register, offset) in _offsets)
+            {
+                if (predecessor.Get(register) != offset)
+                    changed |= _offsets.Remove(register);
+            }
+
+            return changed;
+        }
+
+        public void ClobberX64Volatiles(bool windows)
+        {
+            foreach (var register in _offsets.Keys)
+            {
+                if (register is "rsp" or "rbx" or "rbp" or "r12" or "r13" or "r14" or "r15"
+                    || (windows && register is "rsi" or "rdi" or "xmm6" or "xmm7" or "xmm8"
+                        or "xmm9" or "xmm10" or "xmm11" or "xmm12" or "xmm13" or "xmm14" or "xmm15"))
+                    continue;
+
+                _offsets.Remove(register);
+            }
+        }
     }
 
-    private Dictionary<Block, StackState> _inComingState = [];
-    private Dictionary<Block, StackState> _outGoingState = [];
-    private Dictionary<Instruction, StackState> _instructionState = [];
+    private const string StackPointer = "rsp";
+    private readonly bool _x64;
+    private readonly bool _windows;
 
     /// <summary>
     /// Max allowed count of blocks to visit (-1 for no limit).
     /// </summary>
-    public static int MaxBlockVisitCount = 500000; //High enough to not be legitimately hit, but still give up if something loops infinitely.
+    public static int MaxBlockVisitCount = 500000;
+
+    private StackAnalyzer(MethodAnalysisContext method)
+    {
+        var app = method.AppContext;
+        _x64 = app.InstructionSet.CallingConventionResolver is X64CallingConventionResolver && !app.Binary.is32Bit;
+        _windows = app.Binary is PE;
+    }
 
     public static void Analyze(MethodAnalysisContext method)
     {
-        var analyzer = new StackAnalyzer();
-
+        var analyzer = new StackAnalyzer(method);
         var graph = method.ControlFlowGraph!;
-        graph.RemoveUnreachableBlocks(); // Without this indirect jumps (in try catch i think) cause some weird stuff
+        graph.RemoveUnreachableBlocks();
+        var blockInputs = analyzer.ComputeBlockInputs(graph);
 
-        analyzer._inComingState = new Dictionary<Block, StackState> { { graph.EntryBlock, new StackState() } };
+        // No exit state is expected for methods that only loop or call a non-returning function.
+        if (blockInputs.TryGetValue(graph.ExitBlock, out var exit) && exit.Get(StackPointer) is int delta && delta != 0)
+            method.AddWarning($"Method ends with non empty stack ({FormatOffset(delta)}), the output could be wrong!");
 
-        analyzer.TraverseGraph(graph.EntryBlock);
-
-        // The exit block has no outgoing state if it was never reached (e.g. every path loops or
-        // throws). That's fine - just skip the end-of-method stack balance check in that case.
-        if (analyzer._outGoingState.TryGetValue(graph.ExitBlock, out var outDelta) && outDelta.Size != 0)
+        // Replay the unchanged transfer function from each converged block input. Rewriting only
+        // now avoids baking the offsets of the first path to reach a join into the graph.
+        foreach (var block in graph.Blocks)
         {
-            var outText = outDelta.Size < 0 ? "-" + (-outDelta.Size).ToString("X") : outDelta.Size.ToString("X");
-            method.AddWarning($"Method ends with non empty stack ({outText}), the output could be wrong!");
+            if (!blockInputs.TryGetValue(block, out var input))
+                continue;
+
+            var state = input.Copy();
+            for (var i = 0; i < block.Instructions.Count; i++)
+            {
+                var instruction = block.Instructions[i];
+                if (analyzer._x64 && (instruction.IsCall || instruction.OpCode == OpCode.IndirectCall))
+                    i = BindStackAddressesAtCall(block, i, state);
+
+                var nextOffset = AssignedOffset(instruction, state);
+                analyzer.Rewrite(instruction, state, nextOffset);
+            }
         }
 
-        analyzer.ResolveFrameAliases(graph);
-        analyzer.CorrectOffsets(graph);
-        ReplaceStackWithRegisters(method);
+        for (var i = 0; i < method.ParameterOperands.Count; i++)
+        {
+            if (method.ParameterOperands[i] is StackOffset offset)
+                method.ParameterOperands[i] = SlotRegister(offset.Offset);
+        }
 
         graph.RemoveNops();
         graph.RemoveEmptyBlocks();
     }
 
-    // consider mov [reg], [stack pointer]
-    // now we need to handle [reg] as if it were a stack pointer, forever.
-    private void ResolveFrameAliases(ISILControlFlowGraph graph)
+    private Dictionary<Block, StackState> ComputeBlockInputs(ISILControlFlowGraph graph)
     {
-        var aliases = new Dictionary<string, int>();
+        var inputs = new Dictionary<Block, StackState> { [graph.EntryBlock] = new() };
+        var work = new Queue<Block>();
+        var queued = new HashSet<Block> { graph.EntryBlock };
+        work.Enqueue(graph.EntryBlock);
+        var visits = 0;
 
-        foreach (var instruction in graph.EntryBlock.Successors.SelectMany(b => b.Instructions))
+        // An input changes at most once per register after its first visit: a disagreement
+        // discards the known offset permanently. Even a loop with a net stack shift settles.
+        while (work.Count != 0)
         {
-            if (instruction is { OpCode: OpCode.Move, Operands: [Register destination, Register { Name: "rsp" }] }
-                && _instructionState.TryGetValue(instruction, out var atCopy))
-                aliases[destination.Name] = atCopy.Size;
-        }
+            var block = work.Dequeue();
+            queued.Remove(block);
+            if (MaxBlockVisitCount != -1 && ++visits > MaxBlockVisitCount)
+                throw new DecompilerException($"Stack state not settling! ({visits} blocks already visited)");
 
-        if (aliases.Count == 0)
-            return;
-
-        // Following a register that gets reassigned would need flow analysis, so stop trusting it entirely
-        foreach (var instruction in graph.Instructions)
-        {
-            if (instruction is { OpCode: OpCode.Move, Operands: [Register, Register { Name: "rsp" }] })
-                continue;
-
-            if (instruction.Destination is Register written)
-                aliases.Remove(written.Name);
-        }
-
-        foreach (var instruction in graph.Instructions)
-        {
-            if (!_instructionState.TryGetValue(instruction, out var state))
-                continue;
-
-            for (var i = 0; i < instruction.Operands.Count; i++)
-            {
-                if (instruction.Operands[i] is not MemoryOperand { Index: null, Scale: 0, Base: Register frameBase } memory)
-                    continue;
-
-                if (!aliases.TryGetValue(frameBase.Name, out var frameOffset))
-                    continue;
-
-                instruction.SetOperand(i, new StackOffset((int)(frameOffset + memory.Addend - state.Size)));
-            }
-        }
-    }
-
-    private void CorrectOffsets(ISILControlFlowGraph graph)
-    {
-        foreach (var block in graph.Blocks)
-        {
+            var output = inputs[block].Copy();
             foreach (var instruction in block.Instructions)
-            {
-                if (instruction is { OpCode: OpCode.ShiftStack })
-                {
-                    // Nop the shift stack instruction
-                    instruction.OpCode = OpCode.Nop;
-                    instruction.SetOperands();
-                    continue;
-                }
+                Transfer(instruction, output, instruction.Destination as Register?, AssignedOffset(instruction, output));
 
-                int? state = null;
-
-                // Correct offset for stack operands.
-                for (var i = 0; i < instruction.Operands.Count; i++)
-                {
-                    var op = instruction.Operands[i];
-
-                    var slot = op switch
-                    {
-                        StackOffset direct => direct,
-                        AddressOf { Target: StackOffset addressed } => addressed,
-                        _ => (StackOffset?)null
-                    };
-
-                    if (slot is { } offset)
-                    {
-                        // This can only be done before modifying any of the instruction operands,
-                        // as doing so will make the dictionary lookup impossible.
-                        state ??= _instructionState[instruction].Size;
-
-                        var actual = new StackOffset(state.Value + offset.Offset);
-                        instruction.SetOperand(i, op is AddressOf ? new AddressOf(actual) : actual);
-                    }
-                }
-            }
-        }
-    }
-
-    // Traverse the graph and calculate the stack state for each block and instruction
-    private void TraverseGraph(Block initialBlock, int initialVisitedBlockCount = 0)
-    {
-        var blockLevelState = new Stack<(Block, int)>();
-        blockLevelState.Push((initialBlock, initialVisitedBlockCount));
-
-        while (blockLevelState.Count > 0)
-        {
-            var (block, visitedBlockCount) = blockLevelState.Pop();
-
-            // Copy current state
-            var incomingState = _inComingState[block];
-            var currentState = incomingState.Copy();
-
-            // Process instructions
-            foreach (var instruction in block.Instructions)
-            {
-                _instructionState[instruction] = currentState;
-
-                if (instruction.OpCode == OpCode.ShiftStack)
-                {
-                    var offset = (int)((Immediate)instruction.Operands[0]).Value;
-                    currentState = currentState.Copy();
-                    currentState.Size += offset;
-                }
-                else if (block.Instructions[^1] == instruction && block.BlockType == BlockType.TailCall)
-                {
-                    // Tail calls clear stack
-                    currentState = currentState.Copy();
-                    currentState.Size = 0;
-                }
-            }
-
-            // Tail calls clear stack
             if (block.BlockType == BlockType.TailCall)
-                currentState.Size = 0;
+                output.Set(StackPointer, 0);
 
-            _outGoingState[block] = currentState;
-
-            visitedBlockCount++;
-
-            if (MaxBlockVisitCount != -1 && visitedBlockCount > MaxBlockVisitCount)
-                throw new DecompilerException($"Stack state not settling! ({visitedBlockCount} blocks already visited)");
-
-            // Visit successors
             foreach (var successor in block.Successors)
             {
-                if (successor.BlockType == BlockType.Exit && block.Instructions is [.., { IsTerminalCall: true }])
+                if (successor == graph.ExitBlock && block.Instructions is [.., { IsTerminalCall: true }])
                     continue;
 
-                // Already visited
-                if (_inComingState.TryGetValue(successor, out var existingState))
-                {
-                    if (existingState.Size != currentState.Size)
-                    {
-                        _inComingState[successor] = currentState.Copy();
-                        blockLevelState.Push((successor, visitedBlockCount + 1));
-                    }
-                }
-                else
-                {
-                    // Set incoming delta and add to queue
-                    _inComingState[successor] = currentState.Copy();
-                    blockLevelState.Push((successor, visitedBlockCount + 1));
-                }
+                if (!inputs.TryGetValue(successor, out var input))
+                    inputs.Add(successor, output.Copy());
+                else if (!input.MergeFrom(output))
+                    continue;
+
+                if (queued.Add(successor))
+                    work.Enqueue(successor);
             }
         }
+
+        return inputs;
     }
 
-    private static void ReplaceStackWithRegisters(MethodAnalysisContext method)
+    private static int? AssignedOffset(Instruction instruction, StackState state) => instruction switch
     {
-        var instructions = method.ControlFlowGraph!.Instructions;
+        { OpCode: OpCode.Move, Operands: [Register, Register source] } => state.Get(source.Name),
+        { OpCode: OpCode.Move, Operands: [Register, AddressOf { Target: StackOffset slot }] }
+            => AddOffset(state.Get(StackPointer), slot.Offset),
+        { OpCode: OpCode.Add, Operands: [Register, Register source, Immediate delta] }
+            => AddOffset(state.Get(source.Name), delta.Value),
+        { OpCode: OpCode.Subtract, Operands: [Register, Register source, Immediate delta] }
+            when delta.Value != long.MinValue => AddOffset(state.Get(source.Name), -delta.Value),
+        _ => null,
+    };
 
-        // Replace stack offset operands
-        foreach (var instruction in instructions)
+    private void Transfer(Instruction instruction, StackState state, Register? destination, int? assignedOffset)
+    {
+        if (instruction is { OpCode: OpCode.ShiftStack, Operands: [Immediate delta] })
         {
-            for (var i = 0; i < instruction.Operands.Count; i++)
+            state.Set(StackPointer, AddOffset(state.Get(StackPointer), delta.Value));
+            return;
+        }
+
+        if (_x64 && (instruction.IsCall || instruction.OpCode == OpCode.IndirectCall))
+            state.ClobberX64Volatiles(_windows);
+
+        if (destination is { } written)
+            state.Set(written.Name, assignedOffset);
+        if (instruction.ImplicitDefinition is { } clobbered)
+            state.Set(clobbered.Name, null);
+    }
+
+    private void Rewrite(Instruction instruction, StackState state, int? assignedOffset)
+    {
+        var destination = instruction.Destination as Register?;
+        if (instruction.OpCode == OpCode.ShiftStack || (destination?.Name == StackPointer && assignedOffset.HasValue))
+        {
+            Transfer(instruction, state, destination, assignedOffset);
+            instruction.OpCode = OpCode.Nop;
+            instruction.SetOperands();
+            return;
+        }
+
+        if (destination is { } register && assignedOffset is int address)
+        {
+            // Keep a canonical frame-address definition for any surviving register uses;
+            // SSA dead code elimination removes it if its uses were all resolved to slots.
+            Transfer(instruction, state, destination, assignedOffset);
+            instruction.OpCode = OpCode.Move;
+            instruction.SetOperands(register, new AddressOf(SlotRegister(address)));
+            return;
+        }
+
+        var stackPointerOffset = state.Get(StackPointer);
+        var firstArgument = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
+        var callHasReturnAddress = _x64 && instruction.IsCall;
+        for (var i = 0; i < instruction.Operands.Count; i++)
+        {
+            var operand = instruction.Operands[i];
+            switch (operand)
             {
-                var operand = instruction.Operands[i];
-
-                if (operand is StackOffset offset)
-                    instruction.SetOperand(i, new Register(null, NameForSlot(offset)));
-
-                if (operand is AddressOf { Target: StackOffset addressed })
-                    instruction.SetOperand(i, new AddressOf(new Register(null, NameForSlot(addressed))));
+                case StackOffset slot:
+                    // The stack-argument layout uses callee entry RSP. A real call introduces a
+                    // return address between that point and the caller's pre-call RSP.
+                    var displacement = slot.Offset - (callHasReturnAddress && i >= firstArgument
+                        ? X64CallingConventionResolver.ReturnAddressSize : 0);
+                    instruction.SetOperand(i, ResolveStackSlot(stackPointerOffset, displacement));
+                    break;
+                case AddressOf { Target: StackOffset addressed }:
+                    instruction.SetOperand(i, new AddressOf(ResolveStackSlot(stackPointerOffset, addressed.Offset)));
+                    break;
+                case MemoryOperand { Index: null, Scale: 0, Base: Register baseRegister } memory
+                    when AddOffset(state.Get(baseRegister.Name), memory.Addend) is int offset:
+                    instruction.SetOperand(i, SlotRegister(offset));
+                    break;
             }
         }
 
-        // Replace params
-        for (var i = 0; i < method.ParameterOperands.Count; i++)
-        {
-            var parameter = method.ParameterOperands[i];
-
-            if (parameter is StackOffset offset)
-                method.ParameterOperands[i] = new Register(null, NameForSlot(offset));
-        }
+        Transfer(instruction, state, destination, assignedOffset);
     }
 
-    private static string NameForSlot(StackOffset offset) => offset.Offset < 0 ? $"stack_-{-offset.Offset:X}" : $"stack_{offset.Offset:X}";
+    private static int BindStackAddressesAtCall(Block block, int index, StackState state)
+    {
+        // The slot can be written between the original LEA and the call, so bind its address
+        // again here for SSA. Keep the call's physical register layout for signature recovery.
+        var call = block.Instructions[index];
+        var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        for (var i = firstArgument; i < call.Operands.Count; i++)
+        {
+            if (call.Operands[i] is Register argument && state.Get(argument.Name) is int offset)
+                block.Instructions.Insert(index++, new Instruction(-1, OpCode.Move, argument, new AddressOf(SlotRegister(offset))));
+        }
+
+        return index;
+    }
+
+    private static IOperand ResolveStackSlot(int? baseOffset, int displacement) =>
+        AddOffset(baseOffset, displacement) is int offset
+            ? SlotRegister(offset)
+            : new MemoryOperand(new Register(null, StackPointer), addend: displacement);
+
+    private static int? AddOffset(int? offset, long delta) =>
+        offset is int value && delta is >= int.MinValue and <= int.MaxValue
+            && (value + delta) is >= int.MinValue and <= int.MaxValue
+                ? (int)(value + delta)
+                : null;
+
+    private static Register SlotRegister(int offset) => new(null, $"stack_{FormatOffset(offset)}");
+
+    private static string FormatOffset(int offset) => offset < 0 ? $"-{-(long)offset:X}" : $"{offset:X}";
 }
