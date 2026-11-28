@@ -78,6 +78,129 @@ public static class StackStructRecovery
 
         if (copies != null)
             method.PutExtraData(StackCopiesKey, copies);
+
+        PreserveCollectionEnumeratorLanes(method);
+    }
+
+    // Win64's inlined KeyCollection/ValueCollection enumerator copies the
+    // dictionary, index and version together, then copies Current separately.
+    // The stack lifter only names the first lane of each SIMD move. Restore
+    // the interior slots and the head's new SSA name before dead-code cleanup.
+    private static void PreserveCollectionEnumeratorLanes(MethodAnalysisContext method)
+    {
+        if (method.AppContext.Binary is not PE || method.AppContext.Binary.PointerSizeBytes != 8)
+            return;
+
+        var cfg = method.ControlFlowGraph!;
+        var currentSlots = new HashSet<long>();
+        foreach (var block in cfg.Blocks)
+        {
+            for (var i = 6; i + 6 < block.Instructions.Count; i++)
+            {
+                if (block.Instructions[i] is not { OpCode: OpCode.Move, Operands: [LocalVariable xmm, LocalVariable source] }
+                    || !xmm.Register.Name.StartsWith("xmm", System.StringComparison.Ordinal)
+                    || StackOffsetOf(source) is not (<= -24 and var start)
+                    || block.Instructions[i + 1] is not { OpCode: OpCode.Move, Operands: [LocalVariable target, var packed] }
+                    || packed != xmm || StackOffsetOf(target) is not (<= -24 and var destination)
+                    || (start + 24 > destination && destination + 24 > start)
+                    || block.Instructions[i - 6] is not { OpCode: OpCode.Move, Operands: [LocalVariable version,
+                        MemoryOperand { Index: null, Scale: 0, Base: LocalVariable, Addend: 0x2C }] }
+                    || !IsStackMove(block.Instructions[i - 5], start + 12, version)
+                    || block.Instructions[i - 4] is not { OpCode: OpCode.Move, Operands: [LocalVariable zeroIndex, Immediate { Value: 0 }] }
+                    || !IsStackMove(block.Instructions[i - 3], start + 8, zeroIndex)
+                    || block.Instructions[i - 2] is not { OpCode: OpCode.Move, Operands: [LocalVariable zeroCurrent, Immediate { Value: 0 }] }
+                    || !IsStackMove(block.Instructions[i - 1], start + 16, zeroCurrent)
+                    || block.Instructions[i + 2] is not { OpCode: OpCode.Move, Operands: [LocalVariable xmmTail, LocalVariable tail] }
+                    || !xmmTail.Register.Name.StartsWith("xmm", System.StringComparison.Ordinal)
+                    || StackOffsetOf(tail) != start + 16 || !IsStackMove(block.Instructions[i + 3], destination + 16, xmmTail)
+                    || !IsStackMove(block.Instructions[i + 4], start, zeroIndex)
+                    || block.Instructions[i + 5] is not { OpCode: OpCode.Move, Operands: [LocalVariable address,
+                        AddressOf { Target: LocalVariable addressed }] }
+                    || addressed == target || StackOffsetOf(addressed) != destination
+                    || !IsStackMove(block.Instructions[i + 6], start + 8, address)
+                    || block.Instructions[i + 6].Destination is not LocalVariable unwindRecord)
+                    continue;
+
+                // Taking this address builds an unwind record. Do not forward
+                // across an address actually passed to a callee or used to write.
+                if (!IsUnwindAddress(cfg, address, unwindRecord, block.Instructions[i + 6]))
+                    continue;
+
+                var moves = new List<Instruction> { new(-1, OpCode.Move, addressed, target) };
+                AddLane(destination + 8, zeroIndex);
+                AddLane(destination + 12, version);
+                block.Instructions.InsertRange(i + 5, moves);
+                i += moves.Count + 6;
+                currentSlots.Add(destination + 16);
+
+                void AddLane(long offset, LocalVariable value)
+                {
+                    var lane = method.Locals.FirstOrDefault(local => local.Register.Version == -1 && StackOffsetOf(local) == offset);
+                    if (lane == null
+                        || cfg.Blocks.Any(other => other.Instructions.Any(insn => DeadCodeEliminator.UsedLocals(insn).Contains(lane)
+                            && (other == block ? block.Instructions.IndexOf(insn) <= i
+                                : method.DominatorInfo?.Dominates(block, other) != true))))
+                        return;
+
+                    lane.Type ??= method.AppContext.SystemTypes.SystemInt32Type;
+                    moves.Add(new Instruction(-1, OpCode.Move, lane, value));
+                }
+            }
+        }
+
+        if (currentSlots.Count == 0)
+            return;
+
+        var writeBarrier = method.AppContext.GetOrCreateKeyFunctionAddresses().il2cpp_codegen_write_barrier;
+        if (writeBarrier == 0)
+            return;
+        foreach (var block in cfg.Blocks)
+        {
+            for (var i = 2; i < block.Instructions.Count; i++)
+            {
+                var call = block.Instructions[i];
+                var argument = call.OpCode == OpCode.CallVoid ? 1 : 2;
+                if (!call.IsCall || call.Operands.Count <= argument || call.Operands[0] is not Immediate helper
+                    || helper.UnsignedValue != writeBarrier
+                    || block.Instructions[i - 1] is not { OpCode: OpCode.Move, Operands: [LocalVariable pointer,
+                        AddressOf { Target: LocalVariable slot }] } || call.Operands[argument] != pointer
+                    || StackOffsetOf(slot) is not { } offset || !currentSlots.Contains(offset))
+                    continue;
+
+                var previous = i - 2;
+                while (previous >= 0 && block.Instructions[previous] is { OpCode: OpCode.Move,
+                    Operands: [_, AddressOf { Target: LocalVariable other }] } && StackOffsetOf(other) == offset)
+                    previous--;
+
+                if (previous >= 0 && block.Instructions[previous] is { OpCode: OpCode.Move, Operands: [LocalVariable stored, _] }
+                    && StackOffsetOf(stored) == offset)
+                    block.Instructions.Insert(i++, new Instruction(-1, OpCode.Move, slot, stored));
+            }
+        }
+    }
+
+    private static bool IsStackMove(Instruction instruction, long offset, IOperand source) =>
+        instruction is { OpCode: OpCode.Move, Operands: [LocalVariable target, var value] }
+        && StackOffsetOf(target) == offset && value == source;
+
+    private static bool IsUnwindAddress(ISILControlFlowGraph cfg, LocalVariable address, LocalVariable record, Instruction save)
+    {
+        var instructions = cfg.Instructions;
+        var visited = new HashSet<LocalVariable>();
+        var pending = new Queue<LocalVariable>([address, record]);
+        while (pending.TryDequeue(out var local))
+        {
+            if (!visited.Add(local))
+                continue;
+            foreach (var use in instructions.Where(instruction => instruction != save
+                         && DeadCodeEliminator.UsedLocals(instruction).Contains(local)))
+            {
+                if (use is not { OpCode: OpCode.Phi, Destination: LocalVariable merged })
+                    return false;
+                pending.Enqueue(merged);
+            }
+        }
+        return true;
     }
 
     private static bool HasEnumeratorMode(Block block, int copyIndex, long offset)

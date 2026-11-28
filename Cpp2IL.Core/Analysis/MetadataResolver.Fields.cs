@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using LibCpp2IL.BinaryStructures;
@@ -57,7 +58,144 @@ public static partial class MetadataResolver
             }
         }
 
+        return (includeNested && ResolveConditionalFieldLoads(method, inSsa: false)) | changed;
+    }
+
+    internal static bool ResolveConditionalFieldLoads(MethodAnalysisContext method, bool inSsa)
+    {
+        var cfg = method.ControlFlowGraph!;
+        var changed = false;
+        HashSet<LocalVariable>? addressed = null;
+        Dictionary<LocalVariable, Instruction>? definitions = null;
+        foreach (var join in cfg.Blocks)
+        {
+            if (join.Predecessors.Count < 2
+                || join.Predecessors.Any(predecessor => predecessor == join || !inSsa && predecessor.Successors.Count != 1)
+                || inSsa && join.Instructions.FirstOrDefault()?.OpCode != OpCode.Phi)
+                continue;
+
+            // SSA lowering splits critical edges. Walk the straight-line,
+            // side-effect-free prefix at the join, including unconditional jumps.
+            var rewrittenLocals = new HashSet<Register>();
+            var block = join;
+            while (true)
+            {
+                var transparent = true;
+                foreach (var instruction in block.Instructions.ToArray())
+                {
+                    var firstRead = instruction.OpCode switch
+                    {
+                        OpCode.Move when instruction.Destination is LocalVariable => 1,
+                        OpCode.Call or OpCode.CallVoid when instruction.Operands[0] is MethodAnalysisContext
+                            => instruction.OpCode == OpCode.Call ? 2 : 1,
+                        OpCode.Return => 0,
+                        >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual => 1,
+                        _ => instruction.Operands.Count,
+                    };
+                    for (var i = firstRead; i < instruction.Operands.Count; i++)
+                    {
+                        if (instruction.Operands[i] is MemoryOperand { Base: LocalVariable left, Index: LocalVariable right,
+                                Scale: 1, Addend: 0 })
+                        {
+                            if (right.Type is { } rightType && LocalVariables.IsReferenceClass(rightType))
+                                (left, right) = (right, left);
+                            if (left.Type is { } owner && LocalVariables.IsReferenceClass(owner)
+                                && (right.Type == null || right.Type.Type.IsIl2CppPrimitive())
+                                && !rewrittenLocals.Contains(left.Register) && !rewrittenLocals.Contains(right.Register))
+                            {
+                                addressed ??= cfg.Instructions.SelectMany(insn => insn.Operands.OfType<AddressOf>())
+                                    .Select(address => address.Target).OfType<LocalVariable>().ToHashSet();
+                                var phi = inSsa ? join.Instructions.FirstOrDefault(i => i.OpCode == OpCode.Phi && i.Destination == right) : null;
+                                if (phi != null)
+                                    definitions ??= GetSsaDefinitions(cfg);
+                                if (!addressed.Contains(right) && (!inSsa || phi != null)
+                                    && TrySelectField(method, join, left, right, phi, definitions) is { } selected)
+                                {
+                                    instruction.SetOperand(i, selected);
+                                    changed = true;
+                                }
+                            }
+                            break;
+                        }
+                        if (instruction.Operands[i] is AddressOf or MemoryOperand or ArrayAccess or ArrayLength)
+                            break;
+                    }
+
+                    if (instruction is not ({ OpCode: OpCode.Nop or OpCode.Jump or OpCode.Phi }
+                        or { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate
+                            or FieldReference { Local.IsThis: true, RootField.IsStatic: false, Chain.Count: 1 }] }))
+                    {
+                        transparent = false;
+                        break;
+                    }
+
+                    if (instruction.Destination is LocalVariable written && (instruction.OpCode != OpCode.Phi || block != join))
+                        rewrittenLocals.Add(written.Register);
+                    if (instruction.ImplicitDefinition is { } implicitDefinition)
+                        rewrittenLocals.Add(implicitDefinition);
+                }
+
+                if (!transparent || block.Successors is not [var successor]
+                    || successor.Predecessors.Count != 1 || successor == cfg.ExitBlock || successor == block)
+                    break;
+                block = successor;
+            }
+        }
         return changed;
+    }
+
+    private static LocalVariable? TrySelectField(MethodAnalysisContext method, Block join, LocalVariable receiver,
+        LocalVariable offset, Instruction? phi, Dictionary<LocalVariable, Instruction>? definitions)
+    {
+        if (join.Instructions.Any(instruction => instruction.OpCode == OpCode.Phi && instruction.Destination == receiver)
+            || phi != null && phi.Operands.Count != join.Predecessors.Count + 1)
+            return null;
+
+        var sources = new List<(Block Predecessor, FieldReference Field)>();
+        TypeAnalysisContext? type = null;
+        for (var i = 0; i < join.Predecessors.Count; i++)
+        {
+            var predecessor = join.Predecessors[i];
+            var input = phi?.Operands[i + 1] ?? offset;
+            for (var depth = 0; input is LocalVariable local && depth < 8; depth++)
+            {
+                var definition = phi == null
+                    ? predecessor.Instructions.LastOrDefault(insn => insn.Destination == local || insn.ImplicitDefinition == local.Register)
+                    : definitions!.GetValueOrDefault(local);
+                if (definition is not { OpCode: OpCode.Move, Operands: [LocalVariable written, var value] } || written != local
+                    || phi == null && value is not Immediate)
+                    return null;
+                input = value;
+            }
+            if (input is not Immediate { Value: >= 0 and <= int.MaxValue } constant
+                || FindFieldChain(receiver.Type!, false, constant.Value) is not { } chain
+                || type != null && !IsSameType(type, chain[^1].FieldType))
+                return null;
+
+            type = chain[^1].FieldType;
+            sources.Add((predecessor, new FieldReference(chain, receiver, (int)constant.Value)));
+        }
+
+        var name = $"selectedField{method.Locals.Count}";
+        var selected = new LocalVariable(name, new Register(null, name), type);
+        method.Locals.Add(selected);
+        if (phi != null)
+        {
+            // SSA lowering evaluates each source on its incoming edge, including
+            // edges that must be split to avoid reading on the other branch.
+            join.Instructions.Insert(join.Instructions.IndexOf(phi), new Instruction(-1, OpCode.Phi,
+                [selected, .. sources.Select(source => (IOperand)source.Field)]));
+            return selected;
+        }
+
+        foreach (var (predecessor, field) in sources)
+        {
+            var index = predecessor.Instructions.Count;
+            if (index > 0 && !predecessor.Instructions[index - 1].IsFallThrough)
+                index--;
+            predecessor.Instructions.Insert(index, new Instruction(-1, OpCode.Move, selected, field));
+        }
+        return selected;
     }
 
     private static bool IsWholeValueAccess(Instruction instruction, int operandIndex,
