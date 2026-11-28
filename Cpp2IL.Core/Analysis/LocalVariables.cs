@@ -567,7 +567,7 @@ public static class LocalVariables
     }
 
     // A phi merges incoming values: infer destination only when all typed inputs agree (and never
-    // spread internal runtime-handle types across untyped inputs, or push destination types backward
+    // spread runtime handles or interior pointer types across untyped inputs, or push destination types backward
     // onto incoming arms where scratch registers may hold unrelated values).
     private static bool PropagatePhi(Instruction phi)
     {
@@ -600,7 +600,8 @@ public static class LocalVariables
         if (agreedType == null)
             return false;
 
-        if (hasUntypedLocal && IsRuntimeHandleType(agreedType))
+        if (hasUntypedLocal && (IsRuntimeHandleType(agreedType)
+                               || agreedType is ByRefTypeAnalysisContext or PointerTypeAnalysisContext))
             return false;
 
         return SetTypeIfUnknown(destination, agreedType);
@@ -624,6 +625,11 @@ public static class LocalVariables
             return ReferenceEquals(ma.RepresentedMethod, mb.RepresentedMethod);
         if (a is RuntimeFieldInfoAnalysisContext fa && b is RuntimeFieldInfoAnalysisContext fb)
             return ReferenceEquals(fa.RepresentedField, fb.RepresentedField);
+        if (a is ByRefTypeAnalysisContext raRef && b is ByRefTypeAnalysisContext rbRef)
+            return AreEquivalentTypes(raRef.ElementType, rbRef.ElementType);
+        if (a is PointerTypeAnalysisContext { ElementType: { } pa }
+            && b is PointerTypeAnalysisContext { ElementType: { } pb })
+            return AreEquivalentTypes(pa, pb);
 
         if (a is GenericInstanceTypeAnalysisContext ga && b is GenericInstanceTypeAnalysisContext gb
             && ReferenceEquals(ga.GenericType, gb.GenericType)

@@ -1,0 +1,415 @@
+using System.Collections.Generic;
+using System.Linq;
+using AsmResolver.DotNet;
+using AsmResolver.DotNet.Code.Cil;
+using AsmResolver.PE.DotNet.Cil;
+using Cpp2IL.Core.ISIL;
+using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils.AsmResolver;
+
+namespace Cpp2IL.Core;
+
+public static partial class IlGenerator
+{
+    private static void GenerateInstructions(Instruction instruction, MethodAnalysisContext context,
+        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var body = method.CilMethodBody!;
+        var instructions = body.Instructions;
+        var module = method.DeclaringModule!;
+
+        switch (instruction.OpCode)
+        {
+            case OpCode.Invalid:
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Invalid instruction: {instruction}"));
+                instructions.Add(CilOpCodes.Call, writeLine);
+                break;
+
+            case OpCode.NotImplemented:
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Not implemented instruction: {instruction.Operands[0]}"));
+                instructions.Add(CilOpCodes.Call, writeLine);
+                break;
+
+            case OpCode.Interrupt:
+            case OpCode.Nop:
+                instructions.Add(CilOpCodes.Nop);
+                break;
+
+            case OpCode.Move:
+                if (instruction.Operands[0] is FieldReference field) // stfld takes instance before value so LoadOperand StoreToOperand doesn't work
+                {
+                    if (!field.Field.IsStatic)
+                        LoadLocal(field.Local, method, locals);
+
+                    LoadOperand(instruction.Operands[1], method, locals, writeLine, field.Field.FieldType);
+                    instructions.Add(field.Field.IsStatic ? CilOpCodes.Stsfld : CilOpCodes.Stfld, field.Field.ToFieldDescriptor());
+                    break;
+                }
+
+                // stelem needs array and index before the value, so like stfld it can't go through LoadOperand/StoreToOperand.
+                // This also lets ILSpy handle it as a proper array initializer
+                if (instruction.Operands[0] is ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: { } stored } } target)
+                {
+                    LoadLocal(target.Array, method, locals);
+                    LoadOperand(target.Index, method, locals, writeLine);
+                    LoadOperand(instruction.Operands[1], method, locals, writeLine, stored);
+                    instructions.Add(CilOpCodes.Stelem, stored.ToTypeSignature().ToTypeDefOrRef());
+                    break;
+                }
+
+                if (instruction.Operands[0] is MemoryOperand { Index: null, Addend: 0, Scale: 0,
+                        Base: LocalVariable { Type: ByRefTypeAnalysisContext byRefType } byRefTarget })
+                {
+                    LoadLocal(byRefTarget, method, locals);
+                    LoadOperand(instruction.Operands[1], method, locals, writeLine, byRefType.ElementType);
+                    StorePointee(byRefType.ElementType, instructions);
+                    break;
+                }
+
+                LoadOperand(instruction.Operands[1], method, locals, writeLine, DestinationType(instruction.Operands[0]));
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
+            case OpCode.NewArr:
+                if (instruction.Operands is [_, SzArrayTypeAnalysisContext { ElementType: { } newArrayElement }, { } length])
+                {
+                    LoadOperand(length, method, locals, writeLine);
+                    instructions.Add(CilOpCodes.Newarr, newArrayElement.ToTypeSignature().ToTypeDefOrRef());
+                }
+                else
+                    instructions.Add(CilOpCodes.Ldnull);
+
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
+            case OpCode.Newobj:
+                // Try explicit constructor-and-args Newobj first, then fuse Newobj + follow up .ctor,
+                // then parameterless .ctor, else fall back to Ldnull.
+                if (instruction.Operands is [_, MethodAnalysisContext directCtor, ..])
+                {
+                    var directArgs = instruction.Operands.Skip(2).Take(directCtor.Parameters.Count).ToList();
+                    for (var i = 0; i < directArgs.Count; i++)
+                        LoadOperand(directArgs[i], method, locals, writeLine, directCtor.Parameters[i].ParameterType);
+
+                    instructions.Add(CilOpCodes.Newobj, directCtor.ToMethodDescriptor());
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                }
+                else if (FindConstructorCall(context, instruction) is { Operands: [MethodAnalysisContext constructor, _, ..] } constructorCall)
+                {
+                    // Operands run [ctor, newObject, arguments..., methodInfo], so take only as many as
+                    // the constructor declares (i.e. drop methodInfo)
+                    var constructorArgs = constructorCall.Operands.Skip(ConstructorReceiverIndex(constructorCall) + 1).Take(constructor.Parameters.Count).ToList();
+                    for (var i = 0; i < constructorArgs.Count; i++)
+                        LoadOperand(constructorArgs[i], method, locals, writeLine, constructor.Parameters[i].ParameterType);
+
+                    instructions.Add(CilOpCodes.Newobj, constructor.ToMethodDescriptor());
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+
+                    constructorCall.OpCode = OpCode.Nop;
+                    constructorCall.SetOperands();
+                }
+                else if (instruction.Operands is [_, TypeAnalysisContext allocatedType] && allocatedType.Methods.FirstOrDefault(m => m is { Name: ".ctor", Parameters.Count: 0 }) is { } parameterlessCtor)
+                {
+                    // Nothing to fuse with, so the allocation was self-contained. The type is still right, so construct it bare.
+                    instructions.Add(CilOpCodes.Newobj, parameterlessCtor.ToMethodDescriptor());
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                }
+                else
+                {
+                    instructions.Add(CilOpCodes.Ldnull);
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                }
+                break;
+
+            case OpCode.Box:
+                if (instruction.Operands is [_, TypeAnalysisContext boxedType, var boxedValue])
+                {
+                    // il2cpp_value_box takes the value by address, but IL boxes it by value
+                    LoadOperand(boxedValue is AddressOf { Target: LocalVariable byRef } ? byRef : boxedValue, method, locals, writeLine, boxedType);
+                    instructions.Add(CilOpCodes.Box, boxedType.ToTypeSignature().ToTypeDefOrRef());
+                }
+                else
+                    instructions.Add(CilOpCodes.Ldnull);
+
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
+            case OpCode.IsInst:
+                if (instruction.Operands is [_, TypeAnalysisContext isInstType, var isInstValue])
+                {
+                    LoadOperand(isInstValue, method, locals, writeLine, context.AppContext.SystemTypes.SystemObjectType);
+                    instructions.Add(CilOpCodes.Isinst, isInstType.ToTypeSignature().ToTypeDefOrRef());
+                }
+                else
+                    instructions.Add(CilOpCodes.Ldnull);
+
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
+            case OpCode.Throw:
+                if (instruction.Operands is [TypeAnalysisContext exceptionType]
+                    && exceptionType.Methods.FirstOrDefault(m => m.Name == ".ctor" && m.Parameters.Count == 0) is { } exceptionCtor)
+                    instructions.Add(CilOpCodes.Newobj, exceptionCtor.ToMethodDescriptor());
+                else if (instruction.Operands is [LocalVariable or FieldReference])
+                    LoadOperand(instruction.Operands[0], method, locals, writeLine); // an already-constructed exception
+                else
+                    instructions.Add(CilOpCodes.Ldnull);
+
+                instructions.Add(CilOpCodes.Throw);
+                break;
+
+            case OpCode.Phi:
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Phi opcodes should not exist at this point in decompilation ({instruction})"));
+                instructions.Add(CilOpCodes.Call, writeLine);
+                break;
+
+            case OpCode.Call:
+            case OpCode.CallVoid:
+                if (instruction.Operands[0] is not MethodAnalysisContext targetMethod)
+                {
+                    if (instruction.Operands[0] is Immediate targetAddress)
+                        instructions.Add(CilOpCodes.Ldstr, $"Method not found @{targetAddress.UnsignedValue:X}");
+                    else // Probably key function. Just the target, the full operand dump is huge and blows the 16MB #US heap limit
+                        instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Unknown call target operand: {instruction.Operands[0]}"));
+
+                    instructions.Add(CilOpCodes.Call, writeLine);
+                    if (instruction.IsTerminalCall)
+                    {
+                        instructions.Add(CilOpCodes.Ldnull);
+                        instructions.Add(CilOpCodes.Throw);
+                    }
+                    break;
+                }
+
+                var importedMethod = targetMethod.ToMethodDescriptor();
+
+                var thisParamIndex = instruction.OpCode == OpCode.Call ? 2 : 1;
+
+                if (!targetMethod.IsStatic) // Load 'this' param
+                {
+                    if ((instruction.Operands.Count - 1) >= thisParamIndex)
+                        LoadOperand(instruction.Operands[thisParamIndex], method, locals, writeLine, targetMethod.DeclaringType);
+                    else
+                    {
+                        instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Non static method called without 'this' param ({instruction})"));
+                        instructions.Add(CilOpCodes.Call, writeLine);
+                        instructions.Add(CilOpCodes.Ldnull);
+                    }
+                }
+
+                // Load normal params
+                var callParamIndex = instruction.OpCode == OpCode.Call ? (targetMethod.IsStatic ? 2 : 3) : (targetMethod.IsStatic ? 1 : 2);
+                // A call whose target was only identified after lifting still carries the operands the
+                // unknown-callee convention gave it, which may be fewer than the method actually takes.
+                // The stack still has to match the signature, so anything missing gets a placeholder.
+                var availableArgs = instruction.Operands.Count - callParamIndex;
+                for (var i = 0; i < targetMethod.Parameters.Count; i++)
+                {
+                    var parameterType = targetMethod.Parameters[i].ParameterType;
+
+                    if (i < availableArgs)
+                        LoadOperand(instruction.Operands[callParamIndex + i], method, locals, writeLine, parameterType);
+                    else
+                        PushDefaultOf(parameterType, instructions);
+                }
+
+                instructions.Add(instruction.IsVirtualCall ? CilOpCodes.Callvirt : CilOpCodes.Call, importedMethod);
+
+                // the lifter's guess at whether the callee returns anything can disagree with the
+                // signature we later resolved, so go by the signature and balance the stack
+                if (!targetMethod.IsVoid)
+                {
+                    if (instruction.OpCode == OpCode.Call)
+                        StoreToOperand(instruction.Operands[1], method, locals, writeLine);
+                    else
+                        instructions.Add(CilOpCodes.Pop);
+                }
+
+                if (instruction.IsTerminalCall)
+                {
+                    instructions.Add(CilOpCodes.Ldnull);
+                    instructions.Add(CilOpCodes.Throw);
+                }
+
+                break;
+
+            case OpCode.IndirectCall:
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Indirect call: {instruction.Operands[0]} (should have been resolved before IL gen)"));
+                instructions.Add(CilOpCodes.Call, writeLine);
+                break;
+
+            case OpCode.Return:
+                if (!context.IsVoid && instruction.Operands.Count == 0)
+                {
+                    EmitDefaultReturn(context, method);
+                    break;
+                }
+                if (!context.IsVoid)
+                    LoadOperand(instruction.Operands[0], method, locals, writeLine, context.ReturnType);
+                instructions.Add(CilOpCodes.Ret);
+                break;
+
+            case OpCode.Jump:
+                instructions.Add(CilOpCodes.Br, new CilInstructionLabel());
+                break;
+
+            case OpCode.ConditionalJump:
+                LoadOperand(instruction.Operands[1], method, locals, writeLine);
+                instructions.Add(CilOpCodes.Brtrue, new CilInstructionLabel());
+                break;
+
+            case OpCode.IndirectJump:
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Indirect jump: {instruction.Operands[0]} (should have been resolved before IL gen)"));
+                instructions.Add(CilOpCodes.Call, writeLine);
+                EmitDefaultReturn(context, method);
+                break;
+
+            case OpCode.ShiftStack:
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Stack shift: {instruction} (stack analysis should have removed these)"));
+                instructions.Add(CilOpCodes.Call, writeLine);
+                break;
+
+            case OpCode.CheckEqual:
+            case OpCode.CheckGreater:
+            case OpCode.CheckLess:
+            case OpCode.CheckNotEqual:
+            case OpCode.CheckGreaterOrEqual:
+            case OpCode.CheckLessOrEqual:
+
+            case OpCode.Add:
+            case OpCode.Subtract:
+            case OpCode.Multiply:
+            case OpCode.Divide:
+            case OpCode.Modulo:
+
+            case OpCode.ShiftLeft:
+            case OpCode.ShiftRight:
+
+            case OpCode.And:
+            case OpCode.Or:
+            case OpCode.Xor:
+                // klass pointer read => GetType
+                if (instruction.OpCode is OpCode.CheckEqual or OpCode.CheckNotEqual
+                    && TryEmitExactTypeComparison(instruction, method, locals, writeLine))
+                    break;
+
+                // Float arithmetic on a promoted integer operand needs an explicit conversion, so both
+                // operands are coerced to the (float) result type. A no-op when they already match.
+                var floatConversion = FloatArithmeticConversion(instruction);
+
+                LoadOperand(instruction.Operands[1], method, locals, writeLine);
+                if (floatConversion is { } conv1)
+                    instructions.Add(conv1);
+                LoadOperand(instruction.Operands[2], method, locals, writeLine);
+                if (floatConversion is { } conv2)
+                    instructions.Add(conv2);
+
+                switch (instruction.OpCode)
+                {
+                    case OpCode.CheckEqual: instructions.Add(CilOpCodes.Ceq); break;
+                    case OpCode.CheckGreater: instructions.Add(CilOpCodes.Cgt); break;
+                    case OpCode.CheckLess: instructions.Add(CilOpCodes.Clt); break;
+
+                    // a != b  ==  (a == b) == 0
+                    case OpCode.CheckNotEqual:
+                        instructions.Add(CilOpCodes.Ceq);
+                        instructions.Add(CilOpCodes.Ldc_I4_0);
+                        instructions.Add(CilOpCodes.Ceq);
+                        break;
+                    // a >= b  ==  !(a < b)
+                    case OpCode.CheckGreaterOrEqual:
+                        instructions.Add(CilOpCodes.Clt);
+                        instructions.Add(CilOpCodes.Ldc_I4_0);
+                        instructions.Add(CilOpCodes.Ceq);
+                        break;
+                    // a <= b  ==  !(a > b)
+                    case OpCode.CheckLessOrEqual:
+                        instructions.Add(CilOpCodes.Cgt);
+                        instructions.Add(CilOpCodes.Ldc_I4_0);
+                        instructions.Add(CilOpCodes.Ceq);
+                        break;
+
+                    case OpCode.Add: instructions.Add(CilOpCodes.Add); break;
+                    case OpCode.Subtract: instructions.Add(CilOpCodes.Sub); break;
+                    case OpCode.Multiply: instructions.Add(CilOpCodes.Mul); break;
+                    case OpCode.Divide: instructions.Add(CilOpCodes.Div); break;
+                    case OpCode.Modulo: instructions.Add(CilOpCodes.Rem); break;
+
+                    case OpCode.ShiftLeft: instructions.Add(CilOpCodes.Shl); break;
+                    case OpCode.ShiftRight: instructions.Add(CilOpCodes.Shr); break;
+
+                    case OpCode.And: instructions.Add(CilOpCodes.And); break;
+                    case OpCode.Or: instructions.Add(CilOpCodes.Or); break;
+                    case OpCode.Xor: instructions.Add(CilOpCodes.Xor); break;
+                }
+
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
+            case OpCode.Not:
+            case OpCode.Negate:
+                LoadOperand(instruction.Operands[1], method, locals, writeLine);
+
+                if (instruction.OpCode == OpCode.Negate)
+                    instructions.Add(CilOpCodes.Neg);
+                else if (IsBoolean(instruction.Operands[1], context))
+                {
+                    instructions.Add(CilOpCodes.Ldc_I4_0);
+                    instructions.Add(CilOpCodes.Ceq);
+                }
+                else
+                    instructions.Add(CilOpCodes.Not);
+
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
+            default:
+                instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Unknown instruction: {instruction}"));
+                instructions.Add(CilOpCodes.Call, writeLine);
+                break;
+        }
+    }
+
+    private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;
+
+    // Try find the follow up CallVoid for a constructor, after a Newobj.
+    private static Instruction? FindConstructorCall(MethodAnalysisContext context, Instruction newobj)
+    {
+        var newObject = newobj.Operands[0];
+
+        // The allocation and the constructor call routinely end up in different blocks
+        var instructions = context.ControlFlowGraph!.Instructions;
+        var index = instructions.IndexOf(newobj);
+
+        if (index < 0)
+            return null;
+
+        for (var i = index + 1; i < instructions.Count; i++)
+        {
+            var candidate = instructions[i];
+
+            if (candidate is not { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [MethodAnalysisContext { Name: ".ctor" }, ..] })
+                continue;
+
+            var receiver = ConstructorReceiverIndex(candidate);
+
+            if (candidate.Operands.Count > receiver && ReferenceEquals(candidate.Operands[receiver], newObject))
+                return candidate;
+        }
+
+        return null;
+    }
+
+    private static CilOpCode? FloatArithmeticConversion(Instruction instruction)
+    {
+        if (instruction.OpCode is not (OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo))
+            return null;
+
+        return (instruction.Operands[0] as LocalVariable)?.Type?.FullName switch
+        {
+            "System.Single" => CilOpCodes.Conv_R4,
+            "System.Double" => CilOpCodes.Conv_R8,
+            _ => null,
+        };
+    }
+}

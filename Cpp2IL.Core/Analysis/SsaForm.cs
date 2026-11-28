@@ -459,16 +459,14 @@ public class SsaForm
     }
 
     /// <summary>
-    /// Destroys SSA form by replacing each phi with copies on the incoming edges. For a phi
-    /// <c>dest = phi(s0, s1, ...)</c> a <c>Move dest, s[i]</c> is appended (before the terminator)
-    /// to the i-th predecessor. Phi operands are positionally aligned to the predecessor list, so
-    /// the i-th source belongs to the i-th predecessor.
+    /// Destroys SSA form by lowering each edge's parallel phi copies into sequential moves.
     /// </summary>
     public static void Remove(MethodAnalysisContext method)
     {
         var cfg = method.ControlFlowGraph!;
+        var nextBlockId = cfg.Blocks.Max(block => block.ID) + 1;
 
-        foreach (var block in cfg.Blocks)
+        foreach (var block in cfg.Blocks.ToArray())
         {
             var phiInstructions = block.Instructions
                 .Where(i => i.OpCode == OpCode.Phi)
@@ -477,27 +475,36 @@ public class SsaForm
             if (phiInstructions.Count == 0)
                 continue;
 
-            for (var predIndex = 0; predIndex < block.Predecessors.Count; predIndex++)
+            var predecessors = block.Predecessors.ToArray();
+            var lowered = new HashSet<Block>();
+            for (var predIndex = 0; predIndex < predecessors.Length; predIndex++)
             {
-                var predecessor = block.Predecessors[predIndex];
-                var moves = new List<Instruction>();
+                var predecessor = predecessors[predIndex];
+                if (!lowered.Add(predecessor))
+                    continue;
 
+                var copies = new List<(LocalVariable Destination, IOperand Source)>();
                 foreach (var phi in phiInstructions)
                 {
-                    if (1 + predIndex >= phi.Operands.Count)
+                    if (1 + predIndex >= phi.Operands.Count || phi.Operands[0] is not LocalVariable destination)
                         continue;
 
-                    var destination = phi.Operands[0];
                     var source = phi.Operands[1 + predIndex];
-
-                    // Skip redundant self-copies.
-                    if (Equals(destination, source))
-                        continue;
-
-                    moves.Add(new Instruction(-1, OpCode.Move, destination, source));
+                    if (!ReferenceEquals(destination, source))
+                        copies.Add((destination, source));
                 }
 
-                InsertBeforeTerminator(predecessor, moves);
+                if (copies.Count == 0)
+                    continue;
+
+                var insertionBlock = predecessor.Successors.Any(successor => successor != block)
+                    ? SplitEdge(cfg, predecessor, block, nextBlockId++)
+                    : predecessor;
+                var moves = ScheduleCopies(method, copies);
+                var insertAt = insertionBlock.Instructions.Count;
+                if (insertAt > 0 && !insertionBlock.Instructions[insertAt - 1].IsFallThrough)
+                    insertAt--;
+                insertionBlock.Instructions.InsertRange(insertAt, moves);
             }
 
             foreach (var phi in phiInstructions)
@@ -511,20 +518,67 @@ public class SsaForm
         cfg.RemoveEmptyBlocks();
     }
 
-    /// <summary>
-    /// Inserts <paramref name="moves"/> at the end of <paramref name="block"/>, but before any
-    /// trailing control-flow instruction, so the copies execute on the outgoing edge.
-    /// </summary>
-    private static void InsertBeforeTerminator(Block block, List<Instruction> moves)
+    private static Block SplitEdge(ISILControlFlowGraph cfg, Block predecessor, Block successor, int id)
     {
-        if (moves.Count == 0)
-            return;
+        var edge = new Block
+        {
+            ID = id,
+            BlockType = BlockType.OneWay,
+            Predecessors = [predecessor],
+            Successors = [successor],
+            Instructions = [new Instruction(-1, OpCode.Jump, successor)]
+        };
 
-        var insertAt = block.Instructions.Count;
+        for (var i = 0; i < predecessor.Successors.Count; i++)
+            if (predecessor.Successors[i] == successor)
+                predecessor.Successors[i] = edge;
 
-        if (insertAt > 0 && !block.Instructions[insertAt - 1].IsFallThrough)
-            insertAt--;
+        for (var i = 0; i < successor.Predecessors.Count; i++)
+            if (successor.Predecessors[i] == predecessor)
+                successor.Predecessors[i] = edge;
 
-        block.Instructions.InsertRange(insertAt, moves);
+        if (predecessor.Instructions.LastOrDefault() is { OpCode: OpCode.Jump or OpCode.ConditionalJump } branch
+            && (ReferenceEquals(branch.Operands[0], successor)
+                || branch.Operands[0] is Instruction target && successor.Instructions.Contains(target)))
+            branch.SetOperand(0, edge);
+
+        cfg.Blocks.Add(edge);
+        return edge;
+    }
+
+    private static List<Instruction> ScheduleCopies(MethodAnalysisContext method,
+        List<(LocalVariable Destination, IOperand Source)> copies)
+    {
+        var moves = new List<Instruction>();
+
+        while (copies.Count > 0)
+        {
+            var sources = copies.Select(copy => copy.Source).OfType<LocalVariable>().ToHashSet();
+            var ready = copies.FindIndex(copy => !sources.Contains(copy.Destination));
+            if (ready >= 0)
+            {
+                var (destination, source) = copies[ready];
+                moves.Add(new Instruction(-1, OpCode.Move, destination, source));
+                copies.RemoveAt(ready);
+                continue;
+            }
+
+            // Every remaining destination is still needed as a source. Save one old value to
+            // break a cycle; the scratch must not share a register slot with any real local.
+            var saved = copies[0].Destination;
+            var name = $"phiTemp{method.Locals.Count}";
+            var registerNumber = int.MinValue;
+            while (method.Locals.Any(local => local.Register.Number == registerNumber))
+                registerNumber++;
+            var temporary = new LocalVariable(name, new Register(registerNumber, name), saved.Type);
+            method.Locals.Add(temporary);
+            moves.Add(new Instruction(-1, OpCode.Move, temporary, saved));
+
+            for (var i = 0; i < copies.Count; i++)
+                if (ReferenceEquals(copies[i].Source, saved))
+                    copies[i] = (copies[i].Destination, temporary);
+        }
+
+        return moves;
     }
 }

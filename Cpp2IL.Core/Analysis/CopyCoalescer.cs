@@ -38,7 +38,7 @@ public static class CopyCoalescer
                 var a = groups.Find(group[0]);
                 var b = groups.Find(group[i]);
 
-                if (a == b || (a.Type != null && b.Type != null && !ReferenceEquals(a.Type, b.Type)))
+                if (a == b || !CanShareStorage(a, b))
                     continue;
 
                 groups.Union(a, b);
@@ -50,17 +50,25 @@ public static class CopyCoalescer
             var a = groups.Find(destination);
             var b = groups.Find(source);
 
-            // different types would need a cast at every use, so do this only when the types agree, or one side is null
-            if (a.Type != null && b.Type != null && !ReferenceEquals(a.Type, b.Type))
-                continue;
-
-            if (a == b || Interferes(interference, groups, a, b))
+            if (a == b || !CanShareStorage(a, b) || Interferes(interference, groups, a, b))
                 continue;
 
             groups.Union(a, b);
         }
 
         Rewrite(cfg, groups);
+    }
+
+    private static bool CanShareStorage(LocalVariable a, LocalVariable b)
+    {
+        if (ReferenceEquals(a.Type, b.Type))
+            return true;
+
+        // An untyped version of a register may hold the object from which a later version
+        // derives an interior pointer. It cannot use the later version's pointer storage.
+        return (a.Type == null || b.Type == null)
+            && a.Type is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
+            && b.Type is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext);
     }
 
     private static List<(LocalVariable Destination, LocalVariable Source, Instruction Instruction)> FindSameSlotCopies(ISILControlFlowGraph cfg)
