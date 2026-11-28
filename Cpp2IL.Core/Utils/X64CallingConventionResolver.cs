@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using LibCpp2IL.PE;
@@ -18,7 +19,7 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
 
     const int ptrSize = 8;
     internal const int ReturnAddressSize = ptrSize;
-    private const int Win64HomeSize = 4 * ptrSize;
+    internal const int Win64HomeSize = 4 * ptrSize;
 
     private static bool IsXMM(ParameterAnalysisContext par) => IsFloatingPoint(par.ParameterType);
 
@@ -38,6 +39,8 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
             return false;
 
         var size = TypeSizes.UnboxedSize(returnType, ptrSize);
+        if (size == 0 && returnType is GenericInstanceTypeAnalysisContext && !returnType.HasAnyGenericParameters())
+            size = GenericInstanceFieldLayout.ValueTypeSize(returnType, ptrSize);
         if (size == 0)
             return false; // unknown size (e.g. generic): assume a register return
 

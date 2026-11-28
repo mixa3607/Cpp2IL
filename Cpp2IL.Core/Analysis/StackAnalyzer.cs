@@ -98,7 +98,20 @@ public class StackAnalyzer
             {
                 var instruction = block.Instructions[i];
                 if (analyzer._x64 && (instruction.IsCall || instruction.OpCode == OpCode.IndirectCall))
+                {
+                    var convention = method.AppContext.InstructionSet.CallingConventionResolver!;
+                    if (convention.HasRawArgumentLayout(instruction, method.AppContext))
+                    {
+                        if (analyzer._windows)
+                            CaptureOutgoingStackArguments(block, i, state);
+                        convention.TrackRawArgumentLayout(instruction);
+                    }
                     i = BindStackAddressesAtCall(block, i, state);
+                }
+                else if (analyzer._x64 && instruction.OpCode == OpCode.IndirectJump
+                    && method.AppContext.InstructionSet.CallingConventionResolver is { } convention
+                    && convention.HasRawArgumentLayout(instruction, method.AppContext))
+                    convention.TrackRawArgumentLayout(instruction);
 
                 var nextOffset = AssignedOffset(instruction, state);
                 analyzer.Rewrite(instruction, state, nextOffset);
@@ -256,6 +269,36 @@ public class StackAnalyzer
         }
 
         return index;
+    }
+
+    private static void CaptureOutgoingStackArguments(Block block, int index, StackState state)
+    {
+        var rsp = state.Get(StackPointer);
+        if (rsp == null)
+            return;
+
+        var start = X64CallingConventionResolver.Win64HomeSize;
+        if (block.BlockType == BlockType.TailCall)
+            start += X64CallingConventionResolver.ReturnAddressSize;
+
+        var stores = new HashSet<Register>();
+        for (var i = index - 1; i >= 0; i--)
+        {
+            var previous = block.Instructions[i];
+            if (previous.IsCall || previous.OpCode == OpCode.IndirectCall)
+                break;
+            if (previous.Destination is Register slot && slot.Name.StartsWith("stack_", System.StringComparison.Ordinal))
+                stores.Add(slot);
+        }
+
+        var call = block.Instructions[index];
+        for (var slot = 0; slot < 8; slot++)
+        {
+            var offset = AddOffset(rsp, start + slot * X64CallingConventionResolver.ReturnAddressSize);
+            if (offset is not { } address || !stores.Contains(SlotRegister(address)))
+                break;
+            call.AddOperands([SlotRegister(address)]);
+        }
     }
 
     private static IOperand ResolveStackSlot(StackAddress? baseOffset, int displacement) =>

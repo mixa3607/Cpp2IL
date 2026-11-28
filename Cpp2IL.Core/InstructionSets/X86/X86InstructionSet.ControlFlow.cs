@@ -17,9 +17,6 @@ public partial class X86InstructionSet
             switch (instruction.Mnemonic)
             {
                 case Mnemonic.Call:
-                    // We don't try and resolve which method is being called, but we do need to know how many parameters it has
-                    // I would hope that all of these methods have the same number of arguments, else how can they be inlined?
-
                     var target = instruction.NearBranchTarget;
                     var appContext = context?.AppContext;
                     var isTerminalTarget = appContext?.IdaHints?.Noreturn.Contains(target) == true;
@@ -35,56 +32,25 @@ public partial class X86InstructionSet
                     }
                     else if (appContext != null && appContext.MethodsByAddress.TryGetValue(target, out var possibleMethods))
                     {
-                        if (possibleMethods.Count == 1)
+                        if (possibleMethods.Count > 1 && instruction.CodeSize == CodeSize.Code64 && !HaveSameCallAbi(possibleMethods))
                         {
-                            ISIL.Instruction call;
-
-                            if (possibleMethods[0].IsVoid)
-                                call = Add(instruction.IP, ISIL.OpCode.CallVoid, Imm(target));
-                            else
-                                call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), CallingConventions.ReturnRegister(possibleMethods[0]));
-
-                            call.AddOperands(CallingConventions.ResolveForManaged(possibleMethods[0]));
-                            call.ImplicitDefinition = ReturnRegisterClobberedBy(possibleMethods[0]);
-                            call.IsTerminalCall = isTerminalTarget;
-                        }
-                        else if (instruction.CodeSize == CodeSize.Code64
-                                 && possibleMethods.Any(m => BaseCallingConventionResolver.IsFloatingPoint(m.ReturnType))
-                                 && possibleMethods.Any(m => !BaseCallingConventionResolver.IsFloatingPoint(m.ReturnType)))
-                        {
-                            // A shared address with mixed return ABIs cannot pick a representative
-                            // signature before MethodInfo/receiver recovery.
                             AddUnknownCall(instruction, appContext, isTerminalTarget);
                         }
                         else
                         {
-                            MethodAnalysisContext ctx = null!;
-                            var lpars = -1;
-
-                            // Very naive approach, folds with structs in parameters if GCC is used:
-                            foreach (var method in possibleMethods)
-                            {
-                                var pars = method.Parameters.Count;
-                                if (method.IsStatic) pars++;
-                                if (pars > lpars)
-                                {
-                                    lpars = pars;
-                                    ctx = method;
-                                }
-                            }
-
-                            // On post-analysis, you can discard methods according to the registers used, see CallingConventions.
-                            // This is less effective on GCC because MSVC doesn't overlap registers.
+                            var callee = possibleMethods[0];
+                            if (instruction.CodeSize != CodeSize.Code64 && possibleMethods.Count > 1)
+                                callee = possibleMethods.OrderByDescending(m => m.Parameters.Count + (m.IsStatic ? 1 : 0)).First();
 
                             ISIL.Instruction call;
 
-                            if (ctx.IsVoid)
+                            if (callee.IsVoid)
                                 call = Add(instruction.IP, ISIL.OpCode.CallVoid, Imm(target));
                             else
-                                call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), CallingConventions.ReturnRegister(ctx));
+                                call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), CallingConventions.ReturnRegister(callee));
 
-                            call.AddOperands(CallingConventions.ResolveForManaged(ctx));
-                            call.ImplicitDefinition = ReturnRegisterClobberedBy(ctx);
+                            call.AddOperands(CallingConventions.ResolveForManaged(callee));
+                            call.ImplicitDefinition = ReturnRegisterClobberedBy(callee);
                             call.IsTerminalCall = isTerminalTarget;
                         }
                     }
@@ -115,10 +81,6 @@ public partial class X86InstructionSet
                     }
                     else
                     {
-                        // This isn't a managed method, so for now we don't know its parameter count.
-                        // This will need to be rewritten if we ever stumble upon an unmanaged method that accepts more than 4 parameters.
-                        // These can be converted to dedicated ISIL instructions for specific API functions at a later stage. (by a post-processing step)
-
                         AddUnknownCall(instruction, appContext, isTerminalTarget);
                     }
 
@@ -220,6 +182,18 @@ public partial class X86InstructionSet
         }
 
         private void AddIndirectCall(Instruction source) => AddIndirectTransfer(source, ISIL.OpCode.IndirectCall);
+
+        private bool HaveSameCallAbi(List<MethodAnalysisContext> methods)
+        {
+            var first = methods[0];
+            var hiddenBuffer = CallingConventions.ReturnsViaHiddenBuffer(first);
+            var result = CallingConventions.ReturnRegister(first);
+            var arguments = CallingConventions.ResolveForManaged(first);
+            return methods.Skip(1).All(method => method.IsVoid == first.IsVoid
+                && CallingConventions.ReturnsViaHiddenBuffer(method) == hiddenBuffer
+                && CallingConventions.ReturnRegister(method).Equals(result)
+                && CallingConventions.ResolveForManaged(method).SequenceEqual(arguments));
+        }
 
         private void AddIndirectJmp(Instruction source) => AddIndirectTransfer(source, ISIL.OpCode.IndirectJump);
 

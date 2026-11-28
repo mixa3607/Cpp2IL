@@ -157,6 +157,47 @@ public static partial class MetadataResolver
         ] && destination != 0 && (destination == keys.il2cpp_runtime_class_init_export
             || destination == keys.il2cpp_runtime_class_init_actual || destination == keys.il2cpp_codegen_runtime_class_init);
 
+    private static bool RecordClonedReturnBuffer(MethodAnalysisContext caller, Instruction call, MethodAnalysisContext target,
+        Dictionary<LocalVariable, Instruction> definitions)
+    {
+        if (ChaseCallCopies(definitions, call.Operands[FirstArgument(call)]) is not
+            AddressOf { Target: LocalVariable slot } || StackStructRecovery.StackOffsetOf(slot) is not { } bufferOffset
+            || call.Destination is not LocalVariable result)
+            return false;
+
+        var cfg = caller.ControlFlowGraph!;
+        var uses = cfg.Instructions.Where(i => DeadCodeEliminator.UsedLocals(i).Contains(result)).ToArray();
+        return TryLowerClonedEnumeratorCopy(cfg, target, result, bufferOffset, uses);
+    }
+
+    // The native return value echoes the buffer pointer. MSVC can use it to
+    // copy a 40-byte enumerator directly into the local used by MoveNext.
+    private static bool TryLowerClonedEnumeratorCopy(ISILControlFlowGraph graph, MethodAnalysisContext target,
+        LocalVariable result, long bufferOffset, Instruction[] uses)
+    {
+        if (target.Name != "GetEnumerator" || GenericInstanceFieldLayout.ValueTypeSize(target.ReturnType, 8) != 40
+            || uses.Any(use => use is not
+                { OpCode: OpCode.Move, Operands: [LocalVariable, MemoryOperand { Base: LocalVariable address, Index: null, Scale: 0, Addend: 0 or 16 or 32 }] }
+                || !ReferenceEquals(address, result))
+            || uses.Where(use => use.Operands[1] is MemoryOperand { Addend: 0 }).ToArray() is not [var load]
+            || graph.FindBlockByInstruction(load) is not { } block)
+            return false;
+
+        var storeIndex = block.Instructions.IndexOf(load) + 1;
+        if (storeIndex >= block.Instructions.Count
+            || block.Instructions[storeIndex] is not { OpCode: OpCode.Move, Operands: [LocalVariable destination, LocalVariable temp] } store
+            || !ReferenceEquals(temp, load.Destination)
+            || StackStructRecovery.StackOffsetOf(destination) is not { } offset || System.Math.Abs(bufferOffset - offset) < 40
+            || !IsSameType(destination.Type, target.ReturnType)
+            || graph.Instructions.Any(i => i != store && DeadCodeEliminator.UsedLocals(i).Contains(temp)))
+            return false;
+
+        result.Type = target.ReturnType;
+        temp.Type = target.ReturnType;
+        load.SetOperand(1, result);
+        return true;
+    }
+
     /// <summary>
     /// Resolves calls whose address maps to more than one method by matching the receiver's known
     /// type against the candidates' declaring types. Runs inside the type/field fixpoint and so
