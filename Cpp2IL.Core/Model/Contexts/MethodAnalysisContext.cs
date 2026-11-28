@@ -451,6 +451,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         InternalCallGuardRemover.Run(this);
         KeyFunctionRecovery.Run(this);
+        CollectionIdiomRecovery.Run(this);
+        StringIdiomRecovery.Run(this);
 
         SsaForm.Remove(this);
 
