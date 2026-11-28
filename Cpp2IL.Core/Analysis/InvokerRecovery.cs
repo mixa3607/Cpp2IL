@@ -138,6 +138,8 @@ public static class InvokerRecovery
         array.Type = arrayType;
         source.Type = arrayType;
         var index = call.Operands[argBase + 1];
+        if (ResolveArgument(defs, index) is Immediate constantIndex)
+            index = constantIndex;
         var value = call.Operands[argBase + 2];
 
         // Keep the base and index visible to SSA rewriting. ArrayRecovery will emit the managed
