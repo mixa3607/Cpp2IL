@@ -36,7 +36,8 @@ public class SsaForm
         graph.BuildUseDefLists(ssa._clobbering);
 
         ssa.CollectRegisters(graph);
-        ssa.InsertPhiFunctions(graph, dominatorInfo);
+        var liveIn = ssa.ComputeLiveIn(graph);
+        ssa.InsertPhiFunctions(graph, dominatorInfo, liveIn);
         ssa.Rename(graph.EntryBlock, dominatorInfo);
     }
 
@@ -166,7 +167,97 @@ public class SsaForm
         }
     }
 
-    private void InsertPhiFunctions(ISILControlFlowGraph graph, DominatorInfo dominance)
+    private Dictionary<Block, HashSet<int>> ComputeLiveIn(ISILControlFlowGraph graph)
+    {
+        var upwardUse = new Dictionary<Block, HashSet<int>>(graph.Blocks.Count);
+        var killed = new Dictionary<Block, HashSet<int>>(graph.Blocks.Count);
+        var liveIn = new Dictionary<Block, HashSet<int>>(graph.Blocks.Count);
+
+        foreach (var block in graph.Blocks)
+        {
+            var use = new HashSet<int>();
+            var kill = new HashSet<int>();
+
+            for (var i = block.Instructions.Count - 1; i >= 0; i--)
+            {
+                var instruction = block.Instructions[i];
+
+                if (instruction.ImplicitDefinition is { } clobbered)
+                {
+                    kill.Add(clobbered.Number);
+                    use.Remove(clobbered.Number);
+                }
+
+                if (instruction.Destination is Register def)
+                {
+                    kill.Add(def.Number);
+                    use.Remove(def.Number);
+                }
+
+                for (var j = 0; j < instruction.Operands.Count; j++)
+                {
+                    if (instruction.Operands[j] is AddressOf { Target: Register addressed })
+                    {
+                        if (_clobbering.Contains(instruction))
+                        {
+                            kill.Add(addressed.Number);
+                            use.Remove(addressed.Number);
+                        }
+                        else
+                        {
+                            use.Add(addressed.Number);
+                        }
+                        continue;
+                    }
+
+                    if (j == 0 && instruction.Destination is Register)
+                        continue;
+
+                    switch (instruction.Operands[j])
+                    {
+                        case Register register:
+                            use.Add(register.Number);
+                            break;
+                        case MemoryOperand memory:
+                            if (memory.Base is Register baseReg)
+                                use.Add(baseReg.Number);
+                            if (memory.Index is Register indexReg)
+                                use.Add(indexReg.Number);
+                            break;
+                    }
+                }
+            }
+
+            upwardUse[block] = use;
+            killed[block] = kill;
+            liveIn[block] = new HashSet<int>(use);
+        }
+
+        var changed = true;
+        while (changed)
+        {
+            changed = false;
+            for (var i = graph.Blocks.Count - 1; i >= 0; i--)
+            {
+                var block = graph.Blocks[i];
+                var target = liveIn[block];
+                var kill = killed[block];
+
+                foreach (var successor in block.Successors)
+                {
+                    foreach (var reg in liveIn[successor])
+                    {
+                        if (!kill.Contains(reg) && target.Add(reg))
+                            changed = true;
+                    }
+                }
+            }
+        }
+
+        return liveIn;
+    }
+
+    private void InsertPhiFunctions(ISILControlFlowGraph graph, DominatorInfo dominance, Dictionary<Block, HashSet<int>> liveIn)
     {
         var defSites = GetDefinitionSites(graph);
 
@@ -188,6 +279,10 @@ public class SsaForm
 
                 foreach (var frontierBlock in frontier)
                 {
+                    // Pruned SSA: only insert a phi when the register is live-in at the join.
+                    if (!liveIn[frontierBlock].Contains(regNumber))
+                        continue;
+
                     // Only one phi per (block, register).
                     if (!hasPhi.Add(frontierBlock))
                         continue;

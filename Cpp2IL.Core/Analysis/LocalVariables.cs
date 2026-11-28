@@ -395,7 +395,7 @@ public static class LocalVariables
             if (instruction.OpCode != OpCode.Move || instruction.Operands.Count < 2)
                 continue;
 
-            if (instruction.Operands[0] is not LocalVariable destination || destination.Type is StaticFieldStorageTypeAnalysisContext)
+            if (instruction.Operands[0] is not LocalVariable destination || destination.Type != null)
                 continue;
 
             if (instruction.Operands[1] is not MemoryOperand { Index: null, Scale: 0 } memory || memory.Addend != staticFieldsOffset)
@@ -555,39 +555,76 @@ public static class LocalVariables
         return false;
     }
 
-    // A phi is a copy from each predecessor's value, so types flow both ways across it - mirroring
-    // the bidirectional Move copies it decays into once SSA is destroyed.
+    // A phi merges incoming values: infer destination only when all typed inputs agree (and never
+    // spread internal runtime-handle types across untyped inputs, or push destination types backward
+    // onto incoming arms where scratch registers may hold unrelated values).
     private static bool PropagatePhi(Instruction phi)
     {
-        if (phi.Operands[0] is not LocalVariable destination)
+        if (phi.Operands[0] is not LocalVariable { Type: null } destination)
             return false;
 
-        var changed = false;
+        TypeAnalysisContext? agreedType = null;
+        var hasUntypedLocal = false;
 
-        // Forward: an untyped phi result takes the type of any typed input.
-        if (destination.Type == null)
+        for (var i = 1; i < phi.Operands.Count; i++)
         {
-            for (var i = 1; i < phi.Operands.Count; i++)
+            switch (phi.Operands[i])
             {
-                if (phi.Operands[i] is LocalVariable { Type: { } inputType })
-                {
-                    changed = SetTypeIfUnknown(destination, inputType);
+                case Immediate { Value: 0 }:
                     break;
-                }
+                case LocalVariable { Type: { } inputType }:
+                    if (agreedType == null)
+                        agreedType = inputType;
+                    else if (!AreEquivalentTypes(agreedType, inputType))
+                        return false;
+                    break;
+                case LocalVariable:
+                    hasUntypedLocal = true;
+                    break;
+                default:
+                    return false;
             }
         }
 
-        // Backward: a typed phi result types each of its still-untyped inputs.
-        if (destination.Type != null)
+        if (agreedType == null)
+            return false;
+
+        if (hasUntypedLocal && IsRuntimeHandleType(agreedType))
+            return false;
+
+        return SetTypeIfUnknown(destination, agreedType);
+    }
+
+    private static bool IsRuntimeHandleType(TypeAnalysisContext type) =>
+        type is RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext
+            or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
+            or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext;
+
+    private static bool AreEquivalentTypes(TypeAnalysisContext a, TypeAnalysisContext b)
+    {
+        if (ReferenceEquals(a, b))
+            return true;
+
+        if (a is RuntimeClassTypeAnalysisContext ra && b is RuntimeClassTypeAnalysisContext rb)
+            return AreEquivalentTypes(ra.RepresentedType, rb.RepresentedType);
+        if (a is StaticFieldStorageTypeAnalysisContext sa && b is StaticFieldStorageTypeAnalysisContext sb)
+            return AreEquivalentTypes(sa.OwnerType, sb.OwnerType);
+        if (a is RuntimeMethodInfoAnalysisContext ma && b is RuntimeMethodInfoAnalysisContext mb)
+            return ReferenceEquals(ma.RepresentedMethod, mb.RepresentedMethod);
+        if (a is RuntimeFieldInfoAnalysisContext fa && b is RuntimeFieldInfoAnalysisContext fb)
+            return ReferenceEquals(fa.RepresentedField, fb.RepresentedField);
+
+        if (a is GenericInstanceTypeAnalysisContext ga && b is GenericInstanceTypeAnalysisContext gb
+            && ReferenceEquals(ga.GenericType, gb.GenericType)
+            && ga.GenericArguments.Count == gb.GenericArguments.Count)
         {
-            for (var i = 1; i < phi.Operands.Count; i++)
-            {
-                if (phi.Operands[i] is LocalVariable input)
-                    changed |= SetTypeIfUnknown(input, destination.Type);
-            }
+            for (var i = 0; i < ga.GenericArguments.Count; i++)
+                if (!AreEquivalentTypes(ga.GenericArguments[i], gb.GenericArguments[i]))
+                    return false;
+            return true;
         }
 
-        return changed;
+        return false;
     }
 
     private static bool PropagateFromCallParameters(MethodAnalysisContext method)
