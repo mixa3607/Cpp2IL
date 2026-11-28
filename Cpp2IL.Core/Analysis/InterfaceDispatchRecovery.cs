@@ -45,7 +45,10 @@ public static class InterfaceDispatchRecovery
                 if (MatchDispatch(method, instruction, definitions, homeBlock) is not { } match)
                     continue;
 
-                RewriteDispatch(method, instruction, block, match, definitions);
+                if (!MetadataResolver.RewriteIndirectDispatch(method, block, instruction, match.Resolved))
+                    continue;
+
+                ResolveInvokeDataArguments(method, instruction, match, definitions);
                 TryExciseLookup(cfg, match, definitions, homeBlock);
                 changed = true;
             }
@@ -71,26 +74,26 @@ public static class InterfaceDispatchRecovery
         var targetLoad = dispatch.Operands[0] switch
         {
             MemoryOperand folded => folded,
-            LocalVariable target when Definition(definitions, target) is { OpCode: OpCode.Move, Operands: [_, MemoryOperand loaded] } => loaded,
+            LocalVariable target when ChaseCopies(definitions, target) is { OpCode: OpCode.Move, Operands: [_, MemoryOperand loaded] } => loaded,
             _ => default(MemoryOperand?)
         };
 
         if (targetLoad is not { Index: null, Scale: 0, Addend: 0, Base: LocalVariable invokeData })
             return null;
 
-        if (Definition(definitions, invokeData) is not { OpCode: OpCode.Phi, Operands: [_, LocalVariable first, LocalVariable second] } phi)
+        if (ChaseCopies(definitions, invokeData) is not { OpCode: OpCode.Phi, Operands: [_, LocalVariable first, LocalVariable second] } phi)
             return null;
 
-        var firstDefinition = Definition(definitions, first);
-        var secondDefinition = Definition(definitions, second);
+        var firstDefinition = ChaseCopies(definitions, first);
+        var secondDefinition = ChaseCopies(definitions, second);
 
-        var slowCall = firstDefinition is { OpCode: OpCode.Call } 
+        var slowCall = firstDefinition is { OpCode: OpCode.Call }
             ? firstDefinition
             : secondDefinition is { OpCode: OpCode.Call } ? secondDefinition : null;
         var vtableEntry = ReferenceEquals(slowCall, firstDefinition) ? secondDefinition : firstDefinition;
 
         // slow path is GetInterfaceInvokeDataFromVTableSlowPath(obj, interface, slot), never resolved
-        if (slowCall is not { Operands: [Immediate, _, _, LocalVariable interfaceArg, LocalVariable slotArg, ..] })
+        if (slowCall is not { Operands: [Immediate, _, LocalVariable slowReceiver, LocalVariable interfaceArg, LocalVariable slotArg, ..] })
             return null;
 
         if (ChaseCopies(definitions, interfaceArg) is not { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext declaringInterface] })
@@ -107,7 +110,9 @@ public static class InterfaceDispatchRecovery
         var slot = (int)slotImmediate.Value;
 
         // fast path computes klass + vtableOffset + ((entryOffset + slot) << 4) (the +slot folds away for slot 0)
-        if (MatchVTableEntryChain(definitions, vtableEntry, slot) is not { } klassLocal)
+        if (MatchVTableEntryChain(definitions, vtableEntry, slot) is not { } entry
+            || MetadataResolver.ChaseCopies(definitions, slowReceiver) is not { } receiver
+            || !ReferenceEquals(receiver, MetadataResolver.ChaseCopies(definitions, entry.Receiver)))
             return null;
 
         if (ResolveInterfaceSlot(declaringInterface, slot) is not { } resolved)
@@ -116,19 +121,20 @@ public static class InterfaceDispatchRecovery
         if (!homeBlock.TryGetValue(phi, out var merge))
             return null;
 
-        return new Match(resolved, phi, merge, slowCall, klassLocal);
+        return new Match(resolved, phi, merge, slowCall, entry.Klass);
     }
 
-    private static LocalVariable? MatchVTableEntryChain(Dictionary<LocalVariable, Instruction> definitions, Instruction? vtableEntry, int slot)
+    private static (LocalVariable Klass, LocalVariable Receiver)? MatchVTableEntryChain(Dictionary<LocalVariable, Instruction> definitions, Instruction? vtableEntry, int slot)
     {
         if (vtableEntry is not { OpCode: OpCode.Add, Operands: [_, LocalVariable addLeft, LocalVariable addRight] })
             return null;
 
-        var (klassCandidate, sum) = Definition(definitions, addRight) is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0 }] }
+        var (klassCandidate, sum) = ChaseCopies(definitions, addRight) is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0 }] }
             ? (addRight, addLeft)
             : (addLeft, addRight);
 
-        if (Definition(definitions, klassCandidate) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable }] })
+        if (ChaseCopies(definitions, klassCandidate) is not { OpCode: OpCode.Move, Operands: [LocalVariable klassLocal,
+                MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable receiver }] })
             return null;
 
         if (ChaseCopies(definitions, sum) is not { OpCode: OpCode.Add, Operands: [_, LocalVariable shifted, Immediate { Value: VTableOffset }] })
@@ -152,32 +158,14 @@ public static class InterfaceDispatchRecovery
         if (entryOffset is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Base: not null }] })
             return null;
 
-        return klassCandidate;
+        return (klassLocal, receiver);
     }
 
     private static Instruction? Definition(Dictionary<LocalVariable, Instruction> definitions, LocalVariable local)
         => definitions.TryGetValue(local, out var definition) ? definition : null;
 
     private static Instruction? ChaseCopies(Dictionary<LocalVariable, Instruction> definitions, LocalVariable local)
-    {
-        var visited = new HashSet<LocalVariable>();
-
-        while (visited.Add(local))
-        {
-            if (Definition(definitions, local) is not { } definition)
-                return null;
-
-            if (definition is { OpCode: OpCode.Move, Operands: [_, LocalVariable source] })
-            {
-                local = source;
-                continue;
-            }
-
-            return definition;
-        }
-
-        return null;
-    }
+        => MetadataResolver.ChaseCopies(definitions, local) is LocalVariable source ? Definition(definitions, source) : null;
 
     internal static MethodAnalysisContext? ResolveInterfaceSlot(TypeAnalysisContext declaringInterface, int slot)
     {
@@ -190,60 +178,24 @@ public static class InterfaceDispatchRecovery
         return declaringInterface.Methods.FirstOrDefault(m => m.Definition?.slot == slot);
     }
 
-    private static void RewriteDispatch(MethodAnalysisContext method, Instruction dispatch, Block block, Match match, Dictionary<LocalVariable, Instruction> definitions)
+    private static void ResolveInvokeDataArguments(MethodAnalysisContext method, Instruction dispatch, Match match, Dictionary<LocalVariable, Instruction> definitions)
     {
         var resolved = match.Resolved;
-        var callingConventions = resolved.AppContext.InstructionSet.CallingConventionResolver;
-        var isTailCall = dispatch.OpCode == OpCode.IndirectJump;
-
-        // an IndirectJump's return register operand is a stale use rather than a return slot, so rebuild from scratch
-        if (isTailCall)
-        {
-            var operands = new List<IOperand> { resolved };
-
-            if (!resolved.IsVoid)
-                operands.Add(new LocalVariable("interfaceTailCallResult", callingConventions?.ReturnRegister(resolved) ?? new Register(null, "rax")));
-
-            operands.AddRange(dispatch.Operands.Skip(2));
-            dispatch.SetOperands(operands);
-        }
-        else
-        {
-            if (resolved.IsVoid)
-                dispatch.RemoveOperandAt(1);
-
-            dispatch.SetOperand(0, resolved);
-        }
-
-        dispatch.OpCode = resolved.IsVoid ? OpCode.CallVoid : OpCode.Call;
-        dispatch.IsVirtualCall = true;
-        callingConventions?.RemapRawArguments(dispatch, resolved);
-
         // name [phi+8] as the hidden MethodInfo param, like ResolveVirtualCalls. A tail call's target
         // register doubles as an argument slot, so a stale [phi] load can turn up as an argument too,
         // and gets a placeholder so the VirtualInvokeData pointer still dies.
         var assembly = resolved.DeclaringType?.DeclaringAssembly ?? method.DeclaringType?.DeclaringAssembly;
-        for (var i = 1; i < dispatch.Operands.Count; i++)
+        for (var i = resolved.IsVoid ? 1 : 2; i < dispatch.Operands.Count; i++)
         {
             if (dispatch.Operands[i] is not LocalVariable argument
-                || Definition(definitions, argument) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Base: LocalVariable loadBase } load] }
-                || !ReferenceEquals(Definition(definitions, loadBase), match.InvokeDataPhi))
+                || ChaseCopies(definitions, argument) is not { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Base: LocalVariable loadBase } load] }
+                || !ReferenceEquals(ChaseCopies(definitions, loadBase), match.InvokeDataPhi))
                 continue;
 
             if (load.Addend == 8 && assembly != null)
                 dispatch.SetOperand(i, new RuntimeMethodInfoAnalysisContext(resolved, assembly));
             else if (load.Addend == 0)
                 dispatch.SetOperand(i, new Immediate(0));
-        }
-
-        if (isTailCall)
-        {
-            var returnOperands = !method.IsVoid && !resolved.IsVoid
-                ? new List<IOperand> { dispatch.Operands[1] }
-                : [];
-
-            block.AddInstruction(new Instruction(-1, OpCode.Return, returnOperands));
-            block.CalculateBlockType();
         }
     }
 
@@ -401,7 +353,7 @@ public static class InterfaceDispatchRecovery
         return false;
     }
 
-    // They may only feed loads off the VirtualInvokeData pointer, which must themselves be dead
+    // They may only feed dead loads off the VirtualInvokeData pointer, possibly through SSA copies.
     private static bool MergePhisAreDead(ISILControlFlowGraph cfg, Block merge, out List<Instruction> removable)
     {
         removable = [];
@@ -420,6 +372,7 @@ public static class InterfaceDispatchRecovery
             }
         }
 
+        var toRemove = new HashSet<Instruction>();
         foreach (var phi in merge.Instructions)
         {
             if (phi.OpCode != OpCode.Phi)
@@ -428,19 +381,35 @@ public static class InterfaceDispatchRecovery
             if (phi.Operands[0] is not LocalVariable phiDest)
                 return false;
 
-            foreach (var use in useSites.TryGetValue(phiDest, out var phiUses) ? phiUses : [])
-            {
-                if (use is not { OpCode: OpCode.Move, Operands: [LocalVariable loaded, MemoryOperand] }
-                    || (useSites.TryGetValue(loaded, out var loadUses) && loadUses.Count > 0))
-                    return false;
+            if (!OnlyDeadLoadsAndCopies(phiDest, isPointer: true))
+                return false;
 
-                removable.Add(use);
-            }
-
-            removable.Add(phi);
+            toRemove.Add(phi);
         }
 
+        removable.AddRange(toRemove);
         return true;
+
+        bool OnlyDeadLoadsAndCopies(LocalVariable local, bool isPointer)
+        {
+            if (!useSites.TryGetValue(local, out var uses))
+                return true;
+
+            foreach (var use in uses)
+            {
+                if (use is not { OpCode: OpCode.Move, Operands: [LocalVariable dest, var source] })
+                    return false;
+
+                var isCopy = ReferenceEquals(local, source);
+                if (!isCopy && (!isPointer || source is not MemoryOperand { Index: null, Scale: 0, Addend: 0 or 8 } load
+                                           || !ReferenceEquals(load.Base, local)))
+                    return false;
+
+                if (toRemove.Add(use) && !OnlyDeadLoadsAndCopies(dest, isPointer && isCopy))
+                    return false;
+            }
+            return true;
+        }
     }
 
     private static bool Uses(Instruction instruction, HashSet<LocalVariable> candidates)

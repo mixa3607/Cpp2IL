@@ -7,6 +7,7 @@ using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
 using Iced.Intel;
+using LibCpp2IL.PE;
 using IcedReg = Iced.Intel.Register;
 using Instruction = Cpp2IL.Core.ISIL.Instruction;
 
@@ -22,7 +23,8 @@ public static class InvokerRecovery
     {
         None,
         VirtInvoker,
-        InterfaceActionInvoker0,
+        HiddenBufferVirtInvoker,
+        InterfaceInvoker,
         SzArrayRefSet,
         ListRefGetItem,
         ListRefAdd,
@@ -33,7 +35,7 @@ public static class InvokerRecovery
     public static bool Run(MethodAnalysisContext method)
     {
         var app = method.AppContext;
-        if (app.Binary.PointerSizeBytes != 8 || app.InstructionSet is not X86InstructionSet)
+        if (app.Binary is not PE || app.Binary.PointerSizeBytes != 8 || app.InstructionSet is not X86InstructionSet)
             return false;
 
         var callingConventions = app.InstructionSet.CallingConventionResolver;
@@ -41,12 +43,7 @@ public static class InvokerRecovery
             return false;
 
         var cfg = method.ControlFlowGraph!;
-        var defs = new Dictionary<LocalVariable, Instruction>();
-        foreach (var insn in cfg.Instructions)
-        {
-            if (insn.Destination is LocalVariable dest)
-                defs[dest] = insn;
-        }
+        var defs = MetadataResolver.GetSsaDefinitions(cfg);
 
         var changed = false;
 
@@ -65,19 +62,20 @@ public static class InvokerRecovery
             switch (kind)
             {
                 case WrapperKind.VirtInvoker:
-                    changed |= TryRecoverVirtInvoker(instruction, app, callingConventions);
+                case WrapperKind.HiddenBufferVirtInvoker:
+                    changed |= TryRecoverVirtInvoker(instruction, defs, callingConventions, kind == WrapperKind.HiddenBufferVirtInvoker);
                     break;
-                case WrapperKind.InterfaceActionInvoker0:
-                    changed |= TryRecoverInterfaceInvoker0(instruction, defs, callingConventions);
+                case WrapperKind.InterfaceInvoker:
+                    changed |= TryRecoverInterfaceInvoker(instruction, defs, callingConventions);
                     break;
                 case WrapperKind.SzArrayRefSet:
-                    changed |= TryRecoverSzArraySet(instruction);
+                    changed |= TryRecoverSzArraySet(instruction, defs);
                     break;
                 case WrapperKind.ListRefGetItem:
-                    changed |= TryRecoverListGetItem(instruction, callingConventions);
+                    changed |= TryRecoverListMethod(instruction, defs, callingConventions, "get_Item");
                     break;
                 case WrapperKind.ListRefAdd:
-                    changed |= TryRecoverListAdd(instruction, callingConventions);
+                    changed |= TryRecoverListMethod(instruction, defs, callingConventions, "Add");
                     break;
             }
         }
@@ -85,50 +83,32 @@ public static class InvokerRecovery
         return changed;
     }
 
-    private static bool TryRecoverVirtInvoker(Instruction call, ApplicationAnalysisContext app, BaseCallingConventionResolver cc)
+    private static bool TryRecoverVirtInvoker(Instruction call, Dictionary<LocalVariable, Instruction> defs, BaseCallingConventionResolver cc, bool hasHiddenBuffer)
     {
         var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
-        if (call.Operands.Count < argBase + 2)
-            return false;
-
-        var resolved = call.Operands[argBase] switch
+        // A hidden return buffer comes before the wrapper's MethodInfo, followed by the receiver.
+        var resolved = ResolveArgument(defs, call.Operands[argBase + (hasHiddenBuffer ? 1 : 0)]) switch
         {
             RuntimeMethodInfoAnalysisContext { RepresentedMethod: var m } => m,
             LocalVariable { Type: RuntimeMethodInfoAnalysisContext { RepresentedMethod: var m } } => m,
             _ => null,
         };
-
-        if (resolved == null || resolved.IsStatic)
+        if (resolved is not { IsVirtual: true, IsStatic: false } || cc.ReturnsViaHiddenBuffer(resolved) != hasHiddenBuffer)
             return false;
 
-        if (BaseCallingConventionResolver.IsFloatingPoint(resolved.ReturnType) || cc.ReturnsViaHiddenBuffer(resolved))
-            return false;
-
-        // prefixSlots = 1 (rcx = MethodInfo*), then `this` + parameters must fit in the 4 register slots.
-        if (1 + 1 + resolved.Parameters.Count > 4)
-            return false;
-
-        if (!cc.RemapWrapperArguments(call, resolved, prefixSlots: 1))
-            return false;
-
-        call.SetOperand(0, resolved);
-        call.IsVirtualCall = true;
-        return true;
+        return RewriteWrapper(call, resolved, cc, prefixSlots: 1, isVirtual: true);
     }
 
-    private static bool TryRecoverInterfaceInvoker0(
+    private static bool TryRecoverInterfaceInvoker(
         Instruction call,
         Dictionary<LocalVariable, Instruction> defs,
         BaseCallingConventionResolver cc)
     {
         var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
-        if (call.Operands.Count < argBase + 3)
+        if (ResolveArgument(defs, call.Operands[argBase]) is not Immediate { Value: >= 0 and <= ushort.MaxValue } slotImm)
             return false;
 
-        if (ChaseImmediate(defs, call.Operands[argBase]) is not { Value: >= 0 and <= ushort.MaxValue } slotImm)
-            return false;
-
-        var iface = call.Operands[argBase + 1] switch
+        var iface = ResolveArgument(defs, call.Operands[argBase + 1]) switch
         {
             RuntimeClassTypeAnalysisContext { RepresentedType: var t } => t,
             LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var t } } => t,
@@ -140,106 +120,103 @@ public static class InvokerRecovery
             return false;
 
         var resolved = InterfaceDispatchRecovery.ResolveInterfaceSlot(iface, (int)slotImm.Value);
-        if (resolved == null || resolved.IsStatic || resolved.Parameters.Count != 0)
+        if (resolved == null || resolved.IsStatic || cc.ReturnsViaHiddenBuffer(resolved))
             return false;
 
-        if (BaseCallingConventionResolver.IsFloatingPoint(resolved.ReturnType) || cc.ReturnsViaHiddenBuffer(resolved))
-            return false;
-
-        // prefixSlots = 2 (cx = slot, rdx = interfaceClass), r8 = this.
-        if (!cc.RemapWrapperArguments(call, resolved, prefixSlots: 2))
-            return false;
-
-        call.SetOperand(0, resolved);
-        call.IsVirtualCall = true;
-        return true;
+        // Remapping rejects methods whose receiver and arguments do not fit after the slot and klass.
+        return RewriteWrapper(call, resolved, cc, prefixSlots: 2, isVirtual: true);
     }
 
-    private static bool TryRecoverSzArraySet(Instruction call)
+    private static bool TryRecoverSzArraySet(Instruction call, Dictionary<LocalVariable, Instruction> defs)
     {
         var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
-        if (call.Operands.Count < argBase + 3)
+        if (call.Operands[argBase] is not LocalVariable array
+            || MetadataResolver.ChaseCopies(defs, array) is not LocalVariable source
+            || ResolveArrayType(array, source, defs) is not { ElementType.IsValueType: false } arrayType)
             return false;
 
-        if (call.Operands[argBase] is not LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType.IsValueType: false } } array)
-            return false;
-
+        array.Type = arrayType;
+        source.Type = arrayType;
         var index = call.Operands[argBase + 1];
         var value = call.Operands[argBase + 2];
 
+        // Keep the base and index visible to SSA rewriting. ArrayRecovery will emit the managed
+        // array store (including its bounds check) when it lifts other inline element accesses.
         call.OpCode = OpCode.Move;
-        call.SetOperands(new ArrayAccess(array, index), value);
+        call.SetOperands(new ISIL.MemoryOperand(array, index, addend: 0x20, scale: 8), value);
         return true;
     }
 
-    private static bool TryRecoverListGetItem(Instruction call, BaseCallingConventionResolver cc)
+    private static SzArrayTypeAnalysisContext? ResolveArrayType(LocalVariable array, LocalVariable source, Dictionary<LocalVariable, Instruction> defs)
     {
-        if (call.OpCode != OpCode.Call || call.Operands.Count < 4)
-            return false;
+        if (source.Type is SzArrayTypeAnalysisContext sourceType)
+            return sourceType;
+        if (array.Type is SzArrayTypeAnalysisContext arrayType)
+            return arrayType;
 
-        if (call.Operands[2] is not LocalVariable { Type: GenericInstanceTypeAnalysisContext { GenericType.FullName: "System.Collections.Generic.List`1" } listType })
-            return false;
+        // ArrayRecovery lifts allocations after SSA is gone. Read the allocator's known klass
+        // now when local type inference has only inferred System.Object or nothing yet.
+        if (!defs.TryGetValue(source, out var definition)
+            || definition is not { OpCode: OpCode.Call, Operands: [StringLiteral { Value: "SzArrayNew" or
+                "il2cpp_array_new_specific" or "il2cpp_vm_array_new_specific" }, _, var klass, ..] })
+            return null;
 
-        if (listType.GenericArguments.Count == 1 && listType.GenericArguments[0].IsValueType)
-            return false;
-
-        var baseMethod = listType.GenericType.Methods.FirstOrDefault(m => m is { Name: "get_Item", Parameters.Count: 1 });
-        if (baseMethod == null)
-            return false;
-
-        var resolved = new ConcreteGenericMethodAnalysisContext(baseMethod, listType.GenericArguments, []);
-        if (cc.ReturnsViaHiddenBuffer(resolved))
-            return false;
-
-        if (!cc.RemapWrapperArguments(call, resolved, prefixSlots: 0))
-            return false;
-
-        call.SetOperand(0, resolved);
-        return true;
+        return ResolveArgument(defs, klass) switch
+        {
+            SzArrayTypeAnalysisContext allocated => allocated,
+            RuntimeClassTypeAnalysisContext { RepresentedType: SzArrayTypeAnalysisContext allocated } => allocated,
+            LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: SzArrayTypeAnalysisContext allocated } } => allocated,
+            _ => null,
+        };
     }
 
-    private static bool TryRecoverListAdd(Instruction call, BaseCallingConventionResolver cc)
+    private static bool TryRecoverListMethod(Instruction call, Dictionary<LocalVariable, Instruction> defs, BaseCallingConventionResolver cc, string name)
     {
         var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
-        if (call.Operands.Count < argBase + 2)
+        if (call.Operands[argBase] is not LocalVariable receiver
+            || (receiver.Type ?? (MetadataResolver.ChaseCopies(defs, receiver) as LocalVariable)?.Type)
+                is not GenericInstanceTypeAnalysisContext { GenericType.FullName: "System.Collections.Generic.List`1" } listType
+            || listType.GenericArguments is not [{ IsValueType: false }])
             return false;
 
-        if (call.Operands[argBase] is not LocalVariable { Type: GenericInstanceTypeAnalysisContext { GenericType.FullName: "System.Collections.Generic.List`1" } listType })
-            return false;
-
-        if (listType.GenericArguments.Count == 1 && listType.GenericArguments[0].IsValueType)
-            return false;
-
-        var baseMethod = listType.GenericType.Methods.FirstOrDefault(m => m is { Name: "Add", Parameters.Count: 1 });
-        if (baseMethod == null)
+        var matches = listType.GenericType.Methods.Where(m => m.Name == name && m.Parameters.Count == 1).ToList();
+        if (matches is not [{ } baseMethod])
             return false;
 
         var resolved = new ConcreteGenericMethodAnalysisContext(baseMethod, listType.GenericArguments, []);
-        if (!cc.RemapWrapperArguments(call, resolved, prefixSlots: 0))
+        return RewriteWrapper(call, resolved, cc, prefixSlots: 0, isVirtual: false);
+    }
+
+    private static bool RewriteWrapper(Instruction call, MethodAnalysisContext resolved, BaseCallingConventionResolver cc, int prefixSlots, bool isVirtual)
+    {
+        if (!resolved.IsVoid && (call.OpCode == OpCode.CallVoid
+            || BaseCallingConventionResolver.IsFloatingPoint(resolved.ReturnType) && call.Destination is not LocalVariable { Register.Name: "xmm0" }))
             return false;
 
-        if (resolved.IsVoid)
+        // RemapWrapperArguments skips both the wrapper's prefix and the hidden return buffer.
+        if (!cc.RemapWrapperArguments(call, resolved, prefixSlots))
+            return false;
+
+        if (resolved.IsVoid && call.OpCode == OpCode.Call)
+        {
+            call.RemoveOperandAt(1);
             call.OpCode = OpCode.CallVoid;
+        }
         call.SetOperand(0, resolved);
+        call.IsVirtualCall = isVirtual;
         return true;
     }
 
-    private static Immediate? ChaseImmediate(Dictionary<LocalVariable, Instruction> defs, IOperand operand)
+    private static IOperand? ResolveArgument(Dictionary<LocalVariable, Instruction> defs, IOperand operand)
     {
-        var visited = new HashSet<LocalVariable>();
-        var cur = operand;
-        while (true)
-        {
-            if (cur is Immediate imm)
-                return imm;
-            if (cur is LocalVariable local && visited.Add(local) && defs.TryGetValue(local, out var def)
-                && def is { OpCode: OpCode.Move, Operands: [_, var src] })
-            {
-                cur = src;
-                continue;
-            }
-            return null;
-        }
+        // A typed copy may know more than the original local; keep it when it names metadata.
+        if (operand is LocalVariable { Type: RuntimeMethodInfoAnalysisContext or RuntimeClassTypeAnalysisContext })
+            return operand;
+
+        var source = MetadataResolver.ChaseCopies(defs, operand);
+        return source is LocalVariable local && defs.TryGetValue(local, out var definition)
+            && definition is { OpCode: OpCode.Move, Operands: [_, Immediate or TypeAnalysisContext] }
+            ? definition.Operands[1] : source;
     }
 
     private static WrapperKind Classify(ApplicationAnalysisContext app, ulong va)
@@ -254,20 +231,22 @@ public static class InvokerRecovery
         if (insns.Count is < 4 or > 80)
             return WrapperKind.None;
 
-        var hasSlot50Load = false;
+        var methodInfoRegister = IcedReg.None;
         var hasGenericFlag53 = false;
         var hasInvoker40Load = false;
-        var hasCallReg = false;
+        var hasGenericDispatch = false;
         var hasInterfaceOffsets = false;
         var hasInterfaceCount = false;
         var hasVtableAdd = false;
         var hasShift4 = false;
-        var hasTailJmpReg = false;
+        var hasInterfaceDispatch = false;
         var hasArrayLenCmp = false;
         var hasListItemsLoad = false;
+        var listItemsRegister = IcedReg.None;
+        var hasListCapacityCmp = false;
         var hasListVersionInc = false;
         var hasListSizeLoad = false;
-        var hasArrayRefStore = false;
+        var hasListSizeStore = false;
         var hasArrayRefLoadToRax = false;
         var hasRet = false;
 
@@ -276,22 +255,24 @@ public static class InvokerRecovery
             if (i.Mnemonic == Mnemonic.Ret)
                 hasRet = true;
 
-            if (i.Mnemonic == Mnemonic.Jmp && i.Op0Kind == OpKind.Register)
-                hasTailJmpReg = true;
-
-            if (i.Mnemonic == Mnemonic.Call && i.Op0Kind == OpKind.Register)
-                hasCallReg = true;
+            if (i.Mnemonic is Mnemonic.Call or Mnemonic.Jmp)
+            {
+                var registerTarget = i.Op0Kind == OpKind.Register;
+                var invokeData = i.Op0Kind == OpKind.Memory && i.MemoryBase == IcedReg.RAX && i.MemoryIndex == IcedReg.None;
+                hasGenericDispatch |= registerTarget || invokeData && i.MemoryDisplacement64 == 8;
+                hasInterfaceDispatch |= registerTarget || invokeData && i.MemoryDisplacement64 == 0;
+            }
 
             if (i.Mnemonic == Mnemonic.Movzx && i.Op1Kind == OpKind.Memory
-                && i.MemoryBase == IcedReg.RCX && i.MemoryDisplacement64 == 0x50)
-                hasSlot50Load = true;
+                && i.MemoryBase is IcedReg.RCX or IcedReg.RDX && i.MemoryDisplacement64 == 0x50)
+                methodInfoRegister = i.MemoryBase;
 
             if (i.Mnemonic == Mnemonic.Test && i.Op0Kind == OpKind.Memory
                 && i.MemoryDisplacement64 == 0x53 && i.Op1Kind == OpKind.Immediate8 && i.Immediate8 == 2)
                 hasGenericFlag53 = true;
 
             if (i.Mnemonic == Mnemonic.Mov && i.Op1Kind == OpKind.Memory
-                && i.MemoryBase == IcedReg.RCX && i.MemoryDisplacement64 == 0x40)
+                && methodInfoRegister != IcedReg.None && i.MemoryBase == methodInfoRegister && i.MemoryDisplacement64 == 0x40)
                 hasInvoker40Load = true;
 
             if (i.Op1Kind == OpKind.Memory && i.MemoryDisplacement64 == 0xB0)
@@ -310,43 +291,73 @@ public static class InvokerRecovery
             if (i.Mnemonic == Mnemonic.Cmp && i.MemoryBase == IcedReg.RCX && i.MemoryDisplacement64 == 0x18)
                 hasArrayLenCmp = true;
 
-            if (i.Mnemonic == Mnemonic.Mov && i.Op0Register == IcedReg.RCX && i.Op1Kind == OpKind.Memory
+            if (i.Mnemonic == Mnemonic.Mov && i.Op0Kind == OpKind.Register && i.Op1Kind == OpKind.Memory
                 && i.MemoryBase == IcedReg.RCX && i.MemoryDisplacement64 == 0x10)
-                hasListItemsLoad = true;
+            {
+                listItemsRegister = i.Op0Register;
+                hasListItemsLoad |= i.Op0Register == IcedReg.RCX;
+            }
+
+            if (i.Mnemonic == Mnemonic.Cmp && listItemsRegister != IcedReg.None
+                && i.MemoryBase == listItemsRegister && i.MemoryDisplacement64 == 0x18)
+                hasListCapacityCmp = true;
 
             if (i.Mnemonic == Mnemonic.Inc && i.Op0Kind == OpKind.Memory
                 && i.MemoryBase == IcedReg.RCX && i.MemoryDisplacement64 == 0x1C)
                 hasListVersionInc = true;
 
-            if (i.Mnemonic == Mnemonic.Mov && i.Op1Kind == OpKind.Memory
+            if (i.Mnemonic is Mnemonic.Mov or Mnemonic.Movsxd && i.Op1Kind == OpKind.Memory
                 && i.MemoryBase == IcedReg.RCX && i.MemoryDisplacement64 == 0x18)
                 hasListSizeLoad = true;
 
             if (i.Mnemonic == Mnemonic.Mov && i.Op0Kind == OpKind.Memory
-                && i.MemoryBase == IcedReg.RCX && i.MemoryIndex == IcedReg.RDX && i.MemoryIndexScale == 8
-                && i.MemoryDisplacement64 == 0x20 && i.Op1Register == IcedReg.R8)
-                hasArrayRefStore = true;
+                && i.MemoryBase == IcedReg.RCX && i.MemoryDisplacement64 == 0x18)
+                hasListSizeStore = true;
 
             if (i.Mnemonic == Mnemonic.Mov && i.Op0Register == IcedReg.RAX && i.Op1Kind == OpKind.Memory
                 && i.MemoryBase == IcedReg.RCX && i.MemoryIndexScale == 8 && i.MemoryDisplacement64 == 0x20)
                 hasArrayRefLoadToRax = true;
         }
 
-        if (hasSlot50Load && hasGenericFlag53 && hasInvoker40Load && (hasCallReg || hasTailJmpReg))
-            return WrapperKind.VirtInvoker;
+        if (methodInfoRegister != IcedReg.None && hasGenericFlag53 && hasInvoker40Load && hasGenericDispatch)
+            return methodInfoRegister == IcedReg.RDX ? WrapperKind.HiddenBufferVirtInvoker : WrapperKind.VirtInvoker;
 
-        if (hasInterfaceOffsets && hasInterfaceCount && hasShift4 && hasVtableAdd && hasTailJmpReg)
-            return WrapperKind.InterfaceActionInvoker0;
+        if (hasInterfaceOffsets && hasInterfaceCount && hasShift4 && hasVtableAdd && hasInterfaceDispatch)
+            return WrapperKind.InterfaceInvoker;
 
-        if (hasArrayLenCmp && hasArrayRefStore && !hasListItemsLoad && hasRet)
+        if (IsSzArrayRefSet(insns))
             return WrapperKind.SzArrayRefSet;
 
         if (hasArrayLenCmp && hasListItemsLoad && hasArrayRefLoadToRax && hasRet)
             return WrapperKind.ListRefGetItem;
 
-        if (hasListVersionInc && hasListSizeLoad && !hasArrayLenCmp && hasRet)
-            return WrapperKind.ListRefAdd;
+        if (hasListVersionInc && hasListSizeLoad && !hasArrayLenCmp)
+        {
+            if (hasRet)
+                return WrapperKind.ListRefAdd;
+
+            if (hasListCapacityCmp && hasListSizeStore)
+            {
+                var tailTargets = insns.Where(i => i.Mnemonic == Mnemonic.Jmp && i.Op0Kind == OpKind.NearBranch64
+                                                  && (i.NearBranchTarget < va || i.NearBranchTarget >= insns[^1].NextIP))
+                    .Select(i => i.NearBranchTarget).ToList();
+                if (tailTargets.Count == 2 && tailTargets.All(t => t != va)
+                    && tailTargets.Any(t => app.MethodsByAddress.TryGetValue(t, out var methods)
+                        && methods.Any(m => m.Name == "AddWithResize" && m.DeclaringType is
+                            GenericInstanceTypeAnalysisContext { GenericType.FullName: "System.Collections.Generic.List`1" }))
+                    && tailTargets.Any(t => IsSzArrayRefSet(X86Utils.GetMethodBodyAtVirtAddressNew(t, false, app))))
+                    return WrapperKind.ListRefAdd;
+            }
+        }
 
         return WrapperKind.None;
     }
+
+    private static bool IsSzArrayRefSet(InstructionList instructions) =>
+        instructions.Any(i => i.Mnemonic == Mnemonic.Cmp && i.MemoryBase == IcedReg.RCX
+            && i.MemoryDisplacement64 == 0x18 && i.Op0Register == IcedReg.EDX)
+        && instructions.Any(i => i.Mnemonic == Mnemonic.Mov && i.Op0Kind == OpKind.Memory
+            && i.MemoryBase == IcedReg.RCX && i.MemoryIndex == IcedReg.RDX && i.MemoryIndexScale == 8
+            && i.MemoryDisplacement64 == 0x20 && i.Op1Register == IcedReg.R8)
+        && instructions.Any(i => i.Mnemonic == Mnemonic.Ret);
 }

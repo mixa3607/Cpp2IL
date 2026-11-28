@@ -2,57 +2,77 @@ using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
-using Cpp2IL.Core.Utils;
 
 namespace Cpp2IL.Core.Analysis;
 
-//Recovers IndirectCall (call reg) for delegate invoke back to actual calls on Invoke
+// Recovers native dispatch through a delegate's invoke_impl as a managed Invoke call.
 public static class DelegateInvokeRecovery
 {
     public static void Run(MethodAnalysisContext method)
     {
-        var instructions = method.ControlFlowGraph!.Blocks.SelectMany(block => block.Instructions).ToList();
+        while (RecoverCalls(method))
+        {
+            DeadCodeEliminator.Run(method);
+            // One Invoke result can be the receiver of a later delegate call.
+            LocalVariables.ResolveTypesAndFields(method);
+        }
+    }
+
+    private static bool RecoverCalls(MethodAnalysisContext method)
+    {
+        var cfg = method.ControlFlowGraph!;
+        var definitions = MetadataResolver.GetSsaDefinitions(cfg);
 
         // Il2CppObject is two pointers (klass, monitor), then method_ptr, then invoke_impl.
         var invokeImplOffset = (method.AppContext.Binary.is32Bit ? 4 : 8) * 3;
         var changed = false;
 
-        foreach (var block in method.ControlFlowGraph.Blocks.ToList())
+        foreach (var block in cfg.Blocks)
         {
-            foreach (var instruction in block.Instructions.ToList())
+            for (var i = 0; i < block.Instructions.Count; i++)
             {
+                var instruction = block.Instructions[i];
                 if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
                     continue;
 
-                if (GetInvokeImplDelegate(instruction, instructions, invokeImplOffset) is not { } delegateLocal)
+                if (GetInvokeImplDelegate(instruction, definitions, invokeImplOffset) is not { } delegateLocal)
                     continue;
 
-                if (delegateLocal.Type is not { IsDelegate: true } delegateType)
+                var delegateType = delegateLocal.Type ?? (MetadataResolver.ChaseCopies(definitions, delegateLocal) as LocalVariable)?.Type;
+                if (ResolveInvoke(delegateType) is not { } invoke
+                    || !MetadataResolver.RewriteIndirectDispatch(method, block, instruction, invoke))
                     continue;
 
-                if (delegateType.Methods.FirstOrDefault(m => m.Name == "Invoke") is not { } invoke)
-                    continue;
-
-                changed |= RewriteAsInvoke(method, block, instruction, delegateLocal, invoke);
+                // The raw receiver register holds invoke_impl_this. Replace it after argument remapping.
+                instruction.SetOperand(invoke.IsVoid ? 1 : 2, delegateLocal);
+                changed = true;
             }
         }
 
-        if (changed)
-            DeadCodeEliminator.Run(method);
+        return changed;
+    }
+
+    private static MethodAnalysisContext? ResolveInvoke(TypeAnalysisContext? type)
+    {
+        var instance = type as GenericInstanceTypeAnalysisContext;
+        var definition = instance?.GenericType ?? type;
+        if (definition is not { IsDelegate: true }
+            || definition.Methods.FirstOrDefault(m => m is { Name: "Invoke", IsStatic: false }) is not { } invoke)
+            return null;
+
+        return instance == null ? invoke : new ConcreteGenericMethodAnalysisContext(invoke, instance.GenericArguments, []);
     }
 
     // The delegate whose invoke_impl is being called, whether raw [delegate+0x18] or resolved FieldReference.
-    private static LocalVariable? GetInvokeImplDelegate(Instruction call, List<Instruction> instructions, long invokeImplOffset)
+    private static LocalVariable? GetInvokeImplDelegate(Instruction call, Dictionary<LocalVariable, Instruction> definitions, long invokeImplOffset)
     {
         if (call.Operands.Count == 0)
             return null;
 
-        IOperand? loaded = call.Operands[0];
+        var loaded = MetadataResolver.ChaseCopies(definitions, call.Operands[0]);
         if (loaded is LocalVariable target)
-        {
-            var definition = instructions.FirstOrDefault(i => ReferenceEquals(i.Destination, target));
-            loaded = definition is { OpCode: OpCode.Move, Operands: [_, var src] } ? src : null;
-        }
+            loaded = definitions.TryGetValue(target, out var definition)
+                     && definition is { OpCode: OpCode.Move, Operands: [_, var src] } ? src : null;
 
         return loaded switch
         {
@@ -60,54 +80,5 @@ public static class DelegateInvokeRecovery
             FieldReference { Field.Name: "invoke_impl", Local: { } local } => local,
             _ => null,
         };
-    }
-
-    private static bool RewriteAsInvoke(MethodAnalysisContext caller, Graphs.Block block, Instruction call, LocalVariable delegateLocal, MethodAnalysisContext invoke)
-    {
-        if (invoke.AppContext.InstructionSet.CallingConventionResolver is not { } callingConventions
-            || !callingConventions.HasRawArgumentLayout(call, invoke.AppContext))
-            return false;
-
-        if (call.OpCode == OpCode.IndirectJump)
-        {
-            if (callingConventions.ReturnsViaHiddenBuffer(invoke) || 1 + invoke.Parameters.Count > 4)
-                return false;
-
-            var operands = new List<IOperand> { invoke };
-            if (!invoke.IsVoid)
-            {
-                var retLocal = new LocalVariable($"delegateTail_{caller.Locals.Count}", callingConventions.ReturnRegister(invoke))
-                {
-                    Type = invoke.ReturnType,
-                };
-                caller.Locals.Add(retLocal);
-                operands.Add(retLocal);
-            }
-            operands.Add(delegateLocal);
-            operands.AddRange(call.Operands.Skip(3));
-
-            call.OpCode = invoke.IsVoid ? OpCode.CallVoid : OpCode.Call;
-            call.SetOperands(operands);
-            callingConventions.RemapRawArguments(call, invoke);
-
-            var returnOperands = !caller.IsVoid && !invoke.IsVoid
-                ? new List<IOperand> { call.Operands[1] }
-                : [];
-            block.AddInstruction(new Instruction(-1, OpCode.Return, returnOperands));
-            block.CalculateBlockType();
-            return true;
-        }
-
-        if (invoke.IsVoid)
-            call.RemoveOperandAt(1);
-
-        call.OpCode = invoke.IsVoid ? OpCode.CallVoid : OpCode.Call;
-        call.SetOperand(0, invoke);
-
-        // the receiver register holds invoke_impl_this rather than the delegate itself
-        call.SetOperand(invoke.IsVoid ? 1 : 2, delegateLocal);
-
-        callingConventions.RemapRawArguments(call, invoke);
-        return true;
     }
 }
