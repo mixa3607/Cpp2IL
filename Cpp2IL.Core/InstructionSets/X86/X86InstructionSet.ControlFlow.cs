@@ -1,8 +1,9 @@
 using System.Collections.Generic;
+using System.Linq;
 using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 using Iced.Intel;
-using LibCpp2IL.BinaryStructures;
 
 namespace Cpp2IL.Core.InstructionSets;
 
@@ -46,6 +47,14 @@ public partial class X86InstructionSet
                             call.AddOperands(CallingConventions.ResolveForManaged(possibleMethods[0]));
                             call.ImplicitDefinition = ReturnRegisterClobberedBy(possibleMethods[0]);
                             call.IsTerminalCall = isTerminalTarget;
+                        }
+                        else if (instruction.CodeSize == CodeSize.Code64
+                                 && possibleMethods.Any(m => BaseCallingConventionResolver.IsFloatingPoint(m.ReturnType))
+                                 && possibleMethods.Any(m => !BaseCallingConventionResolver.IsFloatingPoint(m.ReturnType)))
+                        {
+                            // A shared address with mixed return ABIs cannot pick a representative
+                            // signature before MethodInfo/receiver recovery.
+                            AddUnknownCall(instruction, appContext, isTerminalTarget);
                         }
                         else
                         {
@@ -110,10 +119,7 @@ public partial class X86InstructionSet
                         // This will need to be rewritten if we ever stumble upon an unmanaged method that accepts more than 4 parameters.
                         // These can be converted to dedicated ISIL instructions for specific API functions at a later stage. (by a post-processing step)
 
-                        var call = Add(instruction.IP, ISIL.OpCode.Call, Imm(target), new ISIL.Register(null, "rax") /* return value */);
-                        if (appContext != null)
-                            call.AddOperands(CallingConventions.ResolveForUnmanaged(appContext, target));
-                        call.IsTerminalCall = isTerminalTarget;
+                        AddUnknownCall(instruction, appContext, isTerminalTarget);
                     }
 
                     if (callNoReturn && !isTerminalTarget)
@@ -140,7 +146,7 @@ public partial class X86InstructionSet
 
                     if (context?.IsVoid != false)
                         Add(instruction.IP, ISIL.OpCode.Return);
-                    else if (context.Definition?.RawReturnType?.Type is Il2CppTypeEnum.IL2CPP_TYPE_R4 or Il2CppTypeEnum.IL2CPP_TYPE_R8)
+                    else if (BaseCallingConventionResolver.IsFloatingPoint(context.ReturnType))
                         Add(instruction.IP, ISIL.OpCode.Return, new ISIL.Register(null, "xmm0"));
                     else
                         Add(instruction.IP, ISIL.OpCode.Return, new ISIL.Register(null, "rax"));
@@ -189,17 +195,27 @@ public partial class X86InstructionSet
         private bool TryLiftProbedStackAllocation(List<Instruction> native, int index, HashSet<ulong> branchTargets)
         {
             var subtract = native[index];
-            if (index < 2 || subtract is not { Mnemonic: Mnemonic.Sub, Op0Register: Register.RSP, Op1Register: Register.RAX }
-                || branchTargets.Contains(subtract.IP) || branchTargets.Contains(native[index - 1].IP)
-                || !IsStackProbe(native[index - 1]))
+            if (index == 0 || subtract is not { Mnemonic: Mnemonic.Sub, Op0Register: Register.RSP, Op1Kind: OpKind.Register }
+                || branchTargets.Contains(subtract.IP))
                 return false;
 
-            var size = native[index - 2];
-            if (size.Mnemonic != Mnemonic.Mov || size.Op0Register is not (Register.EAX or Register.RAX)
-                || !size.Op1Kind.IsImmediate() || size.GetImmediate(1) > int.MaxValue)
+            var probe = index - 1;
+            // The compiler can schedule an independent move between the probe and subtraction.
+            if (native[probe] is { Mnemonic: Mnemonic.Mov, Op0Kind: OpKind.Register } between
+                && between.Op0Register.GetFullRegister() != subtract.Op1Register
+                && between.Op0Register.GetFullRegister() != Register.RSP
+                && !branchTargets.Contains(between.IP))
+                probe--;
+            if (probe < 0 || !IsStackProbe(native[probe]) || branchTargets.Contains(native[probe].IP))
                 return false;
 
-            Add(subtract.IP, ISIL.OpCode.ShiftStack, Imm(-(long)size.GetImmediate(1)));
+            if (probe >= 1 && subtract.Op1Register == Register.RAX && native[probe - 1] is
+                { Mnemonic: Mnemonic.Mov, Op0Register: Register.EAX or Register.RAX } size
+                && size.Op1Kind.IsImmediate() && size.GetImmediate(1) <= int.MaxValue)
+                Add(subtract.IP, ISIL.OpCode.ShiftStack, Imm(-(long)size.GetImmediate(1)));
+            else
+                Add(subtract.IP, ISIL.OpCode.ShiftStack, ConvertOperand(subtract, 1));
+
             return true;
         }
 
@@ -207,9 +223,21 @@ public partial class X86InstructionSet
 
         private void AddIndirectJmp(Instruction source) => AddIndirectTransfer(source, ISIL.OpCode.IndirectJump);
 
+        private void AddUnknownCall(Instruction source, ApplicationAnalysisContext? app, bool terminal)
+        {
+            var call = Add(source.IP, ISIL.OpCode.Call, Imm(source.NearBranchTarget), new ISIL.Register(null, "rax"));
+            if (source.CodeSize == CodeSize.Code64)
+                call.ImplicitDefinition = new ISIL.Register(null, "xmm0");
+            if (app != null)
+                call.AddOperands(CallingConventions.ResolveForUnmanaged(app, source.NearBranchTarget));
+            call.IsTerminalCall = terminal;
+        }
+
         private void AddIndirectTransfer(Instruction source, ISIL.OpCode opcode)
         {
             var transfer = Add(source.IP, opcode, ConvertOperand(source, 0), new ISIL.Register(null, "rax"));
+            if (opcode == ISIL.OpCode.IndirectCall && source.CodeSize == CodeSize.Code64)
+                transfer.ImplicitDefinition = new ISIL.Register(null, "xmm0");
             // Preserve all potential argument registers: the target is unknown.
             if (context?.AppContext is { } app)
                 transfer.AddOperands(CallingConventions.ResolveForUnmanaged(app, source.IP));

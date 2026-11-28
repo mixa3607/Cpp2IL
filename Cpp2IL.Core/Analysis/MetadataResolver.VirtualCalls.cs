@@ -170,13 +170,8 @@ public static partial class MetadataResolver
                 call.SetOperand(1, result);
             }
         }
-        else if (!resolved.IsVoid && BaseCallingConventionResolver.IsFloatingPoint(resolved.ReturnType)
-                 && (call.Destination as LocalVariable)?.Register.Name != cc.ReturnRegister(resolved).Name)
-        {
-            // The unresolved x64 indirect call only defines rax in SSA. Rewriting it here would
-            // leave xmm0 consumers reading a value from before the call.
+        else if (!call.TrySelectFloatingCallResult(resolved))
             return false;
-        }
 
         if (resolved.IsVoid)
             call.RemoveOperandAt(1);

@@ -9,23 +9,25 @@ namespace Cpp2IL.Core.Analysis;
 
 public class StackAnalyzer
 {
+    private readonly record struct StackAddress(Instruction? Allocation, int Offset);
+
     private sealed class StackState
     {
         // Known offsets from the entry stack pointer, including the stack pointer itself.
         // An absent register is unknown; an absent block input is unvisited.
-        private readonly Dictionary<string, int> _offsets;
+        private readonly Dictionary<string, StackAddress> _offsets;
 
-        public StackState() => _offsets = new() { [StackPointer] = 0 };
+        public StackState() => _offsets = new() { [StackPointer] = new(null, 0) };
 
-        private StackState(Dictionary<string, int> offsets) => _offsets = new(offsets);
+        private StackState(Dictionary<string, StackAddress> offsets) => _offsets = new(offsets);
 
         public StackState Copy() => new(_offsets);
 
-        public int? Get(string register) => _offsets.TryGetValue(register, out var offset) ? offset : null;
+        public StackAddress? Get(string register) => _offsets.TryGetValue(register, out var offset) ? offset : null;
 
-        public void Set(string register, int? offset)
+        public void Set(string register, StackAddress? offset)
         {
-            if (offset is int value)
+            if (offset is { } value)
                 _offsets[register] = value;
             else
                 _offsets.Remove(register);
@@ -81,7 +83,7 @@ public class StackAnalyzer
         var blockInputs = analyzer.ComputeBlockInputs(graph);
 
         // No exit state is expected for methods that only loop or call a non-returning function.
-        if (blockInputs.TryGetValue(graph.ExitBlock, out var exit) && exit.Get(StackPointer) is int delta && delta != 0)
+        if (blockInputs.TryGetValue(graph.ExitBlock, out var exit) && exit.Get(StackPointer) is { Allocation: null, Offset: var delta } && delta != 0)
             method.AddWarning($"Method ends with non empty stack ({FormatOffset(delta)}), the output could be wrong!");
 
         // Replay the unchanged transfer function from each converged block input. Rewriting only
@@ -106,7 +108,7 @@ public class StackAnalyzer
         for (var i = 0; i < method.ParameterOperands.Count; i++)
         {
             if (method.ParameterOperands[i] is StackOffset offset)
-                method.ParameterOperands[i] = SlotRegister(offset.Offset);
+                method.ParameterOperands[i] = SlotRegister(new(null, offset.Offset));
         }
 
         graph.RemoveNops();
@@ -135,7 +137,7 @@ public class StackAnalyzer
                 Transfer(instruction, output, instruction.Destination as Register?, AssignedOffset(instruction, output));
 
             if (block.BlockType == BlockType.TailCall)
-                output.Set(StackPointer, 0);
+                output.Set(StackPointer, new(null, 0));
 
             foreach (var successor in block.Successors)
             {
@@ -155,7 +157,7 @@ public class StackAnalyzer
         return inputs;
     }
 
-    private static int? AssignedOffset(Instruction instruction, StackState state) => instruction switch
+    private static StackAddress? AssignedOffset(Instruction instruction, StackState state) => instruction switch
     {
         { OpCode: OpCode.Move, Operands: [Register, Register source] } => state.Get(source.Name),
         { OpCode: OpCode.Move, Operands: [Register, AddressOf { Target: StackOffset slot }] }
@@ -167,11 +169,19 @@ public class StackAnalyzer
         _ => null,
     };
 
-    private void Transfer(Instruction instruction, StackState state, Register? destination, int? assignedOffset)
+    private void Transfer(Instruction instruction, StackState state, Register? destination, StackAddress? assignedOffset)
     {
         if (instruction is { OpCode: OpCode.ShiftStack, Operands: [Immediate delta] })
         {
             state.Set(StackPointer, AddOffset(state.Get(StackPointer), delta.Value));
+            return;
+        }
+
+        if (instruction is { OpCode: OpCode.ShiftStack, Operands: [Register] })
+        {
+            // The displacement from entry RSP is dynamic. Offsets from this allocation are
+            // still known and must not alias static frame slots or a different allocation.
+            state.Set(StackPointer, new(instruction, 0));
             return;
         }
 
@@ -184,7 +194,7 @@ public class StackAnalyzer
             state.Set(clobbered.Name, null);
     }
 
-    private void Rewrite(Instruction instruction, StackState state, int? assignedOffset)
+    private void Rewrite(Instruction instruction, StackState state, StackAddress? assignedOffset)
     {
         var destination = instruction.Destination as Register?;
         if (instruction.OpCode == OpCode.ShiftStack || (destination?.Name == StackPointer && assignedOffset.HasValue))
@@ -195,7 +205,7 @@ public class StackAnalyzer
             return;
         }
 
-        if (destination is { } register && assignedOffset is int address)
+        if (destination is { } register && assignedOffset is { } address)
         {
             // Keep a canonical frame-address definition for any surviving register uses;
             // SSA dead code elimination removes it if its uses were all resolved to slots.
@@ -207,7 +217,7 @@ public class StackAnalyzer
 
         var stackPointerOffset = state.Get(StackPointer);
         var firstArgument = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
-        var callHasReturnAddress = _x64 && instruction.IsCall;
+        var callHasReturnAddress = _x64 && (instruction.IsCall || instruction.OpCode == OpCode.IndirectCall);
         for (var i = 0; i < instruction.Operands.Count; i++)
         {
             var operand = instruction.Operands[i];
@@ -224,7 +234,7 @@ public class StackAnalyzer
                     instruction.SetOperand(i, new AddressOf(ResolveStackSlot(stackPointerOffset, addressed.Offset)));
                     break;
                 case MemoryOperand { Index: null, Scale: 0, Base: Register baseRegister } memory
-                    when AddOffset(state.Get(baseRegister.Name), memory.Addend) is int offset:
+                    when AddOffset(state.Get(baseRegister.Name), memory.Addend) is { } offset:
                     instruction.SetOperand(i, SlotRegister(offset));
                     break;
             }
@@ -241,25 +251,27 @@ public class StackAnalyzer
         var firstArgument = call.OpCode == OpCode.CallVoid ? 1 : 2;
         for (var i = firstArgument; i < call.Operands.Count; i++)
         {
-            if (call.Operands[i] is Register argument && state.Get(argument.Name) is int offset)
+            if (call.Operands[i] is Register argument && state.Get(argument.Name) is { } offset)
                 block.Instructions.Insert(index++, new Instruction(-1, OpCode.Move, argument, new AddressOf(SlotRegister(offset))));
         }
 
         return index;
     }
 
-    private static IOperand ResolveStackSlot(int? baseOffset, int displacement) =>
-        AddOffset(baseOffset, displacement) is int offset
+    private static IOperand ResolveStackSlot(StackAddress? baseOffset, int displacement) =>
+        AddOffset(baseOffset, displacement) is { } offset
             ? SlotRegister(offset)
             : new MemoryOperand(new Register(null, StackPointer), addend: displacement);
 
-    private static int? AddOffset(int? offset, long delta) =>
-        offset is int value && delta is >= int.MinValue and <= int.MaxValue
+    private static StackAddress? AddOffset(StackAddress? offset, long delta) =>
+        offset is { Offset: var value } address && delta is >= int.MinValue and <= int.MaxValue
             && (value + delta) is >= int.MinValue and <= int.MaxValue
-                ? (int)(value + delta)
+                ? address with { Offset = (int)(value + delta) }
                 : null;
 
-    private static Register SlotRegister(int offset) => new(null, $"stack_{FormatOffset(offset)}");
+    private static Register SlotRegister(StackAddress address) => address.Allocation is { } allocation
+        ? new(null, $"stack_alloc_{allocation.Index:X}_{FormatOffset(address.Offset)}")
+        : new(null, $"stack_{FormatOffset(address.Offset)}");
 
     private static string FormatOffset(int offset) => offset < 0 ? $"-{-(long)offset:X}" : $"{offset:X}";
 }

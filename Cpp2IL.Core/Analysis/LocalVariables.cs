@@ -37,6 +37,9 @@ public static class LocalVariables
         // Replace registers with locals
         foreach (var instruction in instructions)
         {
+            if (instruction.ImplicitDefinition is { } clobbered)
+                instruction.ImplicitResultLocal = locals[clobbered];
+
             for (var i = 0; i < instruction.Operands.Count; i++)
             {
                 var operand = instruction.Operands[i];
@@ -178,6 +181,9 @@ public static class LocalVariables
     private static List<Register> GetRegisters(Instruction instruction)
     {
         var registers = new List<Register>();
+
+        if (instruction.ImplicitDefinition is { } clobbered)
+            registers.Add(clobbered);
 
         foreach (var operand in instruction.Operands)
         {

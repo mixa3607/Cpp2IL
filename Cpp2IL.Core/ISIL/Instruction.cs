@@ -4,6 +4,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 
 namespace Cpp2IL.Core.ISIL;
 
@@ -28,8 +29,38 @@ public class Instruction : IOperand
 
     public OperandList Operands => new(_operands);
 
-    // Exists to clear the return register after a CallVoid, basically.
+    // A volatile register written by the native instruction outside its explicit operands.
     public Register? ImplicitDefinition;
+    public LocalVariable? ImplicitResultLocal { get; set; }
+
+    internal bool TrySelectFloatingCallResult(MethodAnalysisContext callee, bool validateOnly = false)
+    {
+        if (!BaseCallingConventionResolver.IsFloatingPoint(callee.ReturnType))
+            return true;
+
+        var register = callee.AppContext.InstructionSet.CallingConventionResolver?.ReturnRegister(callee);
+        if (register == null || OpCode is not (OpCode.Call or OpCode.IndirectCall))
+            return false;
+
+        if (Destination is LocalVariable destination && destination.Register.Name == register.Value.Name)
+        {
+            if (!validateOnly)
+                destination.Type = callee.ReturnType;
+            return true;
+        }
+
+        if (ImplicitResultLocal is not { } result || result.Register.Name != register.Value.Name)
+            return false;
+
+        if (validateOnly)
+            return true;
+
+        result.Type = callee.ReturnType;
+        Destination = result;
+        ImplicitResultLocal = null;
+        ImplicitDefinition = null;
+        return true;
+    }
 
     public bool IsFallThrough =>
         !IsTerminalCall && OpCode switch

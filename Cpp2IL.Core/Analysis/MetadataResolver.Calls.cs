@@ -42,11 +42,43 @@ public static partial class MetadataResolver
             //Non-key function call. Try to find a single match
             if (!method.AppContext.MethodsByAddress.TryGetValue(target, out var targetMethods))
             {
-                if (IdaHintMethodResolver.ResolveHintedNativeCall(method.AppContext, target) is { } hintedMethod)
+                if (NativeHelperRecovery.IsClassInitWrapper(method.AppContext, target))
                 {
-                    callInstruction.SetOperand(0, hintedMethod);
+                    var name = new StringLiteral(nameof(keyFunctionAddresses.il2cpp_codegen_runtime_class_init));
+                    if (callInstruction is { OpCode: OpCode.Call, Operands: [_, var result, var klass, ..] })
+                    {
+                        // Keep the native return alias live even when the guard pass drops
+                        // the class initialization call.
+                        block.Instructions.Insert(block.Instructions.Count - 1, new Instruction(-1, OpCode.Move, result, klass));
+                        callInstruction.OpCode = OpCode.CallVoid;
+                        callInstruction.SetOperands(name, klass);
+                    }
+                    else
+                        callInstruction.SetOperand(0, name);
                     continue;
                 }
+
+                if (IdaHintMethodResolver.ResolveHintedNativeCall(method.AppContext, target) is { } hintedMethod)
+                {
+                    if (callInstruction.TrySelectFloatingCallResult(hintedMethod))
+                        callInstruction.SetOperand(0, hintedMethod);
+                    continue;
+                }
+
+                if (NativeHelperRecovery.ResolveVectorHelper(method.AppContext, target) is { } vectorMethod)
+                {
+                    // Angle's native by-value structs are represented as pointers. Resolve once
+                    // copy propagation exposes the actual Vector3 values.
+                    if (!vectorMethod.IsStatic && callInstruction.TrySelectFloatingCallResult(vectorMethod))
+                    {
+                        callInstruction.SetOperand(0, vectorMethod);
+                        vectorMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, vectorMethod);
+                    }
+                    continue;
+                }
+
+                if (DelegateConstructorRecovery.IsOutlinedHelper(method.AppContext, target))
+                    continue;
 
                 if (IdaHintMethodResolver.GetNormalizedSymbol(method.AppContext, target) is ("il2cpp_get_exception_argument_null" or "il2cpp_class_get_static_field_data") and var idaKeyFn)
                 {
@@ -125,7 +157,7 @@ public static partial class MetadataResolver
 
             var match = MatchIcallCandidate(method.AppContext, target.UnsignedValue, candidates)
                 ?? (AreInterchangeable(candidates) ? PreferredOf(candidates) : MatchReceiver(method, instruction, candidates));
-            if (match == null)
+            if (match == null || !instruction.TrySelectFloatingCallResult(match))
                 continue;
 
             instruction.SetOperand(0, match);
@@ -341,6 +373,9 @@ public static partial class MetadataResolver
 
             if (!method.AppContext.MethodsByAddress.TryGetValue(target.UnsignedValue, out var candidates))
             {
+                if (DelegateConstructorRecovery.IsOutlinedHelper(method.AppContext, target.UnsignedValue))
+                    continue;
+
                 // Some shared generic bodies aren't in the address map at all (todo investigate?).
                 // Il2cpp still passes the concrete MethodInfo as the hidden final parameter, so we can use a methodof there if we have one.
                 // However, make sure it isn't our OWN hidden MethodInfo arg, because that would turn all unknown calls into recursion
@@ -356,6 +391,9 @@ public static partial class MetadataResolver
                     || AsMethodInfo(instruction.Operands[hiddenParamIndex]) == null)
                     continue;
 
+                if (!instruction.TrySelectFloatingCallResult(representedMethod))
+                    continue;
+
                 instruction.SetOperand(0, representedMethod);
                 representedMethod.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(instruction, representedMethod);
                 changed = true;
@@ -367,7 +405,8 @@ public static partial class MetadataResolver
 
             //Try to actually match on the method name so we don't just replace a call with something else.
             var representedBase = BaseMethodOf(representedMethod);
-            if (!candidates.Any(candidate => ReferenceEquals(BaseMethodOf(candidate), representedBase)))
+            if (!candidates.Any(candidate => ReferenceEquals(BaseMethodOf(candidate), representedBase))
+                || !instruction.TrySelectFloatingCallResult(representedMethod))
                 continue;
 
             instruction.SetOperand(0, representedMethod);

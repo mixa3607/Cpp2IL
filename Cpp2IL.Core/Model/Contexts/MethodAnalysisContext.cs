@@ -415,6 +415,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         MetadataInitGuardRemover.RewriteUnguardedInits(this);
 
         // Needs type resolved for delegate locals
+        DelegateConstructorRecovery.Run(this);
         DelegateInvokeRecovery.Run(this);
         BooleanFlagSimplifier.Run(this);
         DeadCodeEliminator.Run(this);
@@ -455,6 +456,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ArrayRecovery.Run(this);
 
         LocalVariables.TypeAddressedLocals(this);
+        NativeHelperRecovery.RecoverVectorAngles(this);
+        NativeHelperRecovery.RecoverValueCopies(this);
 
         ConstantBranchFolder.Run(this);
 

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.Extensions;
+using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.InstructionSets;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -47,7 +48,7 @@ public static class InvokerRecovery
 
         var changed = false;
 
-        foreach (var instruction in cfg.Instructions)
+        foreach (var instruction in cfg.Instructions.ToArray())
         {
             if (!instruction.IsCall || instruction.Operands[0] is not Immediate target)
                 continue;
@@ -63,7 +64,9 @@ public static class InvokerRecovery
             {
                 case WrapperKind.VirtInvoker:
                 case WrapperKind.HiddenBufferVirtInvoker:
-                    changed |= TryRecoverVirtInvoker(instruction, defs, callingConventions, kind == WrapperKind.HiddenBufferVirtInvoker);
+                    var hiddenBuffer = kind == WrapperKind.HiddenBufferVirtInvoker;
+                    changed |= TryRecoverVirtInvoker(instruction, defs, callingConventions, hiddenBuffer)
+                        || TryRecoverTailPhiInvoker(method, cfg, instruction, defs, callingConventions, hiddenBuffer);
                     break;
                 case WrapperKind.InterfaceInvoker:
                     changed |= TryRecoverInterfaceInvoker(instruction, defs, callingConventions);
@@ -97,6 +100,60 @@ public static class InvokerRecovery
             return false;
 
         return RewriteWrapper(call, resolved, cc, prefixSlots: 1, isVirtual: true);
+    }
+
+    private static bool TryRecoverTailPhiInvoker(MethodAnalysisContext method, ISILControlFlowGraph cfg,
+        Instruction call, Dictionary<LocalVariable, Instruction> defs, BaseCallingConventionResolver cc, bool hiddenBuffer)
+    {
+        // A shared tail may select different MethodInfos on different paths. Resolve each whole
+        // invocation on its incoming edge so the receiver/arguments stay paired with its method.
+        if (hiddenBuffer || call.IsTerminalCall || call.Destination is not LocalVariable result
+            || cfg.FindBlockByInstruction(call) is not { Predecessors.Count: > 1 } tail
+            || tail.Successors is not [var exit] || exit != cfg.ExitBlock
+            || tail.Predecessors.Any(p => p.Successors is not [var next] || next != tail)
+            || tail.Predecessors.Any(p => p.Instructions.LastOrDefault() is { IsFallThrough: false, OpCode: not OpCode.Jump })
+            || tail.Instructions.Where(i => i.OpCode is not (OpCode.Phi or OpCode.Nop)).ToArray()
+                is not [var onlyCall, { OpCode: OpCode.Return, Operands: [LocalVariable returned] }]
+            || !ReferenceEquals(onlyCall, call) || !ReferenceEquals(returned, result))
+            return false;
+
+        var phis = tail.Instructions.Where(i => i is { OpCode: OpCode.Phi, Destination: LocalVariable })
+            .ToDictionary(i => (LocalVariable)i.Destination!, i => i);
+        if (call.Operands[2] is not LocalVariable info || !phis.ContainsKey(info)
+            || phis.Values.Any(phi => phi.Operands.Count != tail.Predecessors.Count + 1))
+            return false;
+
+        var pending = new List<(Block Predecessor, Instruction Call, LocalVariable Result)>();
+        for (var index = 0; index < tail.Predecessors.Count; index++)
+        {
+            var operands = call.Operands.Select(operand =>
+                operand is LocalVariable local && phis.TryGetValue(local, out var phi) ? phi.Operands[index + 1] : operand).ToList();
+            var edgeResult = new LocalVariable($"tailCall_{method.Locals.Count + index}", result.Register, method.ReturnType);
+            operands[1] = edgeResult;
+
+            var edgeCall = new Instruction(-1, OpCode.Call, operands);
+            if (!TryRecoverVirtInvoker(edgeCall, defs, cc, hasHiddenBuffer: false)
+                || edgeCall.Operands[0] is not MethodAnalysisContext target
+                || target.IsVoid || !ReferenceEquals(target.ReturnType, method.ReturnType))
+                return false;
+
+            pending.Add((tail.Predecessors[index], edgeCall, edgeResult));
+        }
+
+        foreach (var (predecessor, edgeCall, edgeResult) in pending)
+        {
+            if (predecessor.Instructions.LastOrDefault()?.OpCode == OpCode.Jump)
+                predecessor.Instructions.RemoveAt(predecessor.Instructions.Count - 1);
+            predecessor.AddInstruction(edgeCall);
+            predecessor.AddInstruction(new Instruction(-1, OpCode.Return, edgeResult));
+            predecessor.Successors[0] = exit;
+            exit.Predecessors.Add(predecessor);
+            predecessor.CalculateBlockType();
+            method.Locals.Add(edgeResult);
+        }
+        exit.Predecessors.Remove(tail);
+        cfg.Blocks.Remove(tail);
+        return true;
     }
 
     private static bool TryRecoverInterfaceInvoker(
@@ -191,13 +248,14 @@ public static class InvokerRecovery
 
     private static bool RewriteWrapper(Instruction call, MethodAnalysisContext resolved, BaseCallingConventionResolver cc, int prefixSlots, bool isVirtual)
     {
-        if (!resolved.IsVoid && (call.OpCode == OpCode.CallVoid
-            || BaseCallingConventionResolver.IsFloatingPoint(resolved.ReturnType) && call.Destination is not LocalVariable { Register.Name: "xmm0" }))
+        if ((!resolved.IsVoid && call.OpCode == OpCode.CallVoid) || !call.TrySelectFloatingCallResult(resolved, validateOnly: true))
             return false;
 
         // RemapWrapperArguments skips both the wrapper's prefix and the hidden return buffer.
         if (!cc.RemapWrapperArguments(call, resolved, prefixSlots))
             return false;
+
+        call.TrySelectFloatingCallResult(resolved);
 
         if (resolved.IsVoid && call.OpCode == OpCode.Call)
         {

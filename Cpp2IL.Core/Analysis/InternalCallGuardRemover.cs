@@ -272,7 +272,12 @@ public static class InternalCallGuardRemover
                     continue;
                 }
 
-                instruction.OpCode = OpCode.Call; // same operand layout, and the target is known now
+                if (!instruction.TrySelectFloatingCallResult(resolved))
+                    continue;
+
+                if (resolved.IsVoid)
+                    instruction.RemoveOperandAt(1);
+                instruction.OpCode = resolved.IsVoid ? OpCode.CallVoid : OpCode.Call;
                 instruction.SetOperand(0, resolved);
                 cc?.RemapRawArguments(instruction, resolved);
                 changed = true;
