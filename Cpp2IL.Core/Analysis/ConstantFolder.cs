@@ -16,16 +16,17 @@ public static class ConstantFolder
     private static bool Run(ISILControlFlowGraph cfg, SystemTypesContext? systemTypes)
     {
         var changed = false;
+        var moves = SingleMoveDefinitions(cfg);
         var definitions = SingleDefinitions(cfg);
 
         foreach (var instruction in cfg.Instructions)
-            changed |= TryFold(instruction, definitions, systemTypes);
+            changed |= TryFold(instruction, moves, definitions, systemTypes);
 
         return changed;
     }
 
-    private static bool TryFold(Instruction instruction, Dictionary<LocalVariable, IOperand> definitions,
-        SystemTypesContext? systemTypes)
+    private static bool TryFold(Instruction instruction, Dictionary<LocalVariable, IOperand> moves,
+        Dictionary<LocalVariable, Instruction> definitions, SystemTypesContext? systemTypes)
     {
         // Unary constant folds.
         if (instruction is { OpCode: OpCode.Not, Operands: [_, Immediate n] })
@@ -36,10 +37,28 @@ public static class ConstantFolder
         // metadata handles are by definition never null, so a null test on one is a constant. The
         // operand is usually the handle itself (SSA forwards it into the comparison), but it can
         // still be a local holding it.
-        if (instruction is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var left, var right] }
-            && IsMetadataHandle(left, definitions) != IsMetadataHandle(right, definitions)
-            && (left is Immediate || right is Immediate))
+        if (instruction is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var handleLeft, var handleRight] }
+            && IsMetadataHandle(handleLeft, moves) != IsMetadataHandle(handleRight, moves)
+            && (handleLeft is Immediate || handleRight is Immediate))
             return ToConstant(instruction, instruction.OpCode == OpCode.CheckEqual ? 0 : 1);
+
+        // `(a - b) == 0` is exactly `a == b` for two's-complement integers, native ints and
+        // references: MSVC inlines reference equality as `sub`/`sete`, and the lifter keeps the
+        // subtraction when it rebuilds the zero flag from it. Folding the comparison back onto the
+        // operands is what removes the invalid object subtraction, and the now-dead `sub` with it.
+        if (instruction is { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [var compareDest, var compareLeft, var compareRight] })
+        {
+            IOperand? differenceLeft = null;
+            IOperand? differenceRight = null;
+            if (compareLeft is Immediate { Value: 0 }
+                    && TryGetIntegerDifference(compareRight, definitions, systemTypes, out differenceLeft, out differenceRight)
+                || compareRight is Immediate { Value: 0 }
+                    && TryGetIntegerDifference(compareLeft, definitions, systemTypes, out differenceLeft, out differenceRight))
+            {
+                instruction.SetOperands(compareDest, differenceLeft!, differenceRight!);
+                return true;
+            }
+        }
 
         // A packed sign flip arrives as `x ^ -0f` once the mask load is propagated: `xorps` with
         // the sign bit is a negation, not an integer xor with a float.
@@ -83,6 +102,9 @@ public static class ConstantFolder
                 case OpCode.Xor: return ToConstant(instruction, a ^ b);
                 case OpCode.ShiftLeft: return ToConstant(instruction, a << (int)(b & 0x3F));
                 case OpCode.ShiftRight: return ToConstant(instruction, a >> (int)(b & 0x3F));
+                case OpCode.Add when IsIntegerArithmetic(instruction): return ToConstant(instruction, unchecked(a + b));
+                case OpCode.Subtract when IsIntegerArithmetic(instruction): return ToConstant(instruction, unchecked(a - b));
+                case OpCode.Multiply when IsIntegerArithmetic(instruction): return ToConstant(instruction, unchecked(a * b));
             }
         }
 
@@ -92,27 +114,103 @@ public static class ConstantFolder
             case OpCode.And:
                 if (Constant(instruction.Operands[1]) == 0 || Constant(instruction.Operands[2]) == 0)
                     return ToConstant(instruction, 0);
+                // `test reg, reg` lifts to `reg & reg`, which is the register itself.
+                if (SamePureOperand(instruction.Operands[1], instruction.Operands[2]))
+                    return ToMove(instruction, instruction.Operands[1]);
                 // x & 1 == x only when x is a 0/1 boolean
                 return BooleanIdentity(instruction, 1) is { } andBool && ToMove(instruction, andBool);
             case OpCode.Or:
+                // `or reg, reg` is likewise the register itself.
+                if (SamePureOperand(instruction.Operands[1], instruction.Operands[2]))
+                    return ToMove(instruction, instruction.Operands[1]);
+                return Identity(instruction, 0);
             case OpCode.Xor:
+                if (IsSameIntegerLocal(instruction.Operands[1], instruction.Operands[2]))
+                    return ToConstant(instruction, 0);
+                return Identity(instruction, 0);
             case OpCode.Add:
                 return Identity(instruction, 0);
             case OpCode.Multiply:
+                if (IsIntegerArithmetic(instruction)
+                    && (Constant(instruction.Operands[1]) == 0 || Constant(instruction.Operands[2]) == 0))
+                    return ToConstant(instruction, 0);
                 return Identity(instruction, 1);
             case OpCode.Subtract:
+                // x - x == 0 for two's-complement integers.
+                if (IsSameIntegerLocal(instruction.Operands[1], instruction.Operands[2]))
+                    return ToConstant(instruction, 0);
+                // right identity only: x - 0 / x << 0 / x >> 0 == x, but 0 - x etc. are not
+                return Constant(instruction.Operands[2]) == 0 && ToMove(instruction, instruction.Operands[1]);
             case OpCode.ShiftLeft:
             case OpCode.ShiftRight:
-                // right identity only: x - 0 / x << 0 / x >> 0 == x, but 0 - x etc. are not
                 return Constant(instruction.Operands[2]) == 0 && ToMove(instruction, instruction.Operands[1]);
         }
 
         return false;
     }
 
+    // Whether both operands name the same value the generator would load twice with no observable
+    // difference: the same typed local, the same field, or the same constant. An untyped local is
+    // left alone: it is often a reference whose `and` is an inlined runtime type check, and folding
+    // that away would erase the check the code performs rather than just its redundant operand.
+    private static bool SamePureOperand(IOperand left, IOperand right) =>
+        left switch
+        {
+            LocalVariable { Type: not null } => ReferenceEquals(left, right),
+            FieldReference => ReferenceEquals(left, right),
+            Immediate => right is Immediate && left.Equals(right),
+            _ => false,
+        };
+
+    // `reg ^ reg` and `reg - reg` are zero, but only for integers: a floating-point subtraction of
+    // a value from itself is NaN, not zero.
+    private static bool IsSameIntegerLocal(IOperand left, IOperand right) =>
+        left is LocalVariable local
+        && ReferenceEquals(left, right)
+        && local.Type?.FullName is not ("System.Single" or "System.Double")
+        && !IsVectorRegister(local.Register.Name);
+
+    // The two operands whose integer difference `operand` holds, when it is a local defined exactly
+    // once by a non-floating subtraction.
+    private static bool TryGetIntegerDifference(IOperand operand, Dictionary<LocalVariable, Instruction> definitions,
+        SystemTypesContext? systemTypes, out IOperand? left, out IOperand? right)
+    {
+        (left, right) = (null, null);
+
+        if (operand is not LocalVariable difference || IsFloatingValue(difference, systemTypes)
+            || !definitions.TryGetValue(difference, out var definition)
+            || definition.OpCode != OpCode.Subtract
+            || definition.Operands is not [_, var minuend, var subtrahend]
+            || IsFloatingValue(minuend, systemTypes) || IsFloatingValue(subtrahend, systemTypes))
+            return false;
+
+        (left, right) = (minuend, subtrahend);
+        return true;
+    }
+
+    private static bool IsFloatingValue(IOperand operand, SystemTypesContext? systemTypes) => operand switch
+    {
+        FloatLiteral or DoubleLiteral => true,
+        LocalVariable local => IsVectorRegister(local.Register.Name)
+                              || local.Type?.FullName is "System.Single" or "System.Double",
+        FieldReference field => field.Field.FieldType.FullName is "System.Single" or "System.Double",
+        _ => false,
+    };
+
+    // Integer constant folding and `x * 0` must not touch a float computation, whose operands share
+    // the same bit patterns but have IEEE-754 results.
+    private static bool IsIntegerArithmetic(Instruction instruction) =>
+        instruction.ResultTypeHint?.FullName is not ("System.Single" or "System.Double")
+        && !(instruction.Operands[0] is LocalVariable destination && IsVectorRegister(destination.Register.Name));
+
+    private static bool IsVectorRegister(string name) =>
+        name.StartsWith("xmm", StringComparison.Ordinal)
+        || name.StartsWith("ymm", StringComparison.Ordinal)
+        || name.StartsWith("zmm", StringComparison.Ordinal);
+
     // A local that is written exactly once, mapped to the source it is copied from. Chasing one
     // of these is the same substitution SSA would make, but it also works after SSA is gone.
-    private static Dictionary<LocalVariable, IOperand> SingleDefinitions(ISILControlFlowGraph cfg)
+    private static Dictionary<LocalVariable, IOperand> SingleMoveDefinitions(ISILControlFlowGraph cfg)
     {
         var definitions = new Dictionary<LocalVariable, IOperand>();
         var duplicated = new HashSet<LocalVariable>();
@@ -123,6 +221,28 @@ public static class ConstantFolder
                 continue;
 
             if (!definitions.TryAdd(destination, source))
+                duplicated.Add(destination);
+        }
+
+        foreach (var duplicate in duplicated)
+            definitions.Remove(duplicate);
+
+        return definitions;
+    }
+
+    // The instruction that defines each local exactly once, whatever the operation. A subtraction
+    // only proves `a == b` when the tested value has no other definition.
+    private static Dictionary<LocalVariable, Instruction> SingleDefinitions(ISILControlFlowGraph cfg)
+    {
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        var duplicated = new HashSet<LocalVariable>();
+
+        foreach (var instruction in cfg.Instructions)
+        {
+            if (instruction.Destination is not LocalVariable destination)
+                continue;
+
+            if (!definitions.TryAdd(destination, instruction))
                 duplicated.Add(destination);
         }
 
