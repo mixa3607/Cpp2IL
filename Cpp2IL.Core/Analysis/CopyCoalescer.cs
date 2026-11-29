@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using Cpp2IL.Core.Graphs;
@@ -9,7 +10,61 @@ namespace Cpp2IL.Core.Analysis;
 // Merge the copies left behind by SSA destruction.
 public static class CopyCoalescer
 {
-    public static void Run(MethodAnalysisContext method) => Run(method.ControlFlowGraph!);
+    public static void Run(MethodAnalysisContext method)
+    {
+        Run(method.ControlFlowGraph!);
+        RetagIntegerIndexes(method);
+    }
+
+    // An index is an Int32 whatever register it travels in, and a general-purpose register never
+    // holds a float scalar. Type propagation can still paint a zero register that was also stored
+    // into a double field with that double type, so an index that stayed in a GPR is corrected.
+    private static void RetagIntegerIndexes(MethodAnalysisContext method)
+    {
+        var int32 = method.AppContext.SystemTypes.SystemInt32Type;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            foreach (var operand in instruction.Operands)
+            {
+                switch (operand)
+                {
+                    case ArrayAccess { Index: LocalVariable index }:
+                        Retag(index);
+                        break;
+                    case MemoryOperand { Index: LocalVariable index, Scale: > 0 }:
+                        Retag(index);
+                        break;
+                }
+            }
+
+            // Both sides of a comparison have one type; an Int32 side proves the other is the
+            // integer it is compared with, not the float the register held earlier.
+            if (instruction.OpCode is >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual)
+                foreach (var operand in instruction.Operands)
+                    if (operand is LocalVariable compared
+                        && instruction.Operands.Any(other => !ReferenceEquals(other, compared) && IsInt32(other)))
+                        Retag(compared);
+        }
+
+        return;
+
+        void Retag(LocalVariable index)
+        {
+            if (index.Type?.FullName is not ("System.Single" or "System.Double")
+                || index.Register.Name.StartsWith("xmm", System.StringComparison.Ordinal)
+                || StackStructRecovery.StackOffsetOf(index) != null)
+                return;
+
+            index.Type = int32;
+        }
+    }
+
+    private static bool IsInt32(IOperand operand) => operand switch
+    {
+        LocalVariable local => local.Type?.FullName == "System.Int32",
+        FieldReference field => field.Field.FieldType.FullName == "System.Int32",
+        _ => false,
+    };
 
     public static void Run(ISILControlFlowGraph cfg)
     {
@@ -38,7 +93,10 @@ public static class CopyCoalescer
                 var a = groups.Find(group[0]);
                 var b = groups.Find(group[i]);
 
-                if (a == b || !CanShareStorage(a, b))
+                // Two versions of an escaped slot can be live at the same time, for example the
+                // value before and after an `out` call. Merging those would make one overwrite
+                // the other, so they keep separate storage.
+                if (a == b || !CanShareStorage(a, b) || Interferes(interference, groups, a, b))
                     continue;
 
                 groups.Union(a, b);
@@ -64,11 +122,24 @@ public static class CopyCoalescer
         if (ReferenceEquals(a.Type, b.Type))
             return true;
 
-        // An untyped version of a register may hold the object from which a later version
-        // derives an interior pointer. It cannot use the later version's pointer storage.
-        return (a.Type == null || b.Type == null)
-            && a.Type is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
-            && b.Type is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext);
+        if (a.Type == null || b.Type == null)
+        {
+            // A float or double lives in an XMM register (or a frame slot). An untyped version
+            // of a general-purpose register is an integer, so it cannot be the storage that
+            // value later shares without its uses seeing the float's type instead.
+            var typed = a.Type != null ? a : b;
+            if (typed.Type!.FullName is "System.Single" or "System.Double"
+                && !typed.Register.Name.StartsWith("xmm", System.StringComparison.Ordinal)
+                && StackStructRecovery.StackOffsetOf(typed) == null)
+                return false;
+
+            // An untyped version of a register may hold the object from which a later version
+            // derives an interior pointer. It cannot use the later version's pointer storage.
+            return a.Type is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
+                && b.Type is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext);
+        }
+
+        return false;
     }
 
     private static List<(LocalVariable Destination, LocalVariable Source, Instruction Instruction)> FindSameSlotCopies(ISILControlFlowGraph cfg)

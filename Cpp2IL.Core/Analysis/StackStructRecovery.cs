@@ -107,6 +107,7 @@ public static partial class StackStructRecovery
         }
 
         RecoverAdjacentReads(method, definitions.Keys);
+        RecoverSubSlotWrites(method, CollectSlotProducers(method));
     }
 
     private static void RecoverHiddenReturnBuffers(MethodAnalysisContext method)
@@ -187,10 +188,13 @@ public static partial class StackStructRecovery
         var changed = RecoverInlinedEnumeratorCopies(method);
         TypeEnumeratorLanes(method);
         var buffers = CollectSlotProducers(method);
-        if (buffers.Count == 0)
-            return changed;
+        if (buffers.Count > 0)
+        {
+            changed |= RecoverSlotReads(method, buffers, CollectStackWrites(cfg), liveRangeWritesOnly: true);
+            changed |= RecoverSubSlotWrites(method, buffers);
+        }
 
-        return RecoverSlotReads(method, buffers, CollectStackWrites(cfg), liveRangeWritesOnly: true) | changed;
+        return changed;
     }
 
     internal readonly record struct SlotProducer(
@@ -320,10 +324,23 @@ public static partial class StackStructRecovery
                 return;
             }
 
+            var @out = IsOutArgument(call, argument, type);
+            if (!@out)
+            {
+                // The caller builds the value the callee reads. A slot typed with just its leading
+                // field (or not at all) is still the whole struct the parameter declares.
+                if (slot.Type == null
+                    || MetadataResolver.FindFieldChain(type, false, 0) is [{ } leading]
+                    && leading.FieldType.FullName == slot.Type.FullName)
+                {
+                    slot.Type = type;
+                    producers.Add(new SlotProducer(slot, offset, size, block, call, false));
+                }
+                return;
+            }
+
             // A slot reused for another `out` struct: the callee defines a value of its own type
             // here, so give it fresh storage instead of reading the fields of the old occupant.
-            if (!IsOutArgument(call, argument, type))
-                return;
 
             var name = $"outStruct{method.Locals.Count}";
             var fresh = new LocalVariable(name, new Register(null, name), type);
@@ -463,15 +480,25 @@ public static partial class StackStructRecovery
                         // longer described by the type the old occupant gave the reader.
                         var headOfFreshStruct = fresh && readOffset == offset;
                         var expectedType = headOfFreshStruct ? null : raw.Type;
+
+                        // A version of the whole slot can be mistaken for the one lane at this
+                        // address (the backward type pass types a partial store's value with the
+                        // slot's struct type). The layout, not that type, says what lane is here.
+                        if (expectedType?.FullName == slot.Type!.FullName)
+                            expectedType = null;
+
                         if (!headOfFreshStruct && expectedType == null && operand is LocalVariable
                             && instruction is { OpCode: OpCode.Move }
-                            && instruction.Destination is LocalVariable destination)
+                            && instruction.Destination is LocalVariable destination
+                            && destination.Type?.FullName != slot.Type!.FullName)
                             expectedType = destination.Type;
 
                         if (MetadataResolver.FindFieldChainForAccess(slot.Type!, relativeOffset, expectedType) is not { } chain)
                             continue;
 
                         var field = new FieldReference(chain, slot, (int)relativeOffset);
+                        if (operand is LocalVariable laneLocal && laneLocal.Type?.FullName == slot.Type!.FullName)
+                            laneLocal.Type = field.Field.FieldType;
                         if (operand is MemoryOperand memory)
                         {
                             // A reference field supplies the receiver for the *second* load;

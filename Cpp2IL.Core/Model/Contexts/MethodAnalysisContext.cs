@@ -385,7 +385,9 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // then eliminate the now-dead flag computations. Both run in SSA form, where each
         // flag/temporary has a single, version-stable definition.
         FlagConditionRecovery.Run(this);
-        DeadCodeEliminator.Run(this);
+        // Stack frame slots still hold writes that only become used once the struct they build
+        // is recovered, so only registers and flags are provably dead here.
+        DeadCodeEliminator.EliminateDeadRegisters(this);
 
         // Resolve call targets, strings and getters, then run the combined type-propagation and
         // field-resolution fixpoint - all while still in SSA form, so every local is
@@ -399,7 +401,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         // Resolve KeyFunctionAddress calls, then collect what removing the write barriers left dead.
         KeyFunctionRecovery.Run(this);
-        DeadCodeEliminator.Run(this);
+        DeadCodeEliminator.EliminateDeadRegisters(this);
 
         // Delete inlined GC write barriers
         WriteBarrierRecovery.Run(this);
@@ -460,6 +462,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         InternalCallGuardRemover.Run(this);
         KeyFunctionRecovery.Run(this);
+
+        // The guard remover binds calls that were only indirect until now, and those calls are
+        // the ones whose `ref`/`out` struct parameters name a stack slot. Without the type the
+        // coalescer below cannot tell two structs sharing one reused slot apart.
+        LocalVariables.TypeAddressedLocals(this);
+
         CollectionIdiomRecovery.Run(this);
         StringIdiomRecovery.Run(this);
 
@@ -472,6 +480,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // several definitions merging at a join here, so this pass propagates conservatively), then
         // drop dead locals.
         Simplifier.Simplify(this);
+
+        StackStructRecovery.RestoreLaneWriteTargets(this);
 
         LocalVariables.TypeAddressedLocals(this);
         StackStructRecovery.Run(this);

@@ -20,7 +20,19 @@ public static class DeadCodeEliminator
 {
     public static void Run(MethodAnalysisContext method) => Run(method.ControlFlowGraph!);
 
-    public static void Run(ISILControlFlowGraph cfg)
+    public static void Run(ISILControlFlowGraph cfg) => Eliminate(cfg, false);
+
+    /// <summary>
+    /// Dead register and flag definitions only, keeping stack-slot definitions. A frame slot can be
+    /// written lane by lane through the offset-named local the lifter gave it while the callee
+    /// receives the value through another name for the same storage; only <see cref="StackStructRecovery"/>
+    /// can prove such a write dead, so it stays until that pass has run.
+    /// </summary>
+    public static void EliminateDeadRegisters(MethodAnalysisContext method) => EliminateDeadRegisters(method.ControlFlowGraph!);
+
+    public static void EliminateDeadRegisters(ISILControlFlowGraph cfg) => Eliminate(cfg, true);
+
+    private static void Eliminate(ISILControlFlowGraph cfg, bool keepStackSlots)
     {
         // Removing a dead definition can make its operands dead in turn, so iterate to a fixpoint.
         // This is monotonic (each pass only nops instructions) and therefore always terminates.
@@ -41,6 +53,9 @@ public static class DeadCodeEliminator
                     // Only definitions of a register local are candidates. Stores have a memory or
                     // field destination (Destination is not a local) and are never dead.
                     if (instruction.Destination is not LocalVariable destination)
+                        continue;
+
+                    if (keepStackSlots && StackStructRecovery.StackOffsetOf(destination) != null)
                         continue;
 
                     if (useCounts.TryGetValue(destination, out var count) && count > 0)
