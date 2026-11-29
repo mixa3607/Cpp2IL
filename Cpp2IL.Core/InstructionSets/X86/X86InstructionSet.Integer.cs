@@ -14,10 +14,21 @@ public partial class X86InstructionSet
             switch (instruction.Mnemonic)
             {
                 case Mnemonic.Xor:
+                    // A self-XOR is how the compiler materialises zero. Only the general-purpose form
+                    // writes EFLAGS: the vector encoding has its own mnemonics and never touches them.
                     if (instruction.Op0Kind == OpKind.Register && instruction.Op1Kind == OpKind.Register && instruction.Op0Register == instruction.Op1Register)
+                    {
                         Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), Imm(0));
+                        if (!instruction.Op0Register.IsVectorRegister())
+                            AddZeroFlags(instruction.IP);
+                    }
                     else
-                        Add(instruction.IP, ISIL.OpCode.Xor, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                    {
+                        var xorResult = ConvertOperand(instruction, 0);
+                        Add(instruction.IP, ISIL.OpCode.Xor, xorResult, xorResult, ConvertOperand(instruction, 1));
+                        if (!IsVectorOperand(instruction, 0))
+                            AddLogicalFlags(instruction.IP, xorResult);
+                    }
                     break;
                 case Mnemonic.Shl: // unsigned shift
                 case Mnemonic.Sal: // signed shift
@@ -28,11 +39,19 @@ public partial class X86InstructionSet
                     Add(instruction.IP, ISIL.OpCode.ShiftRight, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
                     break;
                 case Mnemonic.And:
-                    Add(instruction.IP, ISIL.OpCode.And, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
-                    break;
+                    {
+                        var andResult = ConvertOperand(instruction, 0);
+                        Add(instruction.IP, ISIL.OpCode.And, andResult, andResult, ConvertOperand(instruction, 1));
+                        AddLogicalFlags(instruction.IP, andResult);
+                        break;
+                    }
                 case Mnemonic.Or:
-                    Add(instruction.IP, ISIL.OpCode.Or, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
-                    break;
+                    {
+                        var orResult = ConvertOperand(instruction, 0);
+                        Add(instruction.IP, ISIL.OpCode.Or, orResult, orResult, ConvertOperand(instruction, 1));
+                        AddLogicalFlags(instruction.IP, orResult);
+                        break;
+                    }
                 case Mnemonic.Bt:
                 case Mnemonic.Bts:
                 case Mnemonic.Btr:
@@ -129,24 +148,42 @@ public partial class X86InstructionSet
                     }
                 case Mnemonic.Sub:
                 case Mnemonic.Add:
-                    var isSubtract = instruction.Mnemonic == Mnemonic.Sub;
-
-                    // Special case - stack shift
-                    if (instruction.Op0Register == Register.RSP && instruction.Op1Kind.IsImmediate())
                     {
-                        var amount = (int)instruction.GetImmediate(1);
-                        Add(instruction.IP, ISIL.OpCode.ShiftStack, Imm(isSubtract ? -amount : amount));
+                        var isSubtract = instruction.Mnemonic == Mnemonic.Sub;
+
+                        // Special case - stack shift. Adjusting the stack pointer is a frame bookkeeping
+                        // step, not arithmetic whose flags anything could observe, and the lifter models
+                        // it as a dedicated opcode.
+                        if (instruction.Op0Register == Register.RSP && instruction.Op1Kind.IsImmediate())
+                        {
+                            var amount = (int)instruction.GetImmediate(1);
+                            Add(instruction.IP, ISIL.OpCode.ShiftStack, Imm(isSubtract ? -amount : amount));
+                            break;
+                        }
+
+                        var left = ConvertOperand(instruction, 0);
+                        var right = ConvertOperand(instruction, 1);
+
+                        // The destination is overwritten by the operation, but the flags have to describe
+                        // the operands as they were before it. Keep the incoming value under its own name
+                        // so a recovered condition reads `left <op> right` instead of `result <op> right`.
+                        var previous = new ISIL.Register(null, isSubtract ? "SUB_LHS" : "ADD_LHS");
+                        Add(instruction.IP, ISIL.OpCode.Move, previous, left);
+
+                        if (isSubtract)
+                        {
+                            // A subtraction's flags are exactly a comparison's flags.
+                            AddCompareInstruction(instruction.IP, previous, right);
+                            Add(instruction.IP, ISIL.OpCode.Subtract, left, previous, right);
+                        }
+                        else
+                        {
+                            Add(instruction.IP, ISIL.OpCode.Add, left, previous, right);
+                            AddAdditionFlags(instruction.IP, previous, right, left);
+                        }
+
                         break;
                     }
-
-                    var left = ConvertOperand(instruction, 0);
-                    var right = ConvertOperand(instruction, 1);
-                    if (isSubtract)
-                        Add(instruction.IP, ISIL.OpCode.Subtract, left, left, right);
-                    else
-                        Add(instruction.IP, ISIL.OpCode.Add, left, left, right);
-
-                    break;
                 case Mnemonic.Sbb:
                     {
                         var cf = new ISIL.Register(null, "CF");
@@ -165,11 +202,26 @@ public partial class X86InstructionSet
                     }
                 // The following pair of instructions does not update the Carry Flag (CF):
                 case Mnemonic.Dec:
-                    Add(instruction.IP, ISIL.OpCode.Subtract, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), Imm(1));
-                    break;
                 case Mnemonic.Inc:
-                    Add(instruction.IP, ISIL.OpCode.Add, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), Imm(1));
-                    break;
+                    {
+                        var isIncrement = instruction.Mnemonic == Mnemonic.Inc;
+                        var destination = ConvertOperand(instruction, 0);
+                        var previous = new ISIL.Register(null, isIncrement ? "INC_PREVIOUS" : "DEC_PREVIOUS");
+                        Add(instruction.IP, ISIL.OpCode.Move, previous, destination);
+                        Add(instruction.IP, isIncrement ? ISIL.OpCode.Add : ISIL.OpCode.Subtract, destination, previous, Imm(1));
+
+                        // ZF, SF, OF and PF describe the updated value; CF keeps whatever the last
+                        // carry-producing instruction left behind, so it is deliberately not rewritten.
+                        Add(instruction.IP, ISIL.OpCode.CheckEqual, new ISIL.Register(null, "ZF"), destination, Imm(0));
+                        Add(instruction.IP, ISIL.OpCode.CheckLess, new ISIL.Register(null, "SF"), destination, Imm(0));
+                        if (isIncrement)
+                            AddAdditionOverflowFlag(instruction.IP, previous, Imm(1), destination);
+                        else
+                            AddSubtractionOverflowFlag(instruction.IP, previous, Imm(1), destination);
+                        if (trackIntegerParity)
+                            AddIntegerParity(instruction.IP, destination);
+                        break;
+                    }
 
                 case Mnemonic.Xadd:
                     {
@@ -216,6 +268,78 @@ public partial class X86InstructionSet
             }
 
             return true;
+        }
+
+        private bool IsVectorOperand(Instruction instruction, int operand) =>
+            instruction.GetOpKind(operand) == OpKind.Register && instruction.GetOpRegister(operand).IsVectorRegister();
+
+        private static ISIL.Register FlagRegister(string name) => new(null, name);
+
+        // `xor reg, reg` clears every flag it can reach: the result is zero, so ZF is set, SF, CF and
+        // OF are clear, and the parity of a zero byte is even.
+        private void AddZeroFlags(ulong ip)
+        {
+            Add(ip, ISIL.OpCode.Move, FlagRegister("ZF"), Imm(1));
+            Add(ip, ISIL.OpCode.Move, FlagRegister("SF"), Imm(0));
+            Add(ip, ISIL.OpCode.Move, FlagRegister("CF"), Imm(0));
+            Add(ip, ISIL.OpCode.Move, FlagRegister("OF"), Imm(0));
+            if (trackIntegerParity)
+                Add(ip, ISIL.OpCode.Move, FlagRegister("PF"), Imm(1));
+        }
+
+        // AND/OR/XOR leave CF and OF clear and take ZF/SF from the result, exactly like a TEST.
+        private void AddLogicalFlags(ulong ip, ISIL.IOperand result)
+        {
+            var scratch = new ISIL.Register(null, "TEMP");
+            Add(ip, ISIL.OpCode.CheckEqual, FlagRegister("ZF"), result, Imm(0));
+            Add(ip, ISIL.OpCode.CheckLess, FlagRegister("SF"), result, Imm(0));
+            Add(ip, ISIL.OpCode.Move, FlagRegister("CF"), Imm(0));
+            Add(ip, ISIL.OpCode.Move, FlagRegister("OF"), Imm(0));
+            if (trackIntegerParity)
+            {
+                AddIntegerParity(ip, result);
+                return;
+            }
+
+            Add(ip, ISIL.OpCode.And, scratch, result, Imm(1));
+            Add(ip, ISIL.OpCode.CheckEqual, FlagRegister("PF"), scratch, Imm(0));
+        }
+
+        // ZF/SF/OF for `left + right`. CF is the unsigned carry out, which IL2CPP never consumes
+        // (there are no adc/sbb chains in managed code), so it is modelled as clear.
+        private void AddAdditionFlags(ulong ip, ISIL.IOperand left, ISIL.IOperand right, ISIL.IOperand result)
+        {
+            Add(ip, ISIL.OpCode.CheckEqual, FlagRegister("ZF"), result, Imm(0));
+            Add(ip, ISIL.OpCode.CheckLess, FlagRegister("SF"), result, Imm(0));
+            Add(ip, ISIL.OpCode.Move, FlagRegister("CF"), Imm(0));
+            AddAdditionOverflowFlag(ip, left, right, result);
+            if (trackIntegerParity)
+                AddIntegerParity(ip, result);
+        }
+
+        // OF for `left + right`: both operands had the same sign and the result has the other one.
+        private void AddAdditionOverflowFlag(ulong ip, ISIL.IOperand left, ISIL.IOperand right, ISIL.IOperand result)
+        {
+            var operands = new ISIL.Register(null, "TEMP");
+            var flipped = new ISIL.Register(null, "TEMP2");
+            var overflow = new ISIL.Register(null, "TEMP3");
+            Add(ip, ISIL.OpCode.Xor, operands, left, right);
+            Add(ip, ISIL.OpCode.Not, operands, operands); // ~(left ^ right) is set where the signs agree
+            Add(ip, ISIL.OpCode.Xor, flipped, left, result);
+            Add(ip, ISIL.OpCode.And, overflow, operands, flipped);
+            Add(ip, ISIL.OpCode.CheckLess, FlagRegister("OF"), overflow, Imm(0));
+        }
+
+        // OF for `left - right`: the operands disagreed and the result disagrees with the left one.
+        private void AddSubtractionOverflowFlag(ulong ip, ISIL.IOperand left, ISIL.IOperand right, ISIL.IOperand result)
+        {
+            var operands = new ISIL.Register(null, "TEMP");
+            var flipped = new ISIL.Register(null, "TEMP2");
+            var overflow = new ISIL.Register(null, "TEMP3");
+            Add(ip, ISIL.OpCode.Xor, operands, left, right);
+            Add(ip, ISIL.OpCode.Xor, flipped, left, result);
+            Add(ip, ISIL.OpCode.And, overflow, operands, flipped);
+            Add(ip, ISIL.OpCode.CheckLess, FlagRegister("OF"), overflow, Imm(0));
         }
 
         private void AddIntegerParity(ulong ip, ISIL.IOperand value)

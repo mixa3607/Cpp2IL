@@ -136,9 +136,9 @@ public static class FlagConditionRecovery
                     relop = inverted ? OpCode.CheckEqual : OpCode.CheckNotEqual;
                 }
             }
-            else if (!isFloat && op1 is Immediate { Value: -1 })
+            else if (!isFloat && IsAllOnesConstant(op1!))
             {
-                // A sign-extended all-ones constant is the unsigned maximum.
+                // A sign-extended all-ones constant is the unsigned maximum, at either width.
                 if (includesZero)
                 {
                     op0 = op1;
@@ -349,4 +349,9 @@ public static class FlagConditionRecovery
     private static LocalVariable? AsLocal(IOperand operand) => operand as LocalVariable;
 
     private static bool IsZeroConstant(IOperand operand) => operand is Immediate { Value: 0 };
+
+    // Iced reports a 32-bit immediate zero-extended, so `-1` reaches the lifter as 4294967295.
+    // Both spellings are the all-ones bit pattern for their width.
+    private static bool IsAllOnesConstant(IOperand operand) =>
+        operand is Immediate { Value: -1 or 4294967295 };
 }

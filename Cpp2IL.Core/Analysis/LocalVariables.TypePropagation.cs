@@ -136,6 +136,8 @@ public static partial class LocalVariables
         var instructions = method.ControlFlowGraph!.Instructions;
         var definitions = new HashSet<LocalVariable>();
         var shared = new HashSet<LocalVariable>();
+        Dictionary<LocalVariable, Instruction>? defs = null;
+        HashSet<LocalVariable>? escapedLocals = null;
         foreach (var instruction in instructions)
             if (instruction.Destination is LocalVariable local && !definitions.Add(local))
                 shared.Add(local);
@@ -150,7 +152,8 @@ public static partial class LocalVariables
                     changed |= PropagateMove(method, instruction, canRefine);
                     break;
                 case OpCode.Phi when canRefine:
-                    changed |= PropagatePhi(method, instruction);
+                    changed |= PropagatePhi(method, instruction)
+                               || PropagateIntegerStepper(method, instruction, Definitions(), EscapedLocals());
                     break;
                 case OpCode.Newobj when destination != null:
                     changed |= TypeResult(InstantiatedType(instruction.Operands[1]));
@@ -176,7 +179,21 @@ public static partial class LocalVariables
                     or OpCode.ShiftLeft or OpCode.ShiftRight:
                     changed |= PropagateIntegerResult(instruction, method) || PropagateBooleanResult(instruction, method);
                     break;
+                case OpCode.CheckLess or OpCode.CheckLessOrEqual or OpCode.CheckGreater or OpCode.CheckGreaterOrEqual:
+                    changed |= PropagateComparisonOperands(method, instruction, ordered: true, Definitions(), EscapedLocals());
+                    break;
+                case OpCode.CheckEqual or OpCode.CheckNotEqual:
+                    changed |= PropagateComparisonOperands(method, instruction, ordered: false, Definitions(), EscapedLocals());
+                    break;
             }
+
+            changed |= PropagateArrayIndex(instruction, method);
+
+            Dictionary<LocalVariable, Instruction> Definitions() =>
+                defs ??= MetadataResolver.GetSsaDefinitions(method.ControlFlowGraph!);
+
+            HashSet<LocalVariable> EscapedLocals() =>
+                escapedLocals ??= CollectEscapedLocals(method.ControlFlowGraph!);
 
             bool TypeResult(TypeAnalysisContext? type) => canRefine
                 ? RefineToMoreSpecificClass(method, destination!, type)
@@ -385,6 +402,7 @@ public static partial class LocalVariables
         var hasUntypedLocal = false;
         var allAgree = true;
         var integerConstants = false;
+        var wideIntegerConstants = false;
 
         for (var i = 1; i < phi.Operands.Count; i++)
         {
@@ -392,8 +410,13 @@ public static partial class LocalVariables
             {
                 case Immediate { Value: 0 }:
                     break;
-                case Immediate { Value: >= int.MinValue and <= int.MaxValue }:
+                // Iced reports a 32-bit immediate zero-extended, so a `-1` literal arrives as
+                // 4294967295. Both widths are the same 32-bit integer arm of the join.
+                case Immediate { Value: >= int.MinValue and <= uint.MaxValue }:
                     integerConstants = true;
+                    break;
+                case Immediate:
+                    wideIntegerConstants = true;
                     break;
                 case FloatLiteral or DoubleLiteral:
                     var literalType = phi.Operands[i] is FloatLiteral
@@ -432,8 +455,14 @@ public static partial class LocalVariables
         // A join of integer constants that no arm types is still an integer - the value a ternary picked
         // between two literals. Allowing the default keeps it out of the object-typed local fallback.
         if (agreedType == null)
-            return integerConstants && !hasUntypedLocal
-                && SetTypeIfUnknown(destination, method.AppContext.SystemTypes.SystemInt32Type);
+        {
+            if (hasUntypedLocal || !integerConstants && !wideIntegerConstants)
+                return false;
+
+            return SetTypeIfUnknown(destination, wideIntegerConstants
+                ? method.AppContext.SystemTypes.SystemInt64Type
+                : method.AppContext.SystemTypes.SystemInt32Type);
+        }
 
         if (hasUntypedLocal && (!allAgree || IsRuntimeHandleType(agreedType)
                                || agreedType is ByRefTypeAnalysisContext or PointerTypeAnalysisContext))
@@ -443,6 +472,221 @@ public static partial class LocalVariables
             ? SetTypeIfUnknown(destination, agreedType)
             : RefineToMoreSpecificClass(method, destination, agreedType);
     }
+
+    // A loop counter written as `object i = 0; ... i++` never types on its own: the phi waits for the
+    // increment and the increment waits for the phi. When the whole component is a two-armed join whose
+    // arms are constants or steps by a constant, and none of it is used as anything but a value, the
+    // counter can only be an integer.
+    private static bool PropagateIntegerStepper(MethodAnalysisContext method, Instruction phi,
+        Dictionary<LocalVariable, Instruction> defs, HashSet<LocalVariable> escapedLocals)
+    {
+        // A loop-carried counter is a two-armed join (entry value and the back edge). A wider phi is
+        // the merge of many paths, where the register may well have held several different things.
+        if (phi.OpCode != OpCode.Phi || phi.Operands.Count != 3
+            || phi.Operands[0] is not LocalVariable { Type: null } destination
+            || IsVectorLocal(destination))
+            return false;
+
+        var component = new HashSet<LocalVariable>();
+        var pending = new Stack<LocalVariable>();
+        var wide = false;
+        var sawConstant = false;
+        pending.Push(destination);
+
+        while (pending.TryPop(out var local))
+        {
+            if (!component.Add(local))
+                continue;
+            if (IsVectorLocal(local) || escapedLocals.Contains(local) || !defs.TryGetValue(local, out var definition))
+                return false;
+
+            switch (definition)
+            {
+                case { OpCode: OpCode.Phi } when definition.Operands.Count > 1:
+                    for (var i = 1; i < definition.Operands.Count; i++)
+                        if (!TryVisitStep(definition.Operands[i], pending, ref sawConstant, ref wide))
+                            return false;
+                    break;
+
+                // Every step is by a constant. Adding two unknown values could just as well be
+                // pointer arithmetic, which must not become managed integer arithmetic.
+                case { OpCode: OpCode.Add or OpCode.Subtract, Operands: [_, var left, var right] }
+                    when left is Immediate || right is Immediate:
+                    if (!TryVisitStep(left, pending, ref sawConstant, ref wide)
+                        || !TryVisitStep(right, pending, ref sawConstant, ref wide))
+                        return false;
+                    break;
+
+                default:
+                    return false;
+            }
+        }
+
+        if (!sawConstant)
+            return false;
+
+        var type = wide
+            ? method.AppContext.SystemTypes.SystemInt64Type
+            : method.AppContext.SystemTypes.SystemInt32Type;
+
+        // Only the join itself is typed; the arms reach it through the normal copy and arithmetic rules.
+        return SetTypeIfUnknown(destination, type);
+    }
+
+    // One arm of a stepper: a constant, or another local whose own definition has to be a step too.
+    private static bool TryVisitStep(IOperand operand, Stack<LocalVariable> pending, ref bool sawConstant, ref bool wide)
+    {
+        switch (operand)
+        {
+            case Immediate { Value: >= int.MinValue and <= uint.MaxValue }:
+                sawConstant = true;
+                return true;
+            case Immediate:
+                sawConstant = true;
+                wide = true;
+                return true;
+            case LocalVariable { Type: null } local when !IsVectorLocal(local):
+                pending.Push(local);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // An ordered comparison has no meaning for a reference, so an integer sibling proves the untyped
+    // operand is the other integer side. `==`/`!=` also test against zero for a null reference, so
+    // there only a typed integer or a non-zero constant is evidence.
+    private static bool PropagateComparisonOperands(MethodAnalysisContext method, Instruction instruction, bool ordered,
+        Dictionary<LocalVariable, Instruction> defs, HashSet<LocalVariable> escapedLocals)
+    {
+        if (instruction.Operands is not [_, var left, var right])
+            return false;
+
+        var changed = TypeOperandFromComparison(left, right, ordered, method, defs, escapedLocals);
+        return TypeOperandFromComparison(right, left, ordered, method, defs, escapedLocals) | changed;
+    }
+
+    private static bool TypeOperandFromComparison(IOperand candidate, IOperand sibling, bool ordered,
+        MethodAnalysisContext method, Dictionary<LocalVariable, Instruction> defs, HashSet<LocalVariable> escapedLocals)
+    {
+        if (candidate is not LocalVariable { Type: null } local || IsVectorLocal(local)
+            || escapedLocals.Contains(local) || IsAddressDerived(local, defs))
+            return false;
+
+        if (IntegerResultType(sibling, method) is { } integerType)
+            return SetTypeIfUnknown(local, integerType);
+
+        if (sibling is not Immediate immediate || !ordered && immediate.Value is 0 or < int.MinValue or > uint.MaxValue)
+            return false;
+
+        return SetTypeIfUnknown(local, immediate.Value is >= int.MinValue and <= uint.MaxValue
+            ? method.AppContext.SystemTypes.SystemInt32Type
+            : method.AppContext.SystemTypes.SystemInt64Type);
+    }
+
+    // A local that only exists as an address (`array + 48`, `base + index * 8`) is a pointer even while
+    // its type is unknown; typing it as an integer would turn its arithmetic into managed arithmetic.
+    private static bool IsAddressDerived(LocalVariable local, Dictionary<LocalVariable, Instruction> defs)
+    {
+        var visited = new HashSet<LocalVariable>();
+        var pending = new Stack<LocalVariable>();
+        pending.Push(local);
+
+        while (pending.TryPop(out var current) && visited.Add(current))
+        {
+            if (!defs.TryGetValue(current, out var definition))
+                continue;
+
+            switch (definition)
+            {
+                case { OpCode: OpCode.Phi }:
+                    foreach (var input in definition.Operands.Skip(1))
+                        if (input is LocalVariable incoming)
+                            pending.Push(incoming);
+                    break;
+
+                case { OpCode: OpCode.Move, Operands: [_, var source] }:
+                    if (source is LocalVariable moved)
+                        pending.Push(moved);
+                    break;
+
+                case { OpCode: OpCode.Add or OpCode.Subtract or OpCode.And or OpCode.Or, Operands: [_, var operand, ..] }:
+                    if (IsAddressTyped(operand))
+                        return true;
+                    break;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsAddressTyped(IOperand operand) => operand switch
+    {
+        AddressOf => true,
+        LocalVariable { Type: { } type } => !type.IsValueType || type is ByRefTypeAnalysisContext or PointerTypeAnalysisContext,
+        _ => false,
+    };
+
+    // Locals whose storage is also used as an address, a storage location or a call argument. Those
+    // slots hold pointers and references as well as the integers this pass can prove, so a type
+    // inferred from integer arithmetic alone must not be pinned onto them.
+    private static HashSet<LocalVariable> CollectEscapedLocals(Cpp2IL.Core.Graphs.ISILControlFlowGraph cfg)
+    {
+        var escaped = new HashSet<LocalVariable>();
+        foreach (var instruction in cfg.Instructions)
+        {
+            // Every argument slot crosses a boundary this pass cannot see through.
+            if (instruction.IsCall)
+                foreach (var operand in instruction.Operands.Skip(1))
+                    if (operand is LocalVariable argument)
+                        escaped.Add(argument);
+
+            foreach (var operand in instruction.Operands)
+                switch (operand)
+                {
+                    case MemoryOperand memory:
+                        if (memory.Base is LocalVariable baseLocal)
+                            escaped.Add(baseLocal);
+                        if (memory.Index is LocalVariable indexLocal)
+                            escaped.Add(indexLocal);
+                        break;
+                    case AddressOf { Target: LocalVariable addressed }:
+                        escaped.Add(addressed);
+                        break;
+                    case AddressOf { Target: ArrayAccess elementAddress }:
+                        escaped.Add(elementAddress.Array);
+                        break;
+                    case FieldReference { Local: { } fieldLocal }:
+                        escaped.Add(fieldLocal);
+                        break;
+                    case ArrayAccess access:
+                        escaped.Add(access.Array);
+                        break;
+                    case ArrayLength length:
+                        escaped.Add(length.Array);
+                        break;
+                }
+        }
+
+        return escaped;
+    }
+
+    // An indexed array access multiplies the index by the element stride, so the index is an Int32.
+    private static bool PropagateArrayIndex(Instruction instruction, MethodAnalysisContext method)
+    {
+        var changed = false;
+        foreach (var operand in instruction.Operands)
+            if (operand is MemoryOperand { Scale: > 0, Base: LocalVariable { Type: SzArrayTypeAnalysisContext }, Index: LocalVariable { Type: null } index }
+                && !IsVectorLocal(index))
+                changed |= SetTypeIfUnknown(index, method.AppContext.SystemTypes.SystemInt32Type);
+
+        return changed;
+    }
+
+    private static bool IsVectorLocal(IOperand? operand) => operand is LocalVariable local
+        && (local.Register.Name.StartsWith("xmm", System.StringComparison.Ordinal)
+            || local.Register.Name.StartsWith("ymm", System.StringComparison.Ordinal)
+            || local.Register.Name.StartsWith("zmm", System.StringComparison.Ordinal));
 
     private static bool AreEquivalentTypes(TypeAnalysisContext a, TypeAnalysisContext b)
     {

@@ -61,14 +61,23 @@ public class X86IsilTests
         Add(8, OpCode.CheckEqual, ZF, TEMP1, 0);
         Add(9, OpCode.And, TEMP5, TEMP2, 1);
         Add(10, OpCode.CheckEqual, PF, TEMP5, 0);
-        Add(11, OpCode.ConditionalJump, 18, ZF);
+        Add(11, OpCode.ConditionalJump, 26, ZF);
         Add(12, OpCode.Move, rdx, rcx);
+        // `xor r9, r9` / `xor r8, r8` publish their EFLAGS result, which is what a later branch reads.
         Add(13, OpCode.Move, r9, 0);
-        Add(14, OpCode.Move, rcx, rax);
-        Add(15, OpCode.Move, r8, 0);
-        Add(16, OpCode.CallVoid, (ulong)0x180267A70, rcx, rdx, r8, r9);
-        Add(17, OpCode.Return);
-        Add(18, OpCode.Return);
+        Add(14, OpCode.Move, ZF, 1);
+        Add(15, OpCode.Move, SF, 0);
+        Add(16, OpCode.Move, CF, 0);
+        Add(17, OpCode.Move, OF, 0);
+        Add(18, OpCode.Move, rcx, rax);
+        Add(19, OpCode.Move, r8, 0);
+        Add(20, OpCode.Move, ZF, 1);
+        Add(21, OpCode.Move, SF, 0);
+        Add(22, OpCode.Move, CF, 0);
+        Add(23, OpCode.Move, OF, 0);
+        Add(24, OpCode.CallVoid, (ulong)0x180267A70, rcx, rdx, r8, r9);
+        Add(25, OpCode.Return);
+        Add(26, OpCode.Return);
         
         Assert.That(isil.Count == instructions.Count,
             $"expected instruction count to be {instructions.Count}, but got {isil.Count}");
