@@ -596,7 +596,7 @@ public static class LocalVariables
                     break;
                 case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.Negate
                     or OpCode.ShiftLeft or OpCode.ShiftRight:
-                    changed |= PropagateIntegerResult(instruction, method);
+                    changed |= PropagateIntegerResult(instruction, method) || PropagateBooleanResult(instruction, method);
                     break;
             }
 
@@ -675,6 +675,38 @@ public static class LocalVariables
 
         return false;
     }
+
+    // Boolean operand logic stays on System.Boolean, which PropagateIntegerResult deliberately
+    // ignores: `flag & flag2`, `flag | flag2`, `flag ^ flag2` and `!flag` produce a bool in C#, and
+    // the CIL has no separate boolean stack type, so leaving the result untyped would make every
+    // consumer of it look like it takes a System.Object.
+    private static bool PropagateBooleanResult(Instruction instruction, MethodAnalysisContext method)
+    {
+        var boolean = method.AppContext.SystemTypes.SystemBooleanType;
+
+        switch (instruction)
+        {
+            case { OpCode: OpCode.Not, Operands: [LocalVariable { Type: null } negated, var operand] }
+                when IsBooleanValue(operand, boolean):
+                return SetTypeIfUnknown(negated, boolean);
+
+            case { OpCode: OpCode.And or OpCode.Or or OpCode.Xor, Operands: [LocalVariable { Type: null } destination, var left, var right] }:
+                var leftIsBoolean = IsBooleanValue(left, boolean);
+                var rightIsBoolean = IsBooleanValue(right, boolean);
+                return (leftIsBoolean || IsBooleanConstant(left)) && (rightIsBoolean || IsBooleanConstant(right))
+                       && (leftIsBoolean || rightIsBoolean)
+                    ? SetTypeIfUnknown(destination, boolean)
+                    : false;
+
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsBooleanValue(IOperand operand, TypeAnalysisContext boolean) =>
+        operand is LocalVariable { Type: { } type } && (type == boolean || type.FullName == "System.Boolean");
+
+    private static bool IsBooleanConstant(IOperand operand) => operand is Immediate { Value: 0 or 1 };
 
     private static TypeAnalysisContext? IntegerResultType(IOperand operand, MethodAnalysisContext method)
     {

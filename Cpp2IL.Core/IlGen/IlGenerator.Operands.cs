@@ -55,6 +55,12 @@ public static partial class IlGenerator
             case Immediate immediate when expectedType?.FullName is "System.Int64" or "System.UInt64":
                 instructions.Add(CilOpCodes.Ldc_I8, immediate.Value);
                 return null;
+
+            // A 32-bit destination holds the low half of the constant even when the lifter produced it
+            // from a wider register, and ldc.i4 is the only form the verifier accepts there.
+            case Immediate immediate when IntegerShape(expectedType, allowNative: false) is { Width: < 8 }:
+                instructions.Add(CilOpCodes.Ldc_I4, unchecked((int)immediate.Value));
+                return null;
             case Immediate { Value: >= int.MinValue and <= int.MaxValue } immediate:
                 instructions.Add(CilOpCodes.Ldc_I4, (int)immediate.Value);
                 return null;
