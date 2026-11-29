@@ -20,6 +20,7 @@ internal static class NativeHelperRecovery
     private const string Vector3 = "UnityEngine.Vector3";
     private static readonly ConcurrentDictionary<ApplicationAnalysisContext, (MethodAnalysisContext Method, NativeInstruction[] Body)[]> VectorBodies = new();
     private static readonly ConcurrentDictionary<(ApplicationAnalysisContext App, ulong Address), MethodAnalysisContext?> VectorMatches = new();
+    private static readonly ConcurrentDictionary<ApplicationAnalysisContext, TypeAnalysisContext?> VectorTypes = new();
     private static readonly ConcurrentDictionary<(ApplicationAnalysisContext App, ulong Address), bool> ClassInitWrappers = new();
 
     internal static bool IsWin64(ApplicationAnalysisContext app) =>
@@ -194,14 +195,14 @@ internal static class NativeHelperRecovery
 
     internal static void RecoverVectorAngles(MethodAnalysisContext method)
     {
-        if (!IsWin64(method.AppContext))
+        if (!IsWin64(method.AppContext) || ResolveVectorType(method.AppContext) is not { } vectorType)
             return;
 
         foreach (var call in method.ControlFlowGraph!.Instructions)
         {
             if (call is not { OpCode: OpCode.Call, Operands: [Immediate address, _, var left, var right, ..] }
                 || ResolveVectorHelper(method.AppContext, address.UnsignedValue) is not { Name: "Angle" } angle
-                || VectorValue(left) is not { } leftValue || VectorValue(right) is not { } rightValue
+                || !TryVectorValue(vectorType, left, out var leftValue) || !TryVectorValue(vectorType, right, out var rightValue)
                 || !call.TrySelectFloatingCallResult(angle))
                 continue;
 
@@ -209,11 +210,49 @@ internal static class NativeHelperRecovery
         }
     }
 
-    private static IOperand? VectorValue(IOperand operand) => operand switch
+    private static TypeAnalysisContext? ResolveVectorType(ApplicationAnalysisContext app) =>
+        VectorTypes.GetOrAdd(app, application =>
+            application.LibCpp2IlContext.ReflectionCache.GetTypeByFullName(Vector3) is { } definition
+                ? application.ResolveContextForType(definition)
+                : null);
+
+    private static bool TryVectorValue(TypeAnalysisContext vectorType, IOperand operand, out IOperand value)
     {
-        AddressOf { Target: LocalVariable { Type.FullName: Vector3 } addressed } => addressed,
-        LocalVariable { Type.FullName: Vector3 } value => value,
-        LocalVariable { Type: ByRefTypeAnalysisContext { ElementType.FullName: Vector3 } } pointer => new MemoryOperand(pointer),
-        _ => null,
-    };
+        switch (operand)
+        {
+            case AddressOf { Target: LocalVariable addressed }:
+                // Both parameters are by value, but a struct that does not fit an argument register
+                // is passed by pointer. The callee reads all twelve bytes, so the referent is a
+                // Vector3 even when inference typed the slot from an unrelated earlier write.
+                if (!IsSameVector(addressed.Type) && !TakeOverLocal(addressed))
+                {
+                    value = null!;
+                    return false;
+                }
+
+                value = addressed;
+                return true;
+            case LocalVariable local when IsSameVector(local.Type) || TakeOverLocal(local):
+                value = local;
+                return true;
+            case LocalVariable { Type: ByRefTypeAnalysisContext { ElementType.FullName: Vector3 } } pointer:
+                value = new MemoryOperand(pointer);
+                return true;
+            default:
+                value = null!;
+                return false;
+        }
+
+        bool IsSameVector(TypeAnalysisContext? type) => type != null && type.FullName == Vector3;
+
+        // Only a slot with no evidence of its own, or one that only ever held a scalar, can be
+        // adopted; a proven different struct would contradict what the callee reads.
+        bool TakeOverLocal(LocalVariable local)
+        {
+            if (local.Type is { } type && (!type.IsValueType || TypeSizes.UnboxedSize(type, 8) > 8))
+                return false;
+            local.Type = vectorType;
+            return true;
+        }
+    }
 }

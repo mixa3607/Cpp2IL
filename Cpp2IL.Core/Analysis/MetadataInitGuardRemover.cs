@@ -638,7 +638,16 @@ public static class MetadataInitGuardRemover
 
                 case OpCode.Call or OpCode.CallVoid:
                     if (instruction.Operands is not [StringLiteral { Value: var name }, ..])
-                        return false;
+                    {
+                        // The compiler batches the initializers of every generic method a body
+                        // uses behind one .data flag. The helpers are internal and stay
+                        // unresolved, but the flag guard plus a metadata handle argument is
+                        // already proof that the region only initializes metadata.
+                        if (metadataFlag == null || !InitializesMetadataHandle(instruction, defs))
+                            return false;
+                        sawMetadataInit = true;
+                        break;
+                    }
 
                     if (name is InitializeRuntimeMetadata or InitializeMethod)
                         sawMetadataInit = true;
@@ -674,6 +683,21 @@ public static class MetadataInitGuardRemover
         }
 
         return true;
+    }
+
+    // A shared metadata initializer receives the runtime handle whose metadata it populates: the
+    // Il2CppClass* of a type or the MethodInfo* of a generic instantiation.
+    private static bool InitializesMetadataHandle(Instruction call, Dictionary<LocalVariable, Instruction> defs)
+    {
+        if (call.Operands[0] is not Immediate)
+            return false;
+
+        var first = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        for (var i = first; i < call.Operands.Count; i++)
+            if (ExactTypeCastRecovery.ChaseMoves(call.Operands[i], defs) is RuntimeClassTypeAnalysisContext or RuntimeMethodInfoAnalysisContext)
+                return true;
+
+        return false;
     }
 
     private static bool IsStackBarrier(Instruction instruction, Dictionary<LocalVariable, Instruction> defs)

@@ -231,6 +231,12 @@ public static partial class MetadataResolver
                 continue;
             }
 
+            // `if (klass->cctor_finished == 0) il2cpp_runtime_class_init(klass)`
+            if (instruction is { Mnemonic: NativeMnemonic.Cmp, Op0Kind: NativeOperandKind.Memory,
+                    MemoryDisplacement64: 0xE0, MemoryIndex: NativeRegister.None, Op1Kind: NativeOperandKind.Immediate8, Immediate8: 0 }
+                && loadTypeInfo is { } guarded && instruction.MemoryBase == guarded.Op0Register)
+                continue;
+
             if (instruction.Op0Kind == NativeOperandKind.Memory && instruction.MemoryBase != NativeRegister.RSP
                 && !instruction.IsIPRelativeMemoryOperand)
                 return null;
@@ -470,6 +476,93 @@ public static partial class MetadataResolver
                 && body.Take(5).SequenceEqual(template.Take(5)) && body.Skip(9).SequenceEqual(template.Skip(9)))
                 return resolved;
         return null;
+    }
+
+    // The slot-only virtual invoker reads VirtualInvokeData at a fixed vtable index, which names the
+    // same method the metadata vtable holds at that index.
+    internal static MethodAnalysisContext? ResolveVirtualSlot(TypeAnalysisContext receiver, int slot)
+    {
+        for (TypeAnalysisContext? type = receiver; type != null; type = DispatchBaseType(type))
+        {
+            if (type is GenericParameterTypeAnalysisContext parameter)
+                type = parameter.AppContext.SystemTypes.SystemObjectType;
+
+            if (ResolveVTableSlot(type, slot) is { IsStatic: false } method)
+                return method;
+        }
+
+        return null;
+    }
+
+    // Resolved late: naming a shared generic body's instantiation types its arguments, which must
+    // not pre-empt the static-field-storage typing of the metadata globals those arguments read.
+    internal static bool ResolveEmbeddedMethodInfoCall(MethodAnalysisContext caller, Instruction call)
+    {
+        if (call.Operands[0] is not Immediate target
+            || MatchEmbeddedMethodInfoBody(caller, call, target.UnsignedValue) is not { } method)
+            return false;
+
+        var definitions = GetSsaDefinitions(caller.ControlFlowGraph!);
+        if (!CompatibleCall(call, method, ManagedCallArguments(call, method), definitions)
+            || !call.TrySelectFloatingCallResult(method))
+            return false;
+
+        call.SetOperand(0, method);
+        method.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(call, method);
+        return true;
+    }
+
+    // Outlining can also specialize a shared generic body: the copy embeds the instantiation's
+    // MethodInfo as a fixed global load instead of reading it from the caller's MethodInfo slot.
+    // That global names the exact method the specialization implements, so the body only has to
+    // be shown to use it as a method handle.
+    private static MethodAnalysisContext? MatchEmbeddedMethodInfoBody(MethodAnalysisContext caller, Instruction call, ulong address)
+    {
+        var app = caller.AppContext;
+        if (!NativeHelperRecovery.IsWin64(app) || app.IdaHints?.Functions.TryGetValue(address, out var end) != true
+            || end <= address || end - address > 0x200)
+            return null;
+
+        var body = NativeHelperRecovery.ReadInstructions(app, address, (int)(end - address)).ToArray();
+        if (body.Length < 6 || body.Any(i => i.Mnemonic is NativeMnemonic.INVALID))
+            return null;
+
+        MethodAnalysisContext? embedded = null;
+        var handleRegister = NativeRegister.None;
+        foreach (var instruction in body)
+        {
+            if (instruction is not { Mnemonic: NativeMnemonic.Mov, Op0Kind: NativeOperandKind.Register,
+                    Op1Kind: NativeOperandKind.Memory, IsIPRelativeMemoryOperand: true, MemoryIndex: NativeRegister.None })
+                continue;
+            if (app.LibCpp2IlContext.GetMethodGlobalByAddress(instruction.IPRelativeMemoryAddress) is not { } usage
+                || app.ResolveContextForMethod(usage) is not { } method)
+                continue;
+
+            // One method handle identifies the body; a second, different one makes it ambiguous.
+            if (embedded != null && !IsSameMethod(embedded, method))
+                return null;
+
+            embedded = method;
+            handleRegister = instruction.Op0Register;
+        }
+
+        // Only a fully instantiated signature can be named. An open definition would have to be
+        // inferred from the call site, which is what the other clone matchers do instead.
+        if (embedded is not ConcreteGenericMethodAnalysisContext { IsPartialInstantiation: false } concrete
+            || concrete.TypeGenericParameters.Any(t => t.HasAnyGenericParameters())
+            || concrete.MethodGenericParameters.Any(t => t.HasAnyGenericParameters()))
+            return null;
+
+        // The specialization must actually consume the handle: read a member of the MethodInfo
+        // (its rgctx or its method pointer) or dispatch through it.
+        var used = body.Any(i => i.MemoryBase == handleRegister && i.MemoryDisplacement64 > 0
+                                 && i.MemoryIndex == NativeRegister.None
+                             || i.Mnemonic is NativeMnemonic.Call or NativeMnemonic.Jmp && i.Op0Kind == NativeOperandKind.Register
+                                 && i.Op0Register == handleRegister);
+        if (!used || app.InstructionSet.CallingConventionResolver?.HasRawArgumentLayout(call, app) != true)
+            return null;
+
+        return embedded;
     }
 
     // MSVC may move the spill of a nonvolatile register into or out of a branch

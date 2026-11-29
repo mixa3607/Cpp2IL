@@ -24,6 +24,7 @@ public static class InvokerRecovery
     {
         None,
         VirtInvoker,
+        VirtSlotInvoker,
         HiddenBufferVirtInvoker,
         InterfaceInvoker,
         SzArrayRefSet,
@@ -33,7 +34,35 @@ public static class InvokerRecovery
 
     private static readonly ConcurrentDictionary<ApplicationAnalysisContext, ConcurrentDictionary<ulong, WrapperKind>> Cache = new();
 
-    public static bool Run(MethodAnalysisContext method)
+    public static bool Run(MethodAnalysisContext method) =>
+        Run(method, MetadataResolver.GetSsaDefinitions(method.ControlFlowGraph!), late: false);
+
+    /// <summary>
+    /// Second pass once the type fixpoint has finished. A wrapper's receiver, interface or array
+    /// type is often only known by then, and SSA is gone, so only locals with a single remaining
+    /// definition are trusted to still name a value.
+    /// </summary>
+    internal static bool RunAfterTypesSettled(MethodAnalysisContext method) =>
+        Run(method, SingleDefinitions(method.ControlFlowGraph!), late: true);
+
+    private static Dictionary<LocalVariable, Instruction> SingleDefinitions(ISILControlFlowGraph cfg)
+    {
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        var ambiguous = new HashSet<LocalVariable>();
+        foreach (var instruction in cfg.Instructions)
+        {
+            if (instruction.Destination is not LocalVariable destination)
+                continue;
+            if (!definitions.TryAdd(destination, instruction))
+                ambiguous.Add(destination);
+        }
+
+        foreach (var local in ambiguous)
+            definitions.Remove(local);
+        return definitions;
+    }
+
+    private static bool Run(MethodAnalysisContext method, Dictionary<LocalVariable, Instruction> defs, bool late)
     {
         var app = method.AppContext;
         if (app.Binary is not PE || app.Binary.PointerSizeBytes != 8 || app.InstructionSet is not X86InstructionSet)
@@ -44,7 +73,6 @@ public static class InvokerRecovery
             return false;
 
         var cfg = method.ControlFlowGraph!;
-        var defs = MetadataResolver.GetSsaDefinitions(cfg);
 
         var changed = false;
 
@@ -55,6 +83,12 @@ public static class InvokerRecovery
 
             if (!callingConventions.HasRawArgumentLayout(instruction, app))
                 continue;
+
+            if (late && MetadataResolver.ResolveEmbeddedMethodInfoCall(method, instruction))
+            {
+                changed = true;
+                continue;
+            }
 
             var kind = Classify(app, target.UnsignedValue);
             if (kind == WrapperKind.None)
@@ -67,6 +101,9 @@ public static class InvokerRecovery
                     var hiddenBuffer = kind == WrapperKind.HiddenBufferVirtInvoker;
                     changed |= TryRecoverVirtInvoker(instruction, defs, callingConventions, hiddenBuffer)
                         || TryRecoverTailPhiInvoker(method, cfg, instruction, defs, callingConventions, hiddenBuffer);
+                    break;
+                case WrapperKind.VirtSlotInvoker:
+                    changed |= TryRecoverVirtSlotInvoker(instruction, defs, callingConventions);
                     break;
                 case WrapperKind.InterfaceInvoker:
                     changed |= TryRecoverInterfaceInvoker(instruction, defs, callingConventions);
@@ -188,8 +225,8 @@ public static class InvokerRecovery
     {
         var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
         if (call.Operands[argBase] is not LocalVariable array
-            || MetadataResolver.ChaseCopies(defs, array) is not LocalVariable source
-            || ResolveArrayType(array, source, defs) is not { ElementType.IsValueType: false } arrayType)
+            || (MetadataResolver.ChaseCopies(defs, array) as LocalVariable ?? array) is not { } source
+            || ResolveArrayType(array, source, call.Operands[argBase + 2], defs) is not { ElementType.IsValueType: false } arrayType)
             return false;
 
         array.Type = arrayType;
@@ -206,12 +243,21 @@ public static class InvokerRecovery
         return true;
     }
 
-    private static SzArrayTypeAnalysisContext? ResolveArrayType(LocalVariable array, LocalVariable source, Dictionary<LocalVariable, Instruction> defs)
+    private static SzArrayTypeAnalysisContext? ResolveArrayType(LocalVariable array, LocalVariable source, IOperand value,
+        Dictionary<LocalVariable, Instruction> defs)
     {
         if (source.Type is SzArrayTypeAnalysisContext sourceType)
             return sourceType;
         if (array.Type is SzArrayTypeAnalysisContext arrayType)
             return arrayType;
+
+        // The stored element is often a value read out of the very same array, and that read
+        // already names the array's type.
+        if (MetadataResolver.ChaseCopies(defs, value) is LocalVariable element
+            && defs.TryGetValue(element, out var load)
+            && load is { OpCode: OpCode.Move, Operands: [_, ISIL.MemoryOperand { Base: LocalVariable { Type: SzArrayTypeAnalysisContext readArray },
+                Addend: 0x20, Scale: 8 }] })
+            return readArray;
 
         // ArrayRecovery lifts allocations after SSA is gone. Read the allocator's known klass
         // now when local type inference has only inferred System.Object or nothing yet.
@@ -229,13 +275,32 @@ public static class InvokerRecovery
         };
     }
 
+    // The slot-only virtual invoker indexes the receiver's vtable directly, so the slot names the
+    // method without a MethodInfo argument.
+    private static bool TryRecoverVirtSlotInvoker(Instruction call, Dictionary<LocalVariable, Instruction> defs,
+        BaseCallingConventionResolver cc)
+    {
+        var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (call.Operands.Count <= argBase + 1
+            || ResolveArgument(defs, call.Operands[argBase]) is not Immediate { Value: >= 0 and <= ushort.MaxValue } slot
+            || MetadataResolver.ChaseCopies(defs, call.Operands[argBase + 1]) is not LocalVariable { Type: { } receiverType })
+            return false;
+
+        // VoidActionInvoker0 is only emitted for a parameterless void virtual method.
+        var resolved = MetadataResolver.ResolveVirtualSlot(receiverType, (int)slot.Value);
+        if (resolved is not { IsStatic: false, IsVoid: true, Parameters.Count: 0 })
+            return false;
+
+        return RewriteWrapper(call, resolved, cc, prefixSlots: 1, isVirtual: true);
+    }
+
     private static bool TryRecoverListMethod(Instruction call, Dictionary<LocalVariable, Instruction> defs, BaseCallingConventionResolver cc, string name)
     {
         var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
         if (call.Operands[argBase] is not LocalVariable receiver
             || (receiver.Type ?? (MetadataResolver.ChaseCopies(defs, receiver) as LocalVariable)?.Type)
                 is not GenericInstanceTypeAnalysisContext { GenericType.FullName: "System.Collections.Generic.List`1" } listType
-            || listType.GenericArguments is not [{ IsValueType: false }])
+            || listType.GenericArguments is not [_])
             return false;
 
         var matches = listType.GenericType.Methods.Where(m => m.Name == name && m.Parameters.Count == 1).ToList();
@@ -273,10 +338,46 @@ public static class InvokerRecovery
         if (operand is LocalVariable { Type: RuntimeMethodInfoAnalysisContext or RuntimeClassTypeAnalysisContext })
             return operand;
 
-        var source = MetadataResolver.ChaseCopies(defs, operand);
-        return source is LocalVariable local && defs.TryGetValue(local, out var definition)
-            && definition is { OpCode: OpCode.Move, Operands: [_, Immediate or TypeAnalysisContext] }
-            ? definition.Operands[1] : source;
+        return ReachingValue(defs, operand, []) ?? MetadataResolver.ChaseCopies(defs, operand);
+    }
+
+    // A register the lifter re-uses for the wrapper's prefix can reach the call as an SSA phi.
+    // When every incoming arm names the same value, that value is what the call receives.
+    private static IOperand? ReachingValue(Dictionary<LocalVariable, Instruction> defs, IOperand operand,
+        HashSet<LocalVariable> active)
+    {
+        if (MetadataResolver.ChaseCopies(defs, operand) is not LocalVariable local || !defs.TryGetValue(local, out var definition))
+            return operand is LocalVariable or Immediate or TypeAnalysisContext ? operand : null;
+
+        if (!active.Add(local))
+            return null;
+
+        IOperand? resolved = definition switch
+        {
+            { OpCode: OpCode.Move, Operands: [_, Immediate or TypeAnalysisContext] } => definition.Operands[1],
+            { OpCode: OpCode.Phi, Operands: [_, ..] } => AgreedPhiInput(defs, definition, active),
+            _ => null,
+        };
+
+        active.Remove(local);
+        return resolved;
+    }
+
+    private static IOperand? AgreedPhiInput(Dictionary<LocalVariable, Instruction> defs, Instruction phi,
+        HashSet<LocalVariable> active)
+    {
+        IOperand? agreed = null;
+        for (var i = 1; i < phi.Operands.Count; i++)
+        {
+            if (ReachingValue(defs, phi.Operands[i], active) is not { } input)
+                return null;
+            if (agreed == null)
+                agreed = input;
+            else if (!agreed.Equals(input))
+                return null;
+        }
+
+        return agreed;
     }
 
     private static WrapperKind Classify(ApplicationAnalysisContext app, ulong va)
@@ -385,6 +486,9 @@ public static class InvokerRecovery
         if (hasInterfaceOffsets && hasInterfaceCount && hasShift4 && hasVtableAdd && hasInterfaceDispatch)
             return WrapperKind.InterfaceInvoker;
 
+        if (IsVirtSlotInvoker(insns))
+            return WrapperKind.VirtSlotInvoker;
+
         if (IsSzArrayRefSet(insns))
             return WrapperKind.SzArrayRefSet;
 
@@ -412,6 +516,15 @@ public static class InvokerRecovery
 
         return WrapperKind.None;
     }
+
+    // VirtActionInvoker0::Invoke(uint16_t slot, Il2CppObject* obj) indexes
+    // obj->klass->vtable[slot] without any MethodInfo argument.
+    private static bool IsVirtSlotInvoker(InstructionList instructions) =>
+        instructions.Count <= 12
+        && instructions.Count(i => i.Mnemonic == Mnemonic.Jmp && i.Op0Kind == OpKind.Register) == 1
+        && instructions.Count(i => i is { Mnemonic: Mnemonic.Mov, Op1Kind: OpKind.Memory, MemoryIndexScale: 8,
+            MemoryDisplacement64: 0x138 or 0x140 }) == 2
+        && instructions.Any(i => i is { Mnemonic: Mnemonic.Movzx, Op1Kind: OpKind.Register, Op1Register: IcedReg.CX });
 
     private static bool IsSzArrayRefSet(InstructionList instructions) =>
         instructions.Any(i => i.Mnemonic == Mnemonic.Cmp && i.MemoryBase == IcedReg.RCX

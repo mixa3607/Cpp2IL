@@ -376,6 +376,9 @@ public static class StackStructRecovery
     public static void Run(MethodAnalysisContext method)
     {
         var cfg = method.ControlFlowGraph!;
+        // The slot-based trampolines were first seen before the type fixpoint knew their receiver,
+        // interface or array type. Revisit them now that those types have settled.
+        InvokerRecovery.RunAfterTypesSettled(method);
         // The indirect-call guard remover runs after the last virtual-call pass, so a merged
         // generic tail call only becomes explicit here.
         MetadataResolver.LowerIndirectTailCalls(method);
@@ -606,16 +609,46 @@ public static class StackStructRecovery
         foreach (var (slot, producer, producerInstruction) in buffers)
         {
             var (offset, size) = addressedSlots[slot];
-            if (addressedSlots.Any(pair => pair.Key != slot && pair.Value.Offset < offset + size
-                                                          && offset < pair.Value.Offset + pair.Value.Size))
-                continue;
+            dominators ??= new DominatorInfo(cfg);
+
+            // A later producer may take the address of an overlapping slot, for example a second
+            // `out` call that reuses the same stack space for another struct. Only reads between
+            // this producer and that one are described by this struct, so such reuse scopes the
+            // recovery instead of vetoing it.
+            var successors = buffers
+                .Where(other => other.Slot != slot
+                    && addressedSlots.TryGetValue(other.Slot, out var range)
+                    && range.Offset < offset + size && offset < range.Offset + range.Size
+                    && (other.Block == producer
+                        ? IsBetween(cfg, dominators, producerInstruction, other.Instruction)
+                        : Precedes(dominators, producer, other.Block)))
+                .Select(other => (other.Block, other.Instruction))
+                .ToList();
 
             foreach (var block in cfg.Blocks)
             {
-                if (producer != block && !(dominators ??= new DominatorInfo(cfg)).Dominates(producer, block))
+                if (producer != block && !dominators.Dominates(producer, block))
                     continue;
-                for (var i = block == producer ? block.Instructions.IndexOf(producerInstruction) + 1 : 0;
-                     i < block.Instructions.Count; i++)
+
+                var start = block == producer ? block.Instructions.IndexOf(producerInstruction) + 1 : 0;
+                var limit = block.Instructions.Count;
+                var replaced = false;
+                foreach (var (successorBlock, successorInstruction) in successors)
+                {
+                    if (successorBlock == block)
+                    {
+                        var index = block.Instructions.IndexOf(successorInstruction);
+                        if (index >= start && index < limit)
+                            limit = index;
+                    }
+                    else if (dominators.Dominates(successorBlock, block))
+                        replaced = true;
+                }
+
+                if (replaced)
+                    continue;
+
+                for (var i = start; i < limit; i++)
                 {
                     var instruction = block.Instructions[i];
                     for (var j = 0; j < instruction.Operands.Count; j++)
@@ -657,6 +690,21 @@ public static class StackStructRecovery
                 }
             }
         }
+    }
+
+    // Whether `later` runs after `earlier` on some path.
+    private static bool Precedes(DominatorInfo dominators, Block earlier, Block later) =>
+        later != earlier && dominators.Dominates(earlier, later);
+
+    private static bool IsBetween(ISILControlFlowGraph cfg, DominatorInfo dominators, Instruction earlier, Instruction later)
+    {
+        if (ReferenceEquals(earlier, later)
+            || cfg.FindBlockByInstruction(earlier) is not { } first || cfg.FindBlockByInstruction(later) is not { } block)
+            return false;
+
+        return first == block
+            ? block.Instructions.IndexOf(later) > block.Instructions.IndexOf(earlier)
+            : dominators.Dominates(first, block);
     }
 
     internal static long? StackOffsetOf(LocalVariable slot)
