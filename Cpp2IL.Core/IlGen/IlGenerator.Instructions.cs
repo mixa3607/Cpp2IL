@@ -173,6 +173,19 @@ public static partial class IlGenerator
                 }
                 break;
 
+            case OpCode.NumericConvert:
+                if (instruction.Operands is [_, TypeAnalysisContext convertedType, var convertedValue])
+                {
+                    LoadOperand(convertedValue, method, locals, writeLine, convertedType);
+                    if (ConvertedTypeOpCode(convertedType) is { } conversion)
+                        instructions.Add(conversion);
+                }
+                else
+                    instructions.Add(CilOpCodes.Nop);
+
+                StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                break;
+
             case OpCode.Throw:
                 if (instruction.Operands is [TypeAnalysisContext exceptionType]
                     && exceptionType.Methods.FirstOrDefault(m => m.Name == ".ctor" && m.Parameters.Count == 0) is { } exceptionCtor)
@@ -326,12 +339,13 @@ public static partial class IlGenerator
 
                 // Float arithmetic on a promoted integer operand needs an explicit conversion, so both
                 // operands are coerced to the (float) result type. A no-op when they already match.
-                var floatConversion = FloatArithmeticConversion(instruction);
+                var floatType = FloatArithmeticType(instruction);
+                var floatConversion = ConvertedTypeOpCode(floatType);
 
-                LoadOperand(instruction.Operands[1], method, locals, writeLine);
+                LoadOperand(instruction.Operands[1], method, locals, writeLine, floatType);
                 if (floatConversion is { } conv1)
                     instructions.Add(conv1);
-                LoadOperand(instruction.Operands[2], method, locals, writeLine, instruction.ResultTypeHint);
+                LoadOperand(instruction.Operands[2], method, locals, writeLine, floatType ?? instruction.ResultTypeHint);
                 if (floatConversion is { } conv2)
                     instructions.Add(conv2);
 
@@ -459,16 +473,26 @@ public static partial class IlGenerator
         return null;
     }
 
-    private static CilOpCode? FloatArithmeticConversion(Instruction instruction)
+    // The scalar float width an arithmetic instruction computes in. The destination's type decides
+    // it, and so does a scalar SSE result hint when the destination local was never typed. The width
+    // also applies to both operands: an operand read out of a struct slot is its leading scalar
+    // field, and an integer operand is converted to match.
+    private static TypeAnalysisContext? FloatArithmeticType(Instruction instruction)
     {
         if (instruction.OpCode is not (OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo))
             return null;
 
-        return (instruction.Operands[0] as LocalVariable)?.Type?.FullName switch
+        var type = instruction.ResultTypeHint ?? (instruction.Operands[0] as LocalVariable)?.Type;
+        return type?.FullName is "System.Single" or "System.Double" ? type : null;
+    }
+
+    private static CilOpCode? ConvertedTypeOpCode(TypeAnalysisContext? type) =>
+        type?.FullName switch
         {
             "System.Single" => CilOpCodes.Conv_R4,
             "System.Double" => CilOpCodes.Conv_R8,
+            "System.Int32" => CilOpCodes.Conv_I4,
+            "System.Int64" => CilOpCodes.Conv_I8,
             _ => null,
         };
-    }
 }

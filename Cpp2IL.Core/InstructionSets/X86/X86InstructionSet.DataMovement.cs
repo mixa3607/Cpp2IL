@@ -1,3 +1,4 @@
+using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
 using Iced.Intel;
 
@@ -18,17 +19,23 @@ public partial class X86InstructionSet
                 case Mnemonic.Movsxd: // same
                 case Mnemonic.Movd: // Mov but specifically dword
                 case Mnemonic.Movq: // Mov but specifically qword
-                case Mnemonic.Cvtdq2ps: // Technically a convert double to single, but for analysis purposes we can just treat it as a move
-                case Mnemonic.Cvtps2pd: // same, but float to double
-                case Mnemonic.Cvtss2sd: // scalar float to double
-                case Mnemonic.Cvtdq2pd: // int to double
-                case Mnemonic.Cvtsi2ss: // int to scalar float
-                case Mnemonic.Cvtsi2sd: // int to scalar double
-                case Mnemonic.Cvtpd2ps: // double to float
-                case Mnemonic.Cvtsd2ss: // scalar double to float
-                case Mnemonic.Cvttss2si: // scalar float to int
-                case Mnemonic.Cvttsd2si: // same, but double to integer
                     Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                    break;
+                case Mnemonic.Cvtdq2ps: // packed integer to packed single
+                case Mnemonic.Cvtps2pd: // packed single to packed double
+                case Mnemonic.Cvtss2sd: // scalar single to double
+                case Mnemonic.Cvtdq2pd: // packed integer to packed double
+                case Mnemonic.Cvtsi2ss: // integer to scalar single
+                case Mnemonic.Cvtsi2sd: // integer to scalar double
+                case Mnemonic.Cvtpd2ps: // packed double to packed single
+                case Mnemonic.Cvtsd2ss: // scalar double to single
+                case Mnemonic.Cvttss2si: // scalar single to integer
+                case Mnemonic.Cvttsd2si: // same, but double to integer
+                    // A conversion changes the representation of the value, so it must not be lifted
+                    // as a copy: keeping it distinct stops type propagation from treating the source
+                    // and the destination as one value, and keeps the conv.* in the generated IL.
+                    if (!TryLiftNumericConvert(instruction))
+                        Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
                     break;
                 case Mnemonic.Movaps:
                 case Mnemonic.Movups:
@@ -163,6 +170,31 @@ public partial class X86InstructionSet
                     return false;
             }
 
+            return true;
+        }
+
+        // The type each cvt* mnemonic produces. A conversion's result type is a property of the
+        // instruction alone, so it is recorded as the operand's type rather than inferred.
+        private bool TryLiftNumericConvert(Instruction instruction)
+        {
+            if (context?.AppContext.SystemTypes is not { } types)
+                return false;
+
+            TypeAnalysisContext? target = instruction.Mnemonic switch
+            {
+                Mnemonic.Cvtsi2ss or Mnemonic.Cvtsd2ss or Mnemonic.Cvtdq2ps or Mnemonic.Cvtpd2ps => types.SystemSingleType,
+                Mnemonic.Cvtsi2sd or Mnemonic.Cvtss2sd or Mnemonic.Cvtps2pd or Mnemonic.Cvtdq2pd => types.SystemDoubleType,
+                // cvttss2si/cvttsd2si truncate to the width of the destination register.
+                Mnemonic.Cvttss2si or Mnemonic.Cvttsd2si => instruction.Op0Register.GetSize() == 8
+                    ? types.SystemInt64Type
+                    : types.SystemInt32Type,
+                _ => null,
+            };
+
+            if (target == null)
+                return false;
+
+            Add(instruction.IP, ISIL.OpCode.NumericConvert, ConvertOperand(instruction, 0), target, ConvertOperand(instruction, 1));
             return true;
         }
     }

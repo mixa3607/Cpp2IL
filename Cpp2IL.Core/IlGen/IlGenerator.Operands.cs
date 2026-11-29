@@ -90,6 +90,9 @@ public static partial class IlGenerator
                 instructions.Add(CilOpCodes.Ldstr, s.Value);
                 return null;
             case LocalVariable local:
+                if (TryLoadLeadingScalarField(local, expectedType, method, locals) is { } leadingFieldType)
+                    return leadingFieldType;
+
                 LoadLocal(local, method, locals);
                 return local.Type;
             case ArrayLength arrayLength:
@@ -113,6 +116,9 @@ public static partial class IlGenerator
                 instructions.Add(CilOpCodes.Ldelem, elementType.ToTypeSignature().ToTypeDefOrRef());
                 return elementType;
             case FieldReference field:
+                if (TryLoadLeadingScalarField(field, expectedType, method, locals) is { } fieldScalarType)
+                    return fieldScalarType;
+
                 LoadFieldReceiver(field, method, locals);
                 instructions.Add(field.Field.IsStatic ? CilOpCodes.Ldsfld : CilOpCodes.Ldfld, field.Field.ToFieldDescriptor());
                 return field.Field.FieldType;
@@ -232,6 +238,47 @@ public static partial class IlGenerator
 
     private static bool IsSameType(TypeAnalysisContext? candidate, TypeAnalysisContext expected) =>
         candidate != null && candidate.FullName == expected.FullName;
+
+    // Offset 0 of a struct shares its address with its first field, so a scalar read of struct
+    // storage is a read of that field (Vector3.x, Color.r, ...). The native code reads the lane the
+    // scalar arithmetic works on; pushing the whole struct instead would put a value type on the
+    // stack where a primitive is expected.
+    private static TypeAnalysisContext? TryLoadLeadingScalarField(IOperand operand, TypeAnalysisContext? expectedType,
+        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
+    {
+        if (expectedType?.FullName is not ("System.Single" or "System.Double"))
+            return null;
+
+        var structType = operand switch
+        {
+            LocalVariable local => local.Type,
+            FieldReference field => field.Field.FieldType,
+            _ => null,
+        };
+
+        if (structType is not { IsValueType: true } || structType.IsEnumType || structType.Type.IsIl2CppPrimitive()
+            || structType.FullName == expectedType.FullName
+            || MetadataResolver.FindFieldChainForAccess(structType, 0, expectedType) is not { Count: > 0 } chain)
+            return null;
+
+        var instructions = method.CilMethodBody!.Instructions;
+        switch (operand)
+        {
+            case LocalVariable local:
+                LoadLocalAddress(local, method, locals);
+                break;
+            case FieldReference field:
+                LoadFieldReceiver(field, method, locals);
+                instructions.Add(field.Field.IsStatic ? CilOpCodes.Ldsflda : CilOpCodes.Ldflda, field.Field.ToFieldDescriptor());
+                break;
+        }
+
+        for (var i = 0; i < chain.Count - 1; i++)
+            instructions.Add(CilOpCodes.Ldflda, chain[i].ToFieldDescriptor());
+        instructions.Add(CilOpCodes.Ldfld, chain[^1].ToFieldDescriptor());
+
+        return chain[^1].FieldType;
+    }
 
     // Whether a value of this type reaches the stack as a reference. A native int has no definition to
     // report its kind, so it is excluded by name alongside the shapes that are pointers on the stack,

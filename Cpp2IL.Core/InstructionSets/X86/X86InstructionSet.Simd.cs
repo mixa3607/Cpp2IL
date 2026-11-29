@@ -39,23 +39,32 @@ public partial class X86InstructionSet
                 case Mnemonic.Vmulsd:
                     {
                         var isSingle = instruction.Mnemonic is Mnemonic.Mulss or Mnemonic.Vmulss;
+                        ISIL.Instruction multiply;
                         if (instruction.OpCount == 3)
-                            Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, isSingle, context), ConvertScalarFloatOperand(instruction, 2, isSingle, context));
+                            multiply = Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, isSingle, context), ConvertScalarFloatOperand(instruction, 2, isSingle, context));
                         else if (instruction.OpCount == 2)
-                            Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, isSingle, context));
+                            multiply = Add(instruction.IP, ISIL.OpCode.Multiply, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, isSingle, context));
                         else
                             return false;
 
+                        MarkScalarResult(multiply, isSingle);
                         break;
                     }
 
                 case Mnemonic.Divss: // Divide Scalar Single Precision Floating-Point Values. DEST[31:0] = DEST[31:0] / SRC[31:0]
                 case Mnemonic.Divsd:
-                    Add(instruction.IP, ISIL.OpCode.Divide, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic == Mnemonic.Divss, context));
+                    MarkScalarResult(
+                        Add(instruction.IP, ISIL.OpCode.Divide, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0),
+                            ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic == Mnemonic.Divss, context)),
+                        instruction.Mnemonic == Mnemonic.Divss);
                     break;
                 case Mnemonic.Vdivss: // VEX Divide Scalar Single Precision Floating-Point Values. DEST[31:0] = SRC1[31:0] / SRC2[31:0]
                 case Mnemonic.Vdivsd:
-                    Add(instruction.IP, ISIL.OpCode.Divide, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic == Mnemonic.Vdivss, context), ConvertScalarFloatOperand(instruction, 2, instruction.Mnemonic == Mnemonic.Vdivss, context));
+                    MarkScalarResult(
+                        Add(instruction.IP, ISIL.OpCode.Divide, ConvertOperand(instruction, 0),
+                            ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic == Mnemonic.Vdivss, context),
+                            ConvertScalarFloatOperand(instruction, 2, instruction.Mnemonic == Mnemonic.Vdivss, context)),
+                        instruction.Mnemonic == Mnemonic.Vdivss);
                     break;
 
                 case Mnemonic.Addss:
@@ -89,9 +98,9 @@ public partial class X86InstructionSet
                             return false;
 
                         if (isSub)
-                            Add(instruction.IP, ISIL.OpCode.Subtract, dest, src1, src2);
+                            MarkScalarResult(Add(instruction.IP, ISIL.OpCode.Subtract, dest, src1, src2), isSingle);
                         else
-                            Add(instruction.IP, ISIL.OpCode.Add, dest, src1, src2);
+                            MarkScalarResult(Add(instruction.IP, ISIL.OpCode.Add, dest, src1, src2), isSingle);
                         break;
                     }
                 case Mnemonic.Shufps: // Packed Interleave Shuffle of Quadruplets of Single Precision Floating-Point Values
@@ -188,7 +197,7 @@ public partial class X86InstructionSet
                             Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), temp); // enter if dest > src
                         }
 
-                        Add(instruction.IP, ISIL.OpCode.Move, dest, src); // dest = src
+                        MarkScalarResult(Add(instruction.IP, ISIL.OpCode.Move, dest, src), true); // dest = src
                         Add(instruction.IP + 1, ISIL.OpCode.Nop); // exit for IF
                         break;
                     }
@@ -252,6 +261,12 @@ public partial class X86InstructionSet
 
             Add(instruction.IP, operation, dest, dest, source);
         }
+
+        // A scalar SSE arithmetic instruction always produces the scalar form of its width, whatever
+        // its inputs were typed as: an operand is often one lane read out of a struct at offset 0, so
+        // it carries the struct's type rather than Single/Double.
+        private void MarkScalarResult(ISIL.Instruction instruction, bool single)
+            => instruction.ResultTypeHint = FloatingType(context?.AppContext, single);
 
         private static TypeAnalysisContext? FloatingType(ApplicationAnalysisContext? app, bool single)
             => single ? app?.SystemTypes.SystemSingleType : app?.SystemTypes.SystemDoubleType;

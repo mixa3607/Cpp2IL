@@ -157,6 +157,7 @@ public class Instruction : IOperand
             case OpCode.Newobj:
             case OpCode.Box:
             case OpCode.IsInst:
+            case OpCode.NumericConvert:
                 if (newDestination != null)
                     SetOperand(0, newDestination);
                 return IsConstantValue(_operands[0]) ? null : _operands[0];
@@ -201,7 +202,7 @@ public class Instruction : IOperand
                 ? _operands.Skip(2).ToList()
                 : [_operands[1]],
 
-            OpCode.Box or OpCode.IsInst => [_operands[2]],
+            OpCode.Box or OpCode.IsInst or OpCode.NumericConvert => [_operands[2]],
 
             OpCode.Add or OpCode.Subtract or OpCode.Multiply
                 or OpCode.Divide or OpCode.Modulo or OpCode.ShiftLeft or OpCode.ShiftRight

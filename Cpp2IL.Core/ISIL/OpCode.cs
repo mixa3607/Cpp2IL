@@ -135,5 +135,11 @@ public enum OpCode
     /// <summary>
     /// Late IL recovery operation: unbox op 3 as the type in op 2 and store it in op 1.
     /// </summary>
-    Unbox
+    Unbox,
+
+    /// <summary>
+    /// Converts the numeric value at op 3 to the type described by op 2, and moves the result into
+    /// op 1. Unlike <see cref="Move"/> the representation changes, so the two sides are distinct values.
+    /// </summary>
+    NumericConvert
 }
