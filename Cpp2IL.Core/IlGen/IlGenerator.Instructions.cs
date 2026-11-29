@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
@@ -104,13 +105,18 @@ public static partial class IlGenerator
                 }
                 else if (FindConstructorCall(context, instruction) is { Operands: [MethodAnalysisContext constructor, _, ..] } constructorCall)
                 {
+                    // An inlined base constructor is often the only constructor call the allocation
+                    // has, but the allocation itself names the concrete class it creates. Building
+                    // the abstract base does not compile and runs the wrong constructor body, so
+                    // construct the type the allocation names when it declares a constructor.
+                    var constructed = ConcreteConstructor(constructor, instruction.Operands[0]) ?? constructor;
                     // Operands run [ctor, newObject, arguments..., methodInfo], so take only as many as
                     // the constructor declares (i.e. drop methodInfo)
-                    var constructorArgs = constructorCall.Operands.Skip(ConstructorReceiverIndex(constructorCall) + 1).Take(constructor.Parameters.Count).ToList();
+                    var constructorArgs = constructorCall.Operands.Skip(ConstructorReceiverIndex(constructorCall) + 1).Take(constructed.Parameters.Count).ToList();
                     for (var i = 0; i < constructorArgs.Count; i++)
-                        LoadOperand(constructorArgs[i], method, locals, writeLine, constructor.Parameters[i].ParameterType);
+                        LoadOperand(constructorArgs[i], method, locals, writeLine, constructed.Parameters[i].ParameterType);
 
-                    instructions.Add(CilOpCodes.Newobj, constructor.ToMethodDescriptor());
+                    instructions.Add(CilOpCodes.Newobj, constructed.ToMethodDescriptor());
                     StoreToOperand(instruction.Operands[0], method, locals, writeLine);
 
                     constructorCall.OpCode = OpCode.Nop;
@@ -130,6 +136,21 @@ public static partial class IlGenerator
                     // the constructor body was inlined into the field stores that follow. There is
                     // no managed constructor call to fold in, so allocate the same empty instance.
                     EmitUninitializedObject(uninitializedType, module.CorLibTypeFactory, instructions);
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                }
+                else if (instruction.Operands.Count > 1 && AllocatedType(instruction.Operands[1]) is { } allocatedValueType
+                         && IsAllocatableValueType(allocatedValueType))
+                {
+                    // il2cpp_object_new on a value type's class hands back a zeroed box, which is
+                    // default(T): a constructor would only write its fields again.
+                    var value = new CilLocalVariable(allocatedValueType.ToTypeSignature());
+                    body.LocalVariables.Add(value);
+                    instructions.Add(CilOpCodes.Ldloca, value);
+                    instructions.Add(CilOpCodes.Initobj, allocatedValueType.ToTypeSignature().ToTypeDefOrRef());
+                    instructions.Add(CilOpCodes.Ldloc, value);
+                    if (instruction.Operands[0] is not LocalVariable { Type: { } destinationType }
+                        || !IsSameType(destinationType, allocatedValueType))
+                        instructions.Add(CilOpCodes.Box, allocatedValueType.ToTypeSignature().ToTypeDefOrRef());
                     StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 }
                 else
@@ -512,17 +533,63 @@ public static partial class IlGenerator
         var instance = type as GenericInstanceTypeAnalysisContext;
         var definition = instance?.GenericType ?? type;
 
+        // An abstract type or interface has no instance to create; a value type's allocation is a
+        // zeroed slot rather than a constructor call.
+        if ((definition.Attributes & TypeAttributes.Abstract) != 0 || type.IsValueType || type.IsInterface)
+            return null;
+
         if (definition.Methods.FirstOrDefault(m => m is { Name: ".ctor", IsStatic: false, Parameters.Count: 0 }) is not { } ctor)
             return null;
 
         return instance == null ? ctor : new ConcreteGenericMethodAnalysisContext(ctor, instance.GenericArguments, []);
     }
 
-    // A reference type whose instance can exist without a managed constructor.
+    // The allocation names the class il2cpp_object_new was given, while the fused constructor call
+    // may belong to an abstract base whose body the compiler inlined. The destination's type is the
+    // concrete type the source allocated, so its own constructor is the one to emit.
+    private static MethodAnalysisContext? ConcreteConstructor(MethodAnalysisContext constructor, IOperand destination)
+    {
+        var baseType = constructor.DeclaringType;
+        if ((baseType.Attributes & TypeAttributes.Abstract) == 0
+            || destination is not LocalVariable { Type: { } allocated })
+            return null;
+
+        var instance = allocated as GenericInstanceTypeAnalysisContext;
+        var definition = instance?.GenericType ?? allocated;
+        if (definition.IsValueType || definition.IsInterface
+            || (definition.Attributes & TypeAttributes.Abstract) != 0
+            || !MetadataResolver.IsStrictSubtype(definition, baseType))
+            return null;
+
+        var constructors = definition.Methods.Where(m => m is { IsStatic: false, Name: ".ctor" }).ToList();
+        var matching = constructors.Where(m => SameParameterSignature(m, constructor)).ToList();
+        if (matching is [var unique])
+            return instance == null ? unique : new ConcreteGenericMethodAnalysisContext(unique, instance.GenericArguments, []);
+
+        // `new Derived()` whose base constructor computes its own argument: the derived type's
+        // parameterless constructor has to supply what the inlined base body was passed.
+        return constructors is [{ Parameters.Count: 0 } parameterless]
+            ? instance == null ? parameterless : new ConcreteGenericMethodAnalysisContext(parameterless, instance.GenericArguments, [])
+            : null;
+    }
+
+    private static bool SameParameterSignature(MethodAnalysisContext constructor, MethodAnalysisContext other) =>
+        constructor.Parameters.Count == other.Parameters.Count
+        && constructor.Parameters.Zip(other.Parameters)
+            .All(pair => pair.First.ParameterType.FullName == pair.Second.ParameterType.FullName);
+
+    // A reference type whose instance can exist without a managed constructor. An abstract type
+    // stays allocatable here: its class handle still names a real allocation, and keeping an
+    // uninitialized placeholder is better than dropping the value to null.
     private static bool CanAllocateUninitialized(TypeAnalysisContext type) =>
         !type.IsValueType && !type.IsInterface && type.FullName != "System.String"
         && type is not (SzArrayTypeAnalysisContext or GenericParameterTypeAnalysisContext
             or ByRefTypeAnalysisContext or PointerTypeAnalysisContext);
+
+    // A value type whose zeroed instance can be materialised directly. Generic parameters and
+    // runtime handles are not the value type itself.
+    private static bool IsAllocatableValueType(TypeAnalysisContext type) =>
+        type.IsValueType && type is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext or GenericParameterTypeAnalysisContext);
 
     // RuntimeHelpers.GetUninitializedObject is exactly what il2cpp_object_new does for the
     // allocation half of a constructor whose body the compiler inlined into field stores.

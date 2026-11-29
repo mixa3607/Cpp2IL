@@ -186,18 +186,10 @@ public static class InternalCallGuardRemover
             guard.CalculateBlockType();
         }
 
-        // 3. Delete the region.
-        foreach (var block in region)
-        {
-            foreach (var successor in block.Successors)
-                successor.Predecessors.Remove(block);
-            foreach (var predecessor in block.Predecessors)
-                predecessor.Successors.Remove(block);
-
-            block.Successors.Clear();
-            block.Predecessors.Clear();
-            cfg.Blocks.Remove(block);
-        }
+        // 3. Drop the blocks the rewiring left unreachable. A missing-method throw block can be
+        // shared with another resolve block that has not been excised yet (or with a resolve arm
+        // that had to be rewritten in place), so only what no longer has a path from entry goes.
+        cfg.RemoveUnreachableBlocks();
     }
 
     private static void RewriteCacheReads(ISILControlFlowGraph cfg, long cacheAddress, RuntimeMethodInfoAnalysisContext pointer)

@@ -173,14 +173,16 @@ public static partial class LocalVariables
                         changed |= TypeResult(producedType);
                     break;
                 case OpCode.Add or OpCode.Subtract or OpCode.Multiply:
-                    changed |= PropagateArithmetic(instruction, method) || PropagateBinaryIntegerArithmetic(instruction, method);
+                    changed |= PropagateArithmetic(instruction, method) || PropagateBinaryIntegerArithmetic(instruction, method)
+                               || PropagateBooleanMask(instruction, method);
                     break;
                 case OpCode.Divide or OpCode.Modulo:
                     changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
                     break;
                 case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.Negate
                     or OpCode.ShiftLeft or OpCode.ShiftRight:
-                    changed |= PropagateIntegerResult(instruction, method) || PropagateBooleanResult(instruction, method);
+                    changed |= PropagateIntegerResult(instruction, method) || PropagateBooleanResult(instruction, method)
+                               || PropagateBooleanMask(instruction, method);
                     break;
                 case OpCode.CheckLess or OpCode.CheckLessOrEqual or OpCode.CheckGreater or OpCode.CheckGreaterOrEqual:
                     changed |= PropagateComparisonOperands(method, instruction, ordered: true, Definitions(), EscapedLocals());
@@ -278,6 +280,36 @@ public static partial class LocalVariables
         operand is LocalVariable { Type: { } type } && (type == boolean || type.FullName == "System.Boolean");
 
     private static bool IsBooleanConstant(IOperand operand) => operand is Immediate { Value: 0 or 1 };
+
+    // MSVC materialises a bool as an all-ones mask (`sbb eax, eax` is `0 - flag`, the borrow form
+    // of a negated bool) and folds it with `and`/`or`. The mask is an integer, not a bool: typing
+    // the result Int32 keeps both the subtraction and the fold from being read as System.Object
+    // operands, which loses the operand width and the result type in the generator.
+    private static bool PropagateBooleanMask(Instruction instruction, MethodAnalysisContext method)
+    {
+        if (instruction.Operands is not [LocalVariable { Type: null } destination, var left, var right])
+            return false;
+
+        var boolean = method.AppContext.SystemTypes.SystemBooleanType;
+        var leftIsBoolean = IsBooleanValue(left, boolean);
+        var rightIsBoolean = IsBooleanValue(right, boolean);
+        if (!leftIsBoolean && !rightIsBoolean)
+            return false;
+
+        var other = leftIsBoolean ? right : left;
+        var isMaskOperand = other switch
+        {
+            // An immediate that is not a boolean constant can only be a mask.
+            Immediate { Value: >= int.MinValue and <= uint.MaxValue } immediate
+                => (instruction.OpCode is OpCode.Add or OpCode.Subtract) || immediate.Value is not (0 or 1),
+            // Arithmetic with a bool on either side is bool-to-int, and a mask combined with an
+            // integer stays one; only the pure bool-against-bool logic keeps System.Boolean.
+            _ => IntegerResultType(other, method)?.FullName is "System.Int32"
+                 || ((instruction.OpCode is OpCode.Add or OpCode.Subtract) && IsBooleanValue(other, boolean)),
+        };
+
+        return isMaskOperand && SetTypeIfUnknown(destination, method.AppContext.SystemTypes.SystemInt32Type);
+    }
 
     private static TypeAnalysisContext? IntegerResultType(IOperand operand, MethodAnalysisContext method)
     {

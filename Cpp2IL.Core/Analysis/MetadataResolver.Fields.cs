@@ -522,7 +522,7 @@ public static partial class MetadataResolver
         var fieldType = chain[^1].FieldType;
         if (expectedType == null || fieldType.FullName == expectedType.FullName
             || expectedType.FullName == "System.Object" && !fieldType.IsValueType && fieldType is not GenericParameterTypeAnalysisContext
-            || expectedType.IsInterface && IsAssignableTo(fieldType, expectedType))
+            || !fieldType.IsValueType && fieldType is not GenericParameterTypeAnalysisContext && IsAssignableTo(fieldType, expectedType))
             return chain;
 
         if (!fieldType.IsValueType || fieldType.IsEnumType || fieldType.FullName == owner.FullName
