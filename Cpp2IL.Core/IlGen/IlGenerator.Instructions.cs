@@ -3,9 +3,11 @@ using System.Linq;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.PE.DotNet.Cil;
+using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils.AsmResolver;
+using LibCpp2IL.BinaryStructures;
 
 namespace Cpp2IL.Core;
 
@@ -43,6 +45,13 @@ public static partial class IlGenerator
                     instructions.Add(field.Field.IsStatic ? CilOpCodes.Stsfld : CilOpCodes.Stfld, field.Field.ToFieldDescriptor());
                     break;
                 }
+
+                // A caller's copy of a by-value struct is built one field at a time, and the first field
+                // shares its address with the value itself, so the store reaches us as a write of a
+                // single field's type into the whole slot. Put the value in the matching field instead
+                // of overwriting the slot with a scalar.
+                if (TryEmitStructFieldStore(instruction, method, locals, writeLine))
+                    break;
 
                 // stelem needs array and index before the value, so like stfld it can't go through LoadOperand/StoreToOperand.
                 // This also lets ILSpy handle it as a proper array initializer
@@ -391,6 +400,34 @@ public static partial class IlGenerator
                 break;
         }
     }
+
+    // A struct slot only ever receives a value of one of its own fields this way - a whole-struct copy
+    // names the struct type, and an initialised slot is stored through its address elsewhere.
+    private static bool TryEmitStructFieldStore(Instruction instruction, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        if (instruction.Operands is not [LocalVariable { Type: { } slotType } slot, var stored])
+            return false;
+
+        if (!slotType.IsValueType || slotType.IsEnumType || slotType.Type.IsIl2CppPrimitive())
+            return false;
+        if (StoredType(stored) is not { IsValueType: true } storedType
+            || storedType.FullName == slotType.FullName
+            || MetadataResolver.FindFieldChainForAccess(slotType, 0, storedType) is not [var onlyField])
+            return false;
+
+        LoadLocalAddress(slot, method, locals);
+        LoadOperand(stored, method, locals, writeLine, onlyField.FieldType);
+        method.CilMethodBody!.Instructions.Add(CilOpCodes.Stfld, onlyField.ToFieldDescriptor());
+        return true;
+    }
+
+    private static TypeAnalysisContext? StoredType(IOperand operand) => operand switch
+    {
+        LocalVariable { Type: { } type } => type,
+        FieldReference field => field.Field.FieldType,
+        _ => null,
+    };
 
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;
 

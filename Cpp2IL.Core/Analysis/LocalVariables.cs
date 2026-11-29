@@ -466,6 +466,34 @@ public static class LocalVariables
         return true;
     }
 
+    // The local carrying a hidden-pointer argument holds the address of the caller's copy. Its type
+    // has to say so - it is a pointer, not the value - but a previous pass may already have typed it
+    // as the value type, which reads as a value being passed where a reference is expected.
+    private static bool TypeHiddenPointer(LocalVariable pointer, TypeAnalysisContext valueType)
+    {
+        if (pointer.Type is ByRefTypeAnalysisContext)
+            return false;
+
+        if (pointer.Type != null && pointer.Type.FullName != valueType.FullName)
+            return false;
+
+        pointer.Type = new ByRefTypeAnalysisContext(valueType);
+        return true;
+    }
+
+    // The caller builds the copy field by field, so the slot is first typed from the one field the
+    // copy started with. The argument's own type is the authority here: the callee reads the whole
+    // value out of it.
+    private static bool TypeStructCopySlot(LocalVariable slot, TypeAnalysisContext valueType)
+    {
+        if (slot.Type != null && (slot.Type.FullName == valueType.FullName || slot.Type is ByRefTypeAnalysisContext
+                or PointerTypeAnalysisContext))
+            return false;
+
+        slot.Type = valueType;
+        return true;
+    }
+
     private static bool RefineToMoreSpecificClass(MethodAnalysisContext method, LocalVariable local, TypeAnalysisContext? candidate)
     {
         if (local.IsThis || method.ParameterLocals.Contains(local))
@@ -986,6 +1014,23 @@ public static class LocalVariables
                     && Addressed(instruction.Operands[i]) is { } referenced)
                 {
                     changed |= SetTypeIfUnknown(referenced, referencedType);
+                    continue;
+                }
+
+                // A value type too large for one argument slot is passed as a pointer to a
+                // caller-owned copy, so the operand names storage rather than the value. Typing it as
+                // the value itself would make the generator load the pointer where the callee's
+                // signature expects the struct.
+                if (IsPassedThroughHiddenPointer(parameterType, method.AppContext))
+                {
+                    if (instruction.Operands[i] is LocalVariable hiddenPointer)
+                        changed |= TypeHiddenPointer(hiddenPointer, parameterType);
+
+                    // The addressed slot is the caller's copy of the argument, so it holds the
+                    // parameter's value type - not the type of whichever field the copy started with.
+                    if (Addressed(instruction.Operands[i]) is { } copiedInto)
+                        changed |= TypeStructCopySlot(copiedInto, parameterType);
+
                     continue;
                 }
 
