@@ -71,34 +71,59 @@ public static class InternalCallGuardRemover
 
         var pointer = new RuntimeMethodInfoAnalysisContext(resolved, assembly);
 
-        if (resolveBlock.Predecessors.Count != 1)
-            return RewriteInPlace(cfg, resolve, pointer);
+        if (TryExciseGuards(cfg, resolveBlock, pointer))
+            return true;
 
-        var guard = resolveBlock.Predecessors[0];
+        return RewriteInPlace(cfg, resolveBlock, resolve, pointer);
+    }
 
-        if (guard is not { BlockType: BlockType.TwoWay, Successors.Count: 2 }
-            || guard.Instructions.Count == 0 || guard.Instructions[^1].OpCode != OpCode.ConditionalJump)
-            return RewriteInPlace(cfg, resolve, pointer);
+    /// <summary>
+    /// Removes the lazy-init arm that a resolve block serves. When the same internal call is
+    /// inlined at several call sites they share one resolve block, so it has one predecessor per
+    /// call site and each guard has its own merge block. Every guard then falls straight through
+    /// to its own merge and the whole resolve region is dropped.
+    /// </summary>
+    private static bool TryExciseGuards(ISILControlFlowGraph cfg, Block resolveBlock, RuntimeMethodInfoAnalysisContext pointer)
+    {
+        if (resolveBlock.Predecessors.Count == 0)
+            return false;
 
-        var merge = guard.Successors[0] == resolveBlock ? guard.Successors[1] : guard.Successors[0];
+        var arms = new List<(Block Guard, Block Merge)>();
+        foreach (var guard in resolveBlock.Predecessors)
+        {
+            if (guard is not { BlockType: BlockType.TwoWay, Successors.Count: 2 }
+                || guard.Instructions.Count == 0 || guard.Instructions[^1].OpCode != OpCode.ConditionalJump)
+                return false;
 
-        if (merge == resolveBlock || merge == cfg.EntryBlock || merge == cfg.ExitBlock)
-            return RewriteInPlace(cfg, resolve, pointer);
+            var merge = guard.Successors[0] == resolveBlock ? guard.Successors[1] : guard.Successors[0];
 
-        if (!TryCollectRegion(cfg, guard, resolveBlock, merge, out var region, out var cacheAddress))
-            return RewriteInPlace(cfg, resolve, pointer);
+            if (merge == resolveBlock || merge == cfg.EntryBlock || merge == cfg.ExitBlock)
+                return false;
 
-        MetadataInitGuardRemover.Excise(cfg, guard, resolveBlock, merge, region);
+            arms.Add((guard, merge));
+        }
 
-        RewriteCacheReads(cfg, cacheAddress, pointer);
+        if (!TryCollectRegion(cfg, arms, resolveBlock, out var region, out var cacheAddress))
+            return false;
+
+        Excise(cfg, arms, region);
+
+        // The cache the region writes back to holds the resolved pointer for call sites outside
+        // the region. A resolve arm without one has nothing to rewrite.
+        if (cacheAddress != 0)
+            RewriteCacheReads(cfg, cacheAddress, pointer);
+
         return true;
     }
 
-    private static bool TryCollectRegion(ISILControlFlowGraph cfg, Block guard, Block resolveBlock, Block merge, out HashSet<Block> region, out long cacheAddress)
+    private static bool TryCollectRegion(ISILControlFlowGraph cfg, List<(Block Guard, Block Merge)> arms, Block resolveBlock,
+        out HashSet<Block> region, out long cacheAddress)
     {
         region = [];
         cacheAddress = 0;
 
+        var merges = arms.Select(arm => arm.Merge).ToHashSet();
+        var guards = arms.Select(arm => arm.Guard).ToHashSet();
         var queue = new Queue<Block>();
         queue.Enqueue(resolveBlock);
 
@@ -106,11 +131,12 @@ public static class InternalCallGuardRemover
         {
             var block = queue.Dequeue();
 
-            // Reaching the merge or falling off the end of the method are both fine, they just aren't ours
-            if (block == merge || block == cfg.ExitBlock)
+            // Reaching a call site's merge or falling off the end of the method are both fine,
+            // they just aren't ours
+            if (merges.Contains(block) || block == cfg.ExitBlock)
                 continue;
 
-            if (block == cfg.EntryBlock || block == guard)
+            if (block == cfg.EntryBlock || guards.Contains(block))
                 return false;
 
             if (!region.Add(block))
@@ -124,8 +150,54 @@ public static class InternalCallGuardRemover
                 queue.Enqueue(successor);
         }
 
-        // Without the write back to the cache this isn't the resolution region
-        return cacheAddress != 0;
+        return region.Count > 0;
+    }
+
+    // Points every guard at its own merge and deletes the shared resolve region.
+    private static void Excise(ISILControlFlowGraph cfg, List<(Block Guard, Block Merge)> arms, HashSet<Block> region)
+    {
+        // 1. Repair each merge's phis: drop the inputs from the region's back-edges.
+        foreach (var merge in arms.Select(arm => arm.Merge).Distinct())
+        {
+            for (var i = merge.Predecessors.Count - 1; i >= 0; i--)
+            {
+                if (!region.Contains(merge.Predecessors[i]))
+                    continue;
+
+                foreach (var phi in merge.Instructions)
+                    if (phi.OpCode == OpCode.Phi && 1 + i < phi.Operands.Count)
+                        phi.RemoveOperandAt(1 + i);
+
+                merge.Predecessors.RemoveAt(i);
+            }
+        }
+
+        // 2. Fold each guard so it goes straight to its own merge.
+        foreach (var (guard, merge) in arms)
+        {
+            guard.Successors.RemoveAll(region.Contains);
+            guard.Instructions[^1].OpCode = OpCode.Jump;
+            guard.Instructions[^1].SetOperands(merge);
+            if (!guard.Successors.Contains(merge))
+            {
+                guard.Successors.Add(merge);
+                merge.Predecessors.Add(guard);
+            }
+            guard.CalculateBlockType();
+        }
+
+        // 3. Delete the region.
+        foreach (var block in region)
+        {
+            foreach (var successor in block.Successors)
+                successor.Predecessors.Remove(block);
+            foreach (var predecessor in block.Predecessors)
+                predecessor.Successors.Remove(block);
+
+            block.Successors.Clear();
+            block.Predecessors.Clear();
+            cfg.Blocks.Remove(block);
+        }
     }
 
     private static void RewriteCacheReads(ISILControlFlowGraph cfg, long cacheAddress, RuntimeMethodInfoAnalysisContext pointer)
@@ -136,11 +208,48 @@ public static class InternalCallGuardRemover
                 instruction.SetOperands(destination, pointer);
     }
 
-    private static bool RewriteInPlace(ISILControlFlowGraph cfg, Instruction resolve, RuntimeMethodInfoAnalysisContext pointer)
+    private static bool RewriteInPlace(ISILControlFlowGraph cfg, Block resolveBlock, Instruction resolve, RuntimeMethodInfoAnalysisContext pointer)
     {
         resolve.OpCode = OpCode.Move;
         resolve.SetOperands(resolve.Operands[1], pointer);
+
+        // The resolve block can be shared even when its guards can't be excised, for example when
+        // an arm tail-calls out of the method. Rewriting the cached pointer still lets the call
+        // sites bind to the method that was resolved.
+        if (FindCacheAddress(cfg, resolveBlock) is { } cacheAddress)
+            RewriteCacheReads(cfg, cacheAddress, pointer);
+
         return true;
+    }
+
+    // The constant-address store a resolve block performs. Only blocks that are reached solely
+    // through the resolve block are followed, so an unrelated cache can never be picked up.
+    private static long? FindCacheAddress(ISILControlFlowGraph cfg, Block resolveBlock)
+    {
+        long? found = null;
+        var visited = new HashSet<Block>();
+        var queue = new Queue<Block>();
+        queue.Enqueue(resolveBlock);
+
+        while (queue.Count > 0)
+        {
+            var block = queue.Dequeue();
+
+            if (block == cfg.ExitBlock || block == cfg.EntryBlock || !visited.Add(block))
+                continue;
+
+            foreach (var instruction in block.Instructions)
+                if (instruction is { OpCode: OpCode.Move, Operands: [MemoryOperand { IsConstant: true } cache, _] })
+                    found = cache.Addend;
+
+            if (found != null || (block != resolveBlock && block.Predecessors.Count != 1))
+                continue;
+
+            foreach (var successor in block.Successors)
+                queue.Enqueue(successor);
+        }
+
+        return found;
     }
 
     private static bool BindCallsToResolvedPointers(MethodAnalysisContext method, ISILControlFlowGraph cfg)

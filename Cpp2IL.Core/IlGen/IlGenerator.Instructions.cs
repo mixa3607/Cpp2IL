@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Linq;
 using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
+using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.ISIL;
@@ -91,7 +92,7 @@ public static partial class IlGenerator
 
             case OpCode.Newobj:
                 // Try explicit constructor-and-args Newobj first, then fuse Newobj + follow up .ctor,
-                // then parameterless .ctor, else fall back to Ldnull.
+                // then parameterless .ctor, then a bare allocation, else report and fall back.
                 if (instruction.Operands is [_, MethodAnalysisContext directCtor, ..])
                 {
                     var directArgs = instruction.Operands.Skip(2).Take(directCtor.Parameters.Count).ToList();
@@ -115,14 +116,26 @@ public static partial class IlGenerator
                     constructorCall.OpCode = OpCode.Nop;
                     constructorCall.SetOperands();
                 }
-                else if (instruction.Operands is [_, TypeAnalysisContext allocatedType] && allocatedType.Methods.FirstOrDefault(m => m is { Name: ".ctor", Parameters.Count: 0 }) is { } parameterlessCtor)
+                else if (instruction.Operands.Count > 1 && AllocatedType(instruction.Operands[1]) is { } allocatedType
+                         && FindParameterlessConstructor(allocatedType) is { } parameterlessCtor)
                 {
                     // Nothing to fuse with, so the allocation was self-contained. The type is still right, so construct it bare.
                     instructions.Add(CilOpCodes.Newobj, parameterlessCtor.ToMethodDescriptor());
                     StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 }
+                else if (instruction.Operands.Count > 1 && AllocatedType(instruction.Operands[1]) is { } uninitializedType
+                         && CanAllocateUninitialized(uninitializedType))
+                {
+                    // il2cpp_object_new allocates the instance without running a constructor, and
+                    // the constructor body was inlined into the field stores that follow. There is
+                    // no managed constructor call to fold in, so allocate the same empty instance.
+                    EmitUninitializedObject(uninitializedType, module.CorLibTypeFactory, instructions);
+                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                }
                 else
                 {
+                    if (instruction.Operands.Count > 1)
+                        NoteUnresolved(instructions, writeLine, $"Unresolved Newobj: {instruction.Operands[1]}");
                     instructions.Add(CilOpCodes.Ldnull);
                     StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 }
@@ -136,7 +149,11 @@ public static partial class IlGenerator
                     instructions.Add(CilOpCodes.Box, boxedType.ToTypeSignature().ToTypeDefOrRef());
                 }
                 else
+                {
+                    if (instruction.Operands.Count > 1)
+                        NoteUnresolved(instructions, writeLine, $"Unresolved Box: {instruction.Operands[1]}");
                     instructions.Add(CilOpCodes.Ldnull);
+                }
 
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
@@ -478,6 +495,58 @@ public static partial class IlGenerator
         }
 
         return null;
+    }
+
+    // The type a native allocation operand names. il2cpp_object_new is given the runtime class
+    // handle for the type, which resolution may have left as a RuntimeClassTypeAnalysisContext.
+    private static TypeAnalysisContext? AllocatedType(IOperand operand) => operand switch
+    {
+        LocalVariable { Type: RuntimeClassTypeAnalysisContext { RepresentedType: var represented } } => represented,
+        RuntimeClassTypeAnalysisContext { RepresentedType: var represented } => represented,
+        TypeAnalysisContext type => type,
+        _ => null,
+    };
+
+    private static MethodAnalysisContext? FindParameterlessConstructor(TypeAnalysisContext type)
+    {
+        var instance = type as GenericInstanceTypeAnalysisContext;
+        var definition = instance?.GenericType ?? type;
+
+        if (definition.Methods.FirstOrDefault(m => m is { Name: ".ctor", IsStatic: false, Parameters.Count: 0 }) is not { } ctor)
+            return null;
+
+        return instance == null ? ctor : new ConcreteGenericMethodAnalysisContext(ctor, instance.GenericArguments, []);
+    }
+
+    // A reference type whose instance can exist without a managed constructor.
+    private static bool CanAllocateUninitialized(TypeAnalysisContext type) =>
+        !type.IsValueType && !type.IsInterface && type.FullName != "System.String"
+        && type is not (SzArrayTypeAnalysisContext or GenericParameterTypeAnalysisContext
+            or ByRefTypeAnalysisContext or PointerTypeAnalysisContext);
+
+    // RuntimeHelpers.GetUninitializedObject is exactly what il2cpp_object_new does for the
+    // allocation half of a constructor whose body the compiler inlined into field stores.
+    private static void EmitUninitializedObject(TypeAnalysisContext type, CorLibTypeFactory factory, CilInstructionCollection instructions)
+    {
+        var corLibScope = factory.CorLibScope;
+        var systemType = corLibScope.CreateTypeReference("System", "Type").ToTypeSignature(false);
+        var getTypeFromHandle = corLibScope.CreateTypeReference("System", "Type")
+            .CreateMemberReference("GetTypeFromHandle", MethodSignature.CreateStatic(systemType,
+                [corLibScope.CreateTypeReference("System", "RuntimeTypeHandle").ToTypeSignature(true)]));
+        var getUninitializedObject = corLibScope.CreateTypeReference("System.Runtime.CompilerServices", "RuntimeHelpers")
+            .CreateMemberReference("GetUninitializedObject", MethodSignature.CreateStatic(factory.Object, [systemType]));
+
+        var typeSignature = type.ToTypeSignature().ToTypeDefOrRef();
+        instructions.Add(CilOpCodes.Ldtoken, typeSignature);
+        instructions.Add(CilOpCodes.Call, getTypeFromHandle);
+        instructions.Add(CilOpCodes.Call, getUninitializedObject);
+        instructions.Add(CilOpCodes.Castclass, typeSignature);
+    }
+
+    private static void NoteUnresolved(CilInstructionCollection instructions, IMethodDescriptor writeLine, string message)
+    {
+        instructions.Add(CilOpCodes.Ldstr, Diagnostic(message));
+        instructions.Add(CilOpCodes.Call, writeLine);
     }
 
     // The scalar float width an arithmetic instruction computes in. The destination's type decides

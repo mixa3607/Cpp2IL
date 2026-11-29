@@ -97,6 +97,108 @@ internal static class DelegateConstructorRecovery
                 TryRecoverInline(cfg, block, i, allocation, ctor, info, defs);
             }
         }
+
+        // IL2CPP emits a delegate construction as il2cpp_object_new followed by a direct call to
+        // the delegate constructor. Fold that call into the allocation: the argument loads sit
+        // between the two instructions, so emitting the newobj at the allocation must not pull
+        // them in front of their definitions.
+        foreach (var call in cfg.Instructions.ToList())
+            TryFuseDirectConstructor(cfg, call, defs);
+    }
+
+    private static void TryFuseDirectConstructor(ISILControlFlowGraph cfg, Instruction call,
+        Dictionary<LocalVariable, Instruction> defs)
+    {
+        if (call is not { OpCode: OpCode.CallVoid, Operands: [_, LocalVariable receiver, var target, var methodInfo, ..] })
+            return;
+
+        var arms = ConstructorArms(cfg, receiver, target, methodInfo, defs);
+        if (arms.Count == 0)
+            return;
+
+        var completions = new List<(Instruction Allocation, MethodAnalysisContext Constructor, IOperand Target, RuntimeMethodInfoAnalysisContext Info)>();
+        foreach (var (allocation, armTarget, armMethodInfo) in arms)
+        {
+            if (AllocatedType(allocation) is not { } allocatedType
+                || ResolveConstructor(allocatedType) is not { } ctor
+                || ResolveMethodInfo(armMethodInfo, defs) is not { } info)
+                return;
+
+            var targetValue = ConstantOrCopy(armTarget, defs);
+            if (info.RepresentedMethod.IsStatic ? targetValue is not Immediate { Value: 0 } : !IsManagedTarget(targetValue))
+                return;
+
+            // A target produced after the allocation cannot be read where the newobj is emitted.
+            if (targetValue is LocalVariable targetLocal && defs.TryGetValue(targetLocal, out var targetDefinition)
+                && DefinitionFollows(cfg, targetDefinition, allocation))
+                return;
+
+            completions.Add((allocation, ctor, targetValue, info));
+        }
+
+        foreach (var (allocation, ctor, targetValue, info) in completions)
+            allocation.SetOperands(allocation.Operands[0], ctor, targetValue, info);
+
+        call.OpCode = OpCode.Nop;
+        call.SetOperands();
+    }
+
+    /// <summary>
+    /// The allocations a delegate constructor call completes, with the target and method operands
+    /// that belong to each. A switch that builds the same delegate in several arms leaves the
+    /// constructor call reading a phi of the allocations, so every arm has its own construction.
+    /// </summary>
+    private static List<(Instruction Allocation, IOperand Target, IOperand MethodInfo)> ConstructorArms(
+        ISILControlFlowGraph cfg, IOperand receiver, IOperand target, IOperand methodInfo, Dictionary<LocalVariable, Instruction> defs)
+    {
+        if (receiver is LocalVariable receiverLocal && AllocationOf(receiverLocal, defs) is { } single)
+            return [(single, target, methodInfo)];
+
+        var receiverPhi = PhiOf(receiver, defs);
+        if (receiverPhi == null || cfg.FindBlockByInstruction(receiverPhi) == null)
+            return [];
+
+        var arms = new List<(Instruction, IOperand, IOperand)>();
+        for (var i = 1; i < receiverPhi.Operands.Count; i++)
+        {
+            if (receiverPhi.Operands[i] is not LocalVariable input || AllocationOf(input, defs) is not { } allocation)
+                return [];
+
+            var armTarget = PhiInput(target, receiverPhi, i, cfg, defs);
+            var armMethodInfo = PhiInput(methodInfo, receiverPhi, i, cfg, defs);
+            if (armTarget == null || armMethodInfo == null)
+                return [];
+
+            arms.Add((allocation, armTarget, armMethodInfo));
+        }
+
+        return arms;
+    }
+
+    private static Instruction? PhiOf(IOperand operand, Dictionary<LocalVariable, Instruction> defs) =>
+        MetadataResolver.ChaseCopies(defs, operand) is LocalVariable local
+        && defs.TryGetValue(local, out var definition) && definition.OpCode == OpCode.Phi
+            ? definition
+            : null;
+
+    // The input an operand contributes on the same merge edge as the receiver phi's input.
+    private static IOperand? PhiInput(IOperand operand, Instruction receiverPhi, int index, ISILControlFlowGraph cfg,
+        Dictionary<LocalVariable, Instruction> defs)
+    {
+        var phi = PhiOf(operand, defs);
+        if (phi == null)
+            return operand;
+
+        if (phi.Operands.Count != receiverPhi.Operands.Count || cfg.FindBlockByInstruction(phi) != cfg.FindBlockByInstruction(receiverPhi))
+            return null;
+
+        return phi.Operands[index];
+    }
+
+    private static bool DefinitionFollows(ISILControlFlowGraph cfg, Instruction definition, Instruction allocation)
+    {
+        var instructions = cfg.Instructions;
+        return instructions.IndexOf(definition) > instructions.IndexOf(allocation);
     }
 
     private static void TryRecoverInline(ISILControlFlowGraph cfg, Block start, int first, Instruction allocation, MethodAnalysisContext ctor,

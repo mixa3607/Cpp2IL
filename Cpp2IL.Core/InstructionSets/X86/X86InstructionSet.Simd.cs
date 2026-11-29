@@ -205,19 +205,28 @@ public partial class X86InstructionSet
                         // reads its first input from the destination; the VEX form names both.
                         var src1 = instruction.OpCount == 3 ? ConvertScalarFloatOperand(instruction, 1, isSingle, context) : dest;
                         var src2 = ConvertScalarFloatOperand(instruction, instruction.OpCount - 1, isSingle, context);
+
+                        // A VEX form may name the destination as its second source (vmaxss xmm0,
+                        // xmm1, xmm0); the destination move would destroy it, so keep a copy.
+                        if (instruction.OpCount == 3 && Equals(dest, src2))
+                        {
+                            var source = new ISIL.Register(null, "SRC2");
+                            Add(instruction.IP, ISIL.OpCode.Move, source, src2);
+                            src2 = source;
+                        }
+
+                        // minss/maxss leave every EFLAGS bit alone, so the choice is a plain
+                        // comparison: src1 wins only when it is strictly less (min) or greater
+                        // (max), and an unordered pair falls through to src2 either way.
+                        var src1Wins = new ISIL.Register(null, "TEMP");
+                        var comparison = Add(instruction.IP, isMax ? ISIL.OpCode.CheckGreater : ISIL.OpCode.CheckLess,
+                            src1Wins, src1, src2);
+                        comparison.ResultTypeHint = context?.AppContext.SystemTypes.SystemBooleanType;
+
                         if (instruction.OpCount == 3)
                             Add(instruction.IP, ISIL.OpCode.Move, dest, src1);
 
-                        AddCompareInstruction(instruction.IP, src1, src2); // compare src1 & src2
-                        var temp = new ISIL.Register(null, "TEMP");
-                        Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, new ISIL.Register(null, "SF"), new ISIL.Register(null, "OF")); // TEMP = SF == OF
-                        if (!isMax)
-                        {
-                            Add(instruction.IP, ISIL.OpCode.Not, temp, temp); // TEMP = !TEMP
-                            Add(instruction.IP, ISIL.OpCode.Or, temp, temp, new ISIL.Register(null, "ZF")); // TEMP = TEMP || ZF
-                        }
-
-                        Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), temp); // skip the move when src1 already wins
+                        Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), src1Wins); // src1 wins, so skip the store of src2
 
                         MarkScalarResult(Add(instruction.IP, ISIL.OpCode.Move, dest, src2), isSingle); // dest = src2
                         Add(instruction.IP + 1, ISIL.OpCode.Nop); // exit for IF
@@ -345,6 +354,13 @@ public partial class X86InstructionSet
                 if (instruction.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
                     && indexByIp.TryGetValue(instruction.NearBranchTarget, out var target))
                     successors[index].Add(target);
+
+                // A switch jump table names no single destination, so every instruction is a
+                // possible target. Treating them all as successors keeps the analysis sound at a
+                // negligible cost: the lattice is tiny and an over-approximated edge only clears
+                // facts the join can no longer prove.
+                if (instruction.FlowControl == FlowControl.IndirectBranch)
+                    successors[index].AddRange(Enumerable.Range(0, native.Count));
             }
 
             // A null state is "not yet known from any path" - the identity of the meet - so the
@@ -401,11 +417,14 @@ public partial class X86InstructionSet
             var facts = state.ToList();
 
             // A call may destroy the vector registers a callee is allowed to clobber.
-            // Win64 keeps xmm6-xmm15; every other calling convention keeps none of them.
+            // Win64 makes xmm0-xmm5 volatile and keeps xmm6-xmm15; every other calling
+            // convention keeps none of them.
             if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
             {
-                var kept = context?.AppContext.Binary is LibCpp2IL.PE.PE ? Register.XMM5 : Register.None;
-                facts.RemoveAll(fact => fact.Register > kept);
+                if (context?.AppContext.Binary is LibCpp2IL.PE.PE)
+                    facts.RemoveAll(fact => fact.Register <= Register.XMM5);
+                else
+                    facts.Clear();
             }
 
             // Whatever the instruction writes no longer holds the literal it may have held before.

@@ -80,8 +80,25 @@ public partial class X86InstructionSet
                     Add(instruction.IP, ISIL.OpCode.Not, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0));
                     break;
                 case Mnemonic.Neg: // dest := -dest
-                    Add(instruction.IP, ISIL.OpCode.Negate, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0));
-                    break;
+                    {
+                        // NEG publishes every flag: CF is the borrow (set when the source was
+                        // non-zero), and ZF/SF/OF/PF describe the negated result. `neg`
+                        // followed by `sbb reg, reg` is how MSVC materialises `-condition`, so a
+                        // stale CF here silently inverts the condition.
+                        var operand = ConvertOperand(instruction, 0);
+                        var previous = new ISIL.Register(null, "NEG_SRC");
+                        Add(instruction.IP, ISIL.OpCode.Move, previous, operand);
+                        Add(instruction.IP, ISIL.OpCode.Negate, operand, previous);
+
+                        var carry = Add(instruction.IP, ISIL.OpCode.CheckNotEqual, FlagRegister("CF"), previous, Imm(0));
+                        carry.ResultTypeHint = context?.AppContext.SystemTypes.SystemBooleanType;
+                        Add(instruction.IP, ISIL.OpCode.CheckEqual, FlagRegister("ZF"), operand, Imm(0));
+                        Add(instruction.IP, ISIL.OpCode.CheckLess, FlagRegister("SF"), operand, Imm(0));
+                        AddSubtractionOverflowFlag(instruction.IP, Imm(0), previous, operand);
+                        if (trackIntegerParity)
+                            AddIntegerParity(instruction.IP, operand);
+                        break;
+                    }
                 case Mnemonic.Mul:
                 case Mnemonic.Imul:
                     if (instruction.OpCount == 1)

@@ -109,8 +109,17 @@ public static class FlagConditionRecovery
             root = input;
         }
 
-        if (TryMatchCarryCondition(root, defOf, ref inverted, out var includesZero, out var isFloat, out op0, out op1))
+        if (TryMatchCarryCondition(root, defOf, ref inverted, out var includesZero, out var isFloat, out op0, out op1, out var nonZeroCarry))
         {
+            // NEG publishes CF = (source != 0), so `jb`/`jae` after it is that non-zero test.
+            // It is not an unsigned relational comparison and must not reach the
+            // comparison-against-zero rewrite below.
+            if (nonZeroCarry)
+            {
+                relop = inverted ? OpCode.CheckEqual : OpCode.CheckNotEqual;
+                return true;
+            }
+
             // For floating point, CIL cgt is ordered, and !cgt includes unordered. The
             // current IL emitter implements CheckLessOrEqual as !cgt. Carry alone
             // needs ordered >= (or its negation) instead of the integer relop.
@@ -198,10 +207,11 @@ public static class FlagConditionRecovery
     }
 
     private static bool TryMatchCarryCondition(LocalVariable root, Dictionary<LocalVariable, Instruction> defOf,
-        ref bool inverted, out bool includesZero, out bool isFloat, out IOperand? left, out IOperand? right)
+        ref bool inverted, out bool includesZero, out bool isFloat, out IOperand? left, out IOperand? right,
+        out bool nonZeroCarry)
     {
         left = right = null;
-        includesZero = isFloat = false;
+        includesZero = isFloat = nonZeroCarry = false;
         var carry = root;
         LocalVariable? zero = null;
         if (root.Register.Name != "CF")
@@ -224,9 +234,18 @@ public static class FlagConditionRecovery
         isFloat = TryMatchFloatFlag(carry, "FLOAT_COMPARE_LESS", OpCode.CheckLess, defOf, out left, out right, out var parity);
         if (!isFloat)
         {
-            if (carryDef is not { OpCode: OpCode.CheckLess, Operands: [_, var a, var b] })
+            if (carryDef is { OpCode: OpCode.CheckLess, Operands: [_, var a, var b] })
+                (left, right) = (a, b);
+            else if (zero == null
+                     && carryDef is { OpCode: OpCode.CheckNotEqual, Operands: [_, var source, Immediate { Value: 0 }] })
+            {
+                // `neg` publishes CF as "the source was non-zero"; a carry branch after it is
+                // that test, not an unsigned comparison.
+                (left, right) = (source, new Immediate(0));
+                nonZeroCarry = true;
+            }
+            else
                 return false;
-            (left, right) = (a, b);
         }
 
         if (zero == null)
