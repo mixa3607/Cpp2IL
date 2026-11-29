@@ -16,9 +16,10 @@ public static partial class ArrayRecovery
     {
         var cfg = method.ControlFlowGraph!;
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        var dataOffset = ElementsOffset(pointerSize);
         var initializers = cfg.Instructions.Where(instruction => instruction is
             { OpCode: OpCode.Add, Operands: [LocalVariable, var array, Immediate start] }
-            && start.Value == ElementsOffset(pointerSize) && OperandType(array) is SzArrayTypeAnalysisContext).ToArray();
+            && start.Value >= dataOffset && OperandType(array) is SzArrayTypeAnalysisContext).ToArray();
         if (initializers.Length == 0)
             return;
 
@@ -32,7 +33,7 @@ public static partial class ArrayRecovery
 
         foreach (var initialize in initializers)
         {
-            if (initialize is not { OpCode: OpCode.Add, Operands: [LocalVariable cursor, var source, _] }
+            if (initialize is not { OpCode: OpCode.Add, Operands: [LocalVariable cursor, var source, Immediate start] }
                 || OperandType(source) is not SzArrayTypeAnalysisContext arrayType
                 || writes[cursor] is not { Length: >= 2 } definitions || !uses.TryGetValue(cursor, out var sites))
                 continue;
@@ -46,22 +47,37 @@ public static partial class ArrayRecovery
                 && previous == cursor && step.Value == stride))
                 continue;
 
-            var accesses = new List<(Instruction Instruction, int Index, MemoryOperand Memory)>();
+            // The cursor can be biased into the array (e.g. `path + 0x30` for `&path[2]`), and an
+            // access can then sit at a negative displacement from it without leaving the array.
+            if ((start.Value - dataOffset) % stride != 0)
+                continue;
+            var baseIndex = (start.Value - dataOffset) / stride;
+
+            var accesses = new List<(Instruction Instruction, int Index, long ElementIndex, long FieldOffset)>();
             var valid = true;
             foreach (var (instruction, index) in sites)
             {
                 if (steps.Contains(instruction))
                     continue;
                 if (instruction.Operands[index] is not MemoryOperand { Index: null, Scale: 0 } memory
-                    || memory.Base != cursor || memory.Addend < 0 || memory.Addend >= stride
-                    || (primitiveSize > 0 ? memory.Addend != 0
-                        : !IsWholeStructAccess(instruction, index, elementType, memory.Addend)
-                          && StructElementField(instruction, index, elementType, memory.Addend) == null))
+                    || memory.Base != cursor || start.Value + memory.Addend < dataOffset)
                 {
                     valid = false;
                     break;
                 }
-                accesses.Add((instruction, index, memory));
+
+                var relative = start.Value + memory.Addend - dataOffset;
+                var elementIndex = relative / stride;
+                var fieldOffset = relative % stride;
+                if (primitiveSize > 0
+                    ? fieldOffset != 0
+                    : !IsWholeStructAccess(instruction, index, elementType, fieldOffset)
+                      && StructElementField(instruction, index, elementType, fieldOffset) == null)
+                {
+                    valid = false;
+                    break;
+                }
+                accesses.Add((instruction, index, elementIndex, fieldOffset));
             }
 
             if (!valid || accesses.Count == 0)
@@ -86,7 +102,7 @@ public static partial class ArrayRecovery
                 counter.Type = method.AppContext.SystemTypes.SystemInt64Type;
                 initialize.OpCode = OpCode.Move;
                 initialize.ResultTypeHint = null;
-                initialize.SetOperands(counter, new Immediate(0));
+                initialize.SetOperands(counter, new Immediate(baseIndex));
                 foreach (var step in steps)
                 {
                     step.ResultTypeHint = counter.Type;
@@ -102,16 +118,31 @@ public static partial class ArrayRecovery
                     obsolete.SetOperands();
                 }
             }
-            foreach (var (instruction, index, memory) in accesses)
+            foreach (var (instruction, index, elementIndex, fieldOffset) in accesses)
             {
-                var access = new ArrayAccess(array, counter);
-                if (primitiveSize > 0 || IsWholeStructAccess(instruction, index, elementType, memory.Addend))
+                var offset = counter == cursor ? elementIndex - baseIndex : elementIndex;
+                var access = new ArrayAccess(array, IndexOperand(method, blocks[instruction], instruction, counter, offset));
+                if (primitiveSize > 0 || IsWholeStructAccess(instruction, index, elementType, fieldOffset))
                     SetAccess(method, instruction, index, access,
                         instruction.Destination is LocalVariable loaded && writes[loaded].Length == 1);
                 else
-                    SetStructField(method, blocks[instruction], instruction, index, access, elementType, memory.Addend);
+                    SetStructField(method, blocks[instruction], instruction, index, access, elementType, fieldOffset);
             }
         }
+    }
+
+    // A counter reads the element the cursor is on, so a biased cursor or a field inside an
+    // element needs its own step from the counter the loop already maintains.
+    private static IOperand IndexOperand(MethodAnalysisContext method, Block block, Instruction access,
+        LocalVariable counter, long offset)
+    {
+        if (offset == 0)
+            return counter;
+
+        var index = NewLocal(method, "steppedIndex", method.AppContext.SystemTypes.SystemInt32Type);
+        block.Instructions.Insert(block.Instructions.IndexOf(access),
+            new Instruction(-1, OpCode.Add, index, counter, new Immediate(offset)));
+        return index;
     }
 
     private static LocalVariable? FindLockstepCounter(Dictionary<LocalVariable, Instruction[]> writes,

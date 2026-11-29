@@ -4,6 +4,7 @@ using System.Reflection;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 using LibCpp2IL.BinaryStructures;
 
 namespace Cpp2IL.Core.Analysis;
@@ -125,8 +126,15 @@ public static partial class MetadataResolver
                         or { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate
                             or FieldReference { Local.IsThis: true, RootField.IsStatic: false, Chain.Count: 1 }] }))
                     {
-                        transparent = false;
-                        break;
+                        // In SSA the receiver and the offset being selected are immutable values,
+                        // so an unrelated array or field load between the join and the use cannot
+                        // change what the field read yields. Only a call or a store can.
+                        if (!inSsa || instruction.IsCall || instruction.OpCode is OpCode.IndirectCall or OpCode.Return or OpCode.Throw
+                            || instruction.Destination is FieldReference or MemoryOperand)
+                        {
+                            transparent = false;
+                            break;
+                        }
                     }
 
                     if (instruction.Destination is LocalVariable written && (instruction.OpCode != OpCode.Phi || block != join))
@@ -260,13 +268,39 @@ public static partial class MetadataResolver
             return null;
         var fieldType = chain[^1].FieldType;
         if (expectedType == null || fieldType.FullName == expectedType.FullName
-            || expectedType.FullName == "System.Object" && !fieldType.IsValueType && fieldType is not GenericParameterTypeAnalysisContext)
+            || expectedType.FullName == "System.Object" && !fieldType.IsValueType && fieldType is not GenericParameterTypeAnalysisContext
+            || expectedType.IsInterface && IsAssignableTo(fieldType, expectedType))
             return chain;
 
         if (!fieldType.IsValueType || fieldType.IsEnumType || fieldType.FullName == owner.FullName
             || FindFieldChainForAccess(fieldType, 0, expectedType) is not { } firstField)
             return null;
         return [.. chain, .. firstField];
+    }
+
+    // The reader's static type can be an interface the field's own type implements, for example
+    // an enumerator's value passed to a parameter declared as an interface. The address then
+    // still holds the field's value, not a value of that type.
+    private static bool IsAssignableTo(TypeAnalysisContext fieldType, TypeAnalysisContext expectedType)
+    {
+        if (fieldType.IsValueType || expectedType.IsValueType)
+            return false;
+
+        var visited = new HashSet<string>();
+        var pending = new Queue<TypeAnalysisContext>();
+        pending.Enqueue(fieldType);
+        while (pending.TryDequeue(out var type) && visited.Add(type.FullName) && visited.Count < 32)
+        {
+            if (type.FullName == expectedType.FullName)
+                return true;
+            if (type.BaseType is { } baseType)
+                pending.Enqueue(baseType);
+            var instance = type as GenericInstanceTypeAnalysisContext;
+            foreach (var implemented in (instance?.GenericType ?? type).InterfaceContexts)
+                pending.Enqueue(instance == null ? implemented
+                    : GenericInstantiation.Instantiate(implemented, instance.GenericArguments, []));
+        }
+        return false;
     }
 
     private static FieldAnalysisContext? FindExactField(TypeAnalysisContext owner, bool isStatic, long offset)

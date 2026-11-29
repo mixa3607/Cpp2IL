@@ -166,10 +166,12 @@ public static partial class ArrayRecovery
 
                     var fieldOffset = offset % elementSize;
                     var elementOffset = offset / elementSize;
-                    if (address.Root != null && elementOffset != 0)
-                        continue;
 
-                    var access = new ArrayAccess(address.Array, address.Root is { } index ? index : new Immediate(elementOffset));
+                    // A fixed element offset on top of an induction index still names an element:
+                    // `[array + 0x28 + i * 8]` is `array[i + 1]`.
+                    var access = new ArrayAccess(address.Array, address.Root is { } index
+                        ? IndexOperand(method, block, instruction, index, elementOffset)
+                        : new Immediate(elementOffset));
                     if (primitiveSize > 0 || IsWholeStructAccess(instruction, i, elementType, fieldOffset))
                     {
                         if (fieldOffset == 0)

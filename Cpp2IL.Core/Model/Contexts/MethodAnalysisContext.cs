@@ -410,6 +410,14 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         LocalVariables.ResolveTypesAndFields(this);
 
+        // A callee handed the address of a struct writes all of it, which SSA cannot see: it
+        // only knows the register and stack definitions it can name, so the loop's reads of an
+        // inlined enumerator's _current or of an `out` lane would be folded to the value the
+        // slot held before the call. Recover those lanes as fields now, while the slot still
+        // carries the struct's type and before copy propagation runs.
+        if (StackStructRecovery.RecoverSubSlotsInSsa(this))
+            LocalVariables.ResolveTypesAndFields(this);
+
         // Needs the MethodInfo* receivers typed, so runs after resolution unlike the class-init guards
         MetadataInitGuardRemover.RunRgctx(this);
         KeyFunctionRecovery.Run(this);
