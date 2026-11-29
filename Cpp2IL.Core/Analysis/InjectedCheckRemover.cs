@@ -75,14 +75,137 @@ public static class InjectedCheckRemover
         var tested = right is Immediate { Value: 0 } ? left : left is Immediate { Value: 0 } ? right : null;
         return tested != null && thrownType switch
         {
-            // A failed native class check can share the null exception path. A
-            // recovered isinst also fails for non-null objects of a different type;
-            // preserve that failure edge rather than assuming an implicit null check.
+            // A failed native class check can share the null exception path. A recovered isinst also
+            // fails for non-null objects of a different type, so its failure edge is only redundant
+            // when the cast result is dereferenced straight away - that is what the check was for.
             "System.NullReferenceException" => MetadataResolver.ChaseCopies(defs, tested) is not LocalVariable result
-                || !defs.TryGetValue(result, out var producer) || producer.OpCode != OpCode.IsInst,
+                || !defs.TryGetValue(result, out var producer) || producer.OpCode != OpCode.IsInst
+                || DereferencesImmediately(result, continuation, defs),
             ArrayTypeMismatch when pointerSize == 8 => TryRemoveArrayCovarianceCheck(tested, guard, continuation, defs),
             _ => false
         };
+    }
+
+    // An `as` cast does not throw, so il2cpp emits an explicit null test before the first use of its
+    // result. That test is only the implicit null check when the code dereferences the result before
+    // doing anything observable - a cast whose result is instead returned, compared or stored must
+    // keep the failure edge, because the cast really can fail on a non-null object of another type.
+    private static bool DereferencesImmediately(LocalVariable result, Block continuation, Dictionary<LocalVariable, Instruction> defs)
+    {
+        var values = new HashSet<LocalVariable> { result };
+        var visited = new HashSet<Block>();
+
+        for (Block? block = continuation; block != null && visited.Add(block);)
+        {
+            if (Walk(block, values, defs, out block) is { } decided)
+                return decided;
+        }
+
+        return false;
+    }
+
+    // Returns null while the walk has to continue through `next`, or whether the value is dereferenced
+    // before anything else observable happens. Only trivia and copies are stepped over: a branch on a
+    // constant is followed down the arm that can actually be taken, because simplification leaves
+    // dead arms joined back into the value's phi.
+    private static bool? Walk(Block block, HashSet<LocalVariable> values, Dictionary<LocalVariable, Instruction> defs, out Block? next)
+    {
+        next = null;
+
+        foreach (var instruction in block.Instructions)
+        {
+            if (instruction.OpCode is OpCode.Nop)
+                continue;
+
+            if (instruction is { OpCode: OpCode.Phi, Operands: [LocalVariable phiDestination, ..] } phi)
+            {
+                if (phi.Operands.Skip(1).Any(input => input is LocalVariable inputLocal && values.Contains(inputLocal)))
+                    values.Add(phiDestination);
+
+                continue;
+            }
+
+            if (IsDereference(instruction, values))
+                return true;
+
+            if (IsCopy(instruction, values))
+                continue;
+
+            switch (instruction)
+            {
+                case { OpCode: OpCode.Jump, Operands: [Block jumpTarget] }:
+                    next = jumpTarget;
+                    return null;
+                case { OpCode: OpCode.ConditionalJump, Operands: [Block branchTarget, LocalVariable condition] }
+                    when ConstantValue(condition, defs) is { } constant:
+                    next = constant != 0 ? branchTarget : BlockOtherThan(block, branchTarget);
+                    return null;
+                default:
+                    return false;
+            }
+        }
+
+        if (block.Successors.Count != 1)
+            return false;
+
+        next = block.Successors[0];
+        return null;
+    }
+
+    private static Block? BlockOtherThan(Block block, Block excluded) =>
+        block.Successors.FirstOrDefault(successor => successor != excluded);
+
+    private static long? ConstantValue(LocalVariable local, Dictionary<LocalVariable, Instruction> defs) =>
+        defs.TryGetValue(local, out var definition) && definition is { OpCode: OpCode.Move, Operands: [_, Immediate immediate] }
+            ? immediate.Value
+            : null;
+
+    private static bool IsDereference(Instruction instruction, HashSet<LocalVariable> values)
+    {
+        foreach (var operand in instruction.Operands)
+        {
+            switch (operand)
+            {
+                case FieldReference { RootField.IsStatic: false } field when values.Contains(field.Local):
+                case MemoryOperand { Base: LocalVariable memoryBase } when values.Contains(memoryBase):
+                case ArrayLength { Array: var array } when values.Contains(array):
+                case ArrayAccess { Array: var elementArray } when values.Contains(elementArray):
+                    return true;
+            }
+        }
+
+        // An instance call on a class receiver dereferences it to read the method pointer.
+        if (instruction.OpCode is OpCode.Call or OpCode.CallVoid
+            && instruction.Operands[0] is MethodAnalysisContext { IsStatic: false, DeclaringType.IsValueType: false })
+        {
+            var receiverIndex = instruction.OpCode == OpCode.Call ? 2 : 1;
+            if (receiverIndex < instruction.Operands.Count)
+                return instruction.Operands[receiverIndex] is LocalVariable receiver && values.Contains(receiver);
+        }
+
+        return false;
+    }
+
+    private static bool IsCopy(Instruction instruction, HashSet<LocalVariable> values)
+    {
+        if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable destination, var source] })
+            return false;
+
+        if (source is LocalVariable local)
+        {
+            if (values.Contains(local))
+                values.Add(destination);
+            else
+                values.Remove(destination);
+
+            return true;
+        }
+
+        if (source is not (Immediate or FloatLiteral or DoubleLiteral or StringLiteral))
+            return false;
+
+        values.Remove(destination);
+        return true;
     }
 
     private static bool TryRemoveArrayCovarianceCheck(IOperand tested, Block guard, Block continuation, Dictionary<LocalVariable, Instruction> defs)
