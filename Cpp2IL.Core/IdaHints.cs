@@ -16,14 +16,14 @@ public sealed record IdaSwitchHint(ulong Start, ulong? Default, string Reg, IRea
 public sealed class IdaHints
 {
     public IReadOnlyDictionary<ulong, ulong> Functions { get; }
-    public IReadOnlySet<ulong> Noreturn { get; }
+    public ISet<ulong> Noreturn { get; }
     public IReadOnlyDictionary<ulong, IdaSwitchHint> Switches { get; }
     public IReadOnlyDictionary<ulong, string> IcallThunks { get; }
     public IReadOnlyDictionary<ulong, string> Symbols { get; }
 
     public IdaHints(
         IReadOnlyDictionary<ulong, ulong> functions,
-        IReadOnlySet<ulong> noreturn,
+        ISet<ulong> noreturn,
         IReadOnlyDictionary<ulong, IdaSwitchHint> switches,
         IReadOnlyDictionary<ulong, string> icallThunks,
         IReadOnlyDictionary<ulong, string> symbols)

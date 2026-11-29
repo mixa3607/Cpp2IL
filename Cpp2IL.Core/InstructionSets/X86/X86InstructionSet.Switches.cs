@@ -20,7 +20,7 @@ public partial class X86InstructionSet
 
     private SwitchPlan? DetectRvaSwitches(List<Instruction> x86Insns, MethodAnalysisContext context)
     {
-        var validIps = new HashSet<ulong>(x86Insns.Count);
+        var validIps = new HashSet<ulong>();
         var branchTargets = new HashSet<ulong>();
         foreach (var insn in x86Insns)
         {

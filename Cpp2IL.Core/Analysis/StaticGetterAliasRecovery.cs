@@ -220,7 +220,8 @@ public static class StaticGetterAliasRecovery
         if (field == null)
             return null;
 
-        if (!field.Name.StartsWith('<') || !field.Name.EndsWith(">k__BackingField", StringComparison.Ordinal))
+        if (!field.Name.StartsWith("<", StringComparison.Ordinal)
+            || !field.Name.EndsWith(">k__BackingField", StringComparison.Ordinal))
             return null;
 
         var propName = field.Name[1..^">k__BackingField".Length];

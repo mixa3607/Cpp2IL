@@ -273,9 +273,9 @@ public static class ConstantFolder
 
         return operand switch
         {
-            FloatLiteral single when BitConverter.SingleToUInt32Bits(single.Value) == 0x80000000u
+            FloatLiteral single when NumericBits.SingleToUInt32Bits(single.Value) == 0x80000000u
                 => systemTypes.SystemSingleType,
-            DoubleLiteral @double when BitConverter.DoubleToUInt64Bits(@double.Value) == 0x8000000000000000UL
+            DoubleLiteral @double when NumericBits.DoubleToUInt64Bits(@double.Value) == 0x8000000000000000UL
                 => systemTypes.SystemDoubleType,
             _ => null,
         };
@@ -283,8 +283,8 @@ public static class ConstantFolder
 
     private static bool IsZeroFloatLiteral(IOperand operand) => operand switch
     {
-        FloatLiteral single => BitConverter.SingleToUInt32Bits(single.Value) == 0u,
-        DoubleLiteral @double => BitConverter.DoubleToUInt64Bits(@double.Value) == 0ul,
+        FloatLiteral single => NumericBits.SingleToUInt32Bits(single.Value) == 0u,
+        DoubleLiteral @double => NumericBits.DoubleToUInt64Bits(@double.Value) == 0ul,
         _ => false,
     };
 

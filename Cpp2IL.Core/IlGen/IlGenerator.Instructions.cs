@@ -575,7 +575,7 @@ public static partial class IlGenerator
 
     private static bool SameParameterSignature(MethodAnalysisContext constructor, MethodAnalysisContext other) =>
         constructor.Parameters.Count == other.Parameters.Count
-        && constructor.Parameters.Zip(other.Parameters)
+        && constructor.Parameters.Zip(other.Parameters, (first, second) => (First: first, Second: second))
             .All(pair => pair.First.ParameterType.FullName == pair.Second.ParameterType.FullName);
 
     // A reference type whose instance can exist without a managed constructor. An abstract type
