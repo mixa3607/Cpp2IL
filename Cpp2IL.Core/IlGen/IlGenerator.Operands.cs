@@ -28,9 +28,13 @@ public static partial class IlGenerator
 
         var loadedType = LoadOperandValue(operand, method, locals, writeLine, expectedType);
 
-        // A stack slot is always 32 or 64 bits, so moving between the two widths needs an explicit
-        // conversion both for the consumer's signature and for the verifier.
-        if (IntegerWidthConversion(loadedType, expectedType) is { } conversion)
+        // Crossing between a value and a reference needs the box/unbox pair; the IL stack has no
+        // implicit conversion there, and the recovered types disagree with the signature otherwise.
+        if (ValueReferenceConversion(loadedType, expectedType) is { } valueConversion)
+            instructions.Add(valueConversion);
+        else if (ConstantBoxConversion(operand, method, expectedType) is { } constantConversion)
+            instructions.Add(constantConversion);
+        else if (IntegerWidthConversion(loadedType, expectedType) is { } conversion)
             instructions.Add(conversion);
         else if (IntegerToFloatConversion(loadedType, expectedType) is { } floatConversion)
             instructions.Add(floatConversion);
@@ -124,8 +128,7 @@ public static partial class IlGenerator
                 }
                 instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unmanaged memory load: " + operand));
                 instructions.Add(CilOpCodes.Call, writeLine);
-                instructions.Add(CilOpCodes.Ldc_I4_0);
-                instructions.Add(CilOpCodes.Conv_I);
+                PushPlaceholder(expectedType, instructions);
                 return null;
             case RuntimeMethodInfoAnalysisContext runtimeMethod:
                 // A delegate constructor takes its target as a native pointer, which is exactly ldftn.
@@ -136,8 +139,7 @@ public static partial class IlGenerator
                 }
 
                 //Not fully implemented, these basically shouldn't actually ever exist in the final IL.
-                instructions.Add(CilOpCodes.Ldc_I4_0);
-                instructions.Add(CilOpCodes.Conv_I);
+                PushPlaceholder(expectedType, instructions);
                 return null;
             case RuntimeFieldInfoAnalysisContext runtimeField:
                 // fieldof(F), e.g. the handle InitializeArray takes.
@@ -147,13 +149,11 @@ public static partial class IlGenerator
                     return null;
                 }
 
-                instructions.Add(CilOpCodes.Ldc_I4_0);
-                instructions.Add(CilOpCodes.Conv_I);
+                PushPlaceholder(expectedType, instructions);
                 return null;
             case RuntimeClassTypeAnalysisContext or RuntimeTypeAnalysisContext or RgctxTableTypeAnalysisContext
                 or MethodRgctxTableTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext:
-                instructions.Add(CilOpCodes.Ldc_I4_0);
-                instructions.Add(CilOpCodes.Conv_I);
+                PushPlaceholder(expectedType, instructions);
                 return null;
             case TypeAnalysisContext type:
                 //typeof(T)
@@ -243,6 +243,28 @@ public static partial class IlGenerator
         return null;
     }
 
+    // A constant stored straight into a reference-typed slot is a boxed value; the operand carries no
+    // type of its own for the generic conversion above to key on.
+    private static CilInstruction? ConstantBoxConversion(IOperand operand, MethodDefinition method, TypeAnalysisContext? expectedType)
+    {
+        if (expectedType is not { IsValueType: false }
+            || expectedType is ByRefTypeAnalysisContext or PointerTypeAnalysisContext
+            or GenericParameterTypeAnalysisContext)
+            return null;
+
+        var factory = method.DeclaringModule!.CorLibTypeFactory;
+
+        return operand switch
+        {
+            Immediate { Value: not 0 and >= int.MinValue and <= int.MaxValue } =>
+                new CilInstruction(CilOpCodes.Box, factory.Int32.ToTypeDefOrRef()),
+            Immediate { Value: not 0 } => new CilInstruction(CilOpCodes.Box, factory.Int64.ToTypeDefOrRef()),
+            FloatLiteral => new CilInstruction(CilOpCodes.Box, factory.Single.ToTypeDefOrRef()),
+            DoubleLiteral => new CilInstruction(CilOpCodes.Box, factory.Double.ToTypeDefOrRef()),
+            _ => null,
+        };
+    }
+
     // A float-typed consumer of an integer value needs the numeric conversion: the lifter produces the
     // constant or the register as an integer, and the CIL cannot read it as a float without one.
     private static CilOpCode? IntegerToFloatConversion(TypeAnalysisContext? loadedType, TypeAnalysisContext? expectedType)
@@ -256,6 +278,35 @@ public static partial class IlGenerator
             "System.Double" => CilOpCodes.Conv_R8,
             _ => null,
         };
+    }
+
+    // The IL stack does not convert between a value and a reference by itself, so a value flowing into
+    // an object slot is boxed and an object consumed as a value is unboxed. Both sides are recovered
+    // types: the disagreement is what the original `box`/`unbox.any` left behind.
+    private static CilInstruction? ValueReferenceConversion(TypeAnalysisContext? loadedType, TypeAnalysisContext? expectedType)
+    {
+        if (loadedType == null || expectedType == null || ReferenceEquals(loadedType, expectedType))
+            return null;
+
+        var loadedIsValue = loadedType.IsValueType;
+        var expectedIsValue = expectedType.IsValueType;
+
+        if (loadedIsValue == expectedIsValue)
+            return null;
+
+        if (loadedType is ByRefTypeAnalysisContext or PointerTypeAnalysisContext
+            || expectedType is ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
+            return null;
+
+        // An open generic has no layout to box, and the caller's instantiation decides the form.
+        if (loadedType is GenericParameterTypeAnalysisContext || expectedType is GenericParameterTypeAnalysisContext)
+            return null;
+
+        var signature = (loadedIsValue ? loadedType : expectedType).ToTypeSignature().ToTypeDefOrRef();
+
+        return loadedIsValue
+            ? new CilInstruction(CilOpCodes.Box, signature)
+            : new CilInstruction(CilOpCodes.Unbox_Any, signature);
     }
 
     // The width and signedness a value of this type has once it is a plain integer on the stack, or null
@@ -303,6 +354,27 @@ public static partial class IlGenerator
         }
 
         body.Instructions.Add(CilOpCodes.Ret);
+    }
+
+    // An operand the generator cannot express still has to leave the stack holding what the consumer
+    // expects, or the method stops verifying.
+    private static void PushPlaceholder(TypeAnalysisContext? expectedType, CilInstructionCollection instructions)
+    {
+        if (expectedType is { IsValueType: false })
+        {
+            instructions.Add(CilOpCodes.Ldnull);
+            return;
+        }
+
+        switch (expectedType?.FullName)
+        {
+            case "System.Int64" or "System.UInt64": instructions.Add(CilOpCodes.Ldc_I8, 0L); return;
+            case "System.Single": instructions.Add(CilOpCodes.Ldc_R4, 0f); return;
+            case "System.Double": instructions.Add(CilOpCodes.Ldc_R8, 0d); return;
+        }
+
+        instructions.Add(CilOpCodes.Ldc_I4_0);
+        instructions.Add(CilOpCodes.Conv_I);
     }
 
     private static void PushDefaultOf(TypeAnalysisContext type, CilInstructionCollection instructions)
