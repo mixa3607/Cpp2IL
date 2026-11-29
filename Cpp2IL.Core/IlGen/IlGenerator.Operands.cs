@@ -246,7 +246,11 @@ public static partial class IlGenerator
     private static TypeAnalysisContext? TryLoadLeadingScalarField(IOperand operand, TypeAnalysisContext? expectedType,
         MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals)
     {
-        if (expectedType?.FullName is not ("System.Single" or "System.Double"))
+        // A single scalar lane is what the native code reads, so a float, an integer, a boolean or an
+        // enum the caller expects is that field; a struct the caller expects must stay a whole struct.
+        if (expectedType is not { } expected
+            || !(expected.FullName is "System.Single" or "System.Double"
+                 || expected is { IsValueType: true } && (expected.Type.IsIl2CppPrimitive() || expected.IsEnumType)))
             return null;
 
         var structType = operand switch
@@ -257,8 +261,8 @@ public static partial class IlGenerator
         };
 
         if (structType is not { IsValueType: true } || structType.IsEnumType || structType.Type.IsIl2CppPrimitive()
-            || structType.FullName == expectedType.FullName
-            || MetadataResolver.FindFieldChainForAccess(structType, 0, expectedType) is not { Count: > 0 } chain)
+            || structType.FullName == expected.FullName
+            || MetadataResolver.FindFieldChainForAccess(structType, 0, expected) is not { Count: > 0 } chain)
             return null;
 
         var instructions = method.CilMethodBody!.Instructions;

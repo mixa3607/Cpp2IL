@@ -290,6 +290,28 @@ public static class WriteBarrierRecovery
         var sawPageShift = false;
         var reconverges = false;
 
+        // Blocks the barrier can reach. A block in here that some other path can also enter is shared
+        // with the untaken arm: the barrier hands control to it, but it is post-barrier code and must
+        // not be deleted. A property getter's `if (field != null) goto reload` merges into exactly
+        // such a block, so the region has to end before it and continue there instead.
+        var reachable = new HashSet<Block>();
+        var pending = new Queue<Block>();
+        pending.Enqueue(barrierEntry);
+
+        while (pending.Count > 0 && reachable.Count < 256)
+        {
+            var block = pending.Dequeue();
+            if (block == merge || block == guard || block == cfg.EntryBlock || block == cfg.ExitBlock
+                || !reachable.Add(block))
+                continue;
+
+            foreach (var successor in block.Successors)
+                pending.Enqueue(successor);
+        }
+
+        var shared = new HashSet<Block>(reachable.Where(block =>
+            block.Predecessors.Any(predecessor => predecessor != guard && predecessor != merge && !reachable.Contains(predecessor))));
+
         // Where the untaken arm leads. A barrier arm is allowed to rejoin it one or more blocks
         // further on instead of jumping straight back to the guard, so anything reachable from the
         // merge without passing back through the guard or the barrier entry is post-barrier code.
@@ -324,12 +346,19 @@ public static class WriteBarrierRecovery
             if (block == cfg.EntryBlock || block == cfg.ExitBlock || block == guard)
                 return null;
 
+            if (shared.Contains(block))
+            {
+                continuations.Add(block);
+                reconverges = true;
+                continue;
+            }
+
             if (!region.Add(block))
                 continue;
 
             if (EndsInReturn(block))
             {
-                if (!EndsInReturn(merge) || !TailBlockMatchesMerge(block, merge, guard, definitions))
+                if (!EndsInReturn(merge) || !TailBlockMatchesMerge(block, merge, guard, cfg, definitions))
                     return null;
 
                 sawReturnTail = true;
@@ -375,17 +404,45 @@ public static class WriteBarrierRecovery
     private static bool EndsInReturn(Block block) 
         => block.Instructions.Count > 0 && block.Instructions[^1].OpCode == OpCode.Return;
 
-    private static bool TailBlockMatchesMerge(Block tail, Block merge, Block guard, Dictionary<LocalVariable, ISIL.Instruction> definitions)
+    private static bool TailBlockMatchesMerge(Block tail, Block merge, Block guard, ISILControlFlowGraph cfg, Dictionary<LocalVariable, ISIL.Instruction> definitions)
     {
         var tailInstructions = tail.Instructions.Where(i => i.OpCode != OpCode.Nop).ToList();
         var mergeInstructions = merge.Instructions.Where(i => i.OpCode is not (OpCode.Nop or OpCode.Phi)).ToList();
+        var reloads = CollectStoredReloads(guard, cfg);
 
-        if (tailInstructions.Count != mergeInstructions.Count)
+        // The return tail can repeat barrier bookkeeping that the untaken arm does not need. The most
+        // common case is a reload of the very slot the store before the branch just wrote - a field
+        // setter that returns the value it stored reads the field back after the card marking - so a
+        // reload of that slot stands for the stored value. A barrier tail may also repeat arithmetic
+        // the merge arm folded away, so allow the prefix to be any run of barrier instructions.
+        for (var start = 0; start < tailInstructions.Count; start++)
+        {
+            if (start > 0)
+            {
+                var bitmapStore = false;
+                var pageShift = false;
+
+                if (!IsBarrierInstruction(tailInstructions[start - 1], ref bitmapStore, ref pageShift))
+                    return false;
+            }
+
+            if (TailInstructionsMatch(tailInstructions, start, mergeInstructions, reloads, merge, guard, definitions))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool TailInstructionsMatch(List<ISIL.Instruction> tailInstructions, int start, List<ISIL.Instruction> mergeInstructions,
+        Dictionary<(IOperand?, long, IOperand?, int), IOperand> reloads, Block merge, Block guard,
+        Dictionary<LocalVariable, ISIL.Instruction> definitions)
+    {
+        if (tailInstructions.Count - start != mergeInstructions.Count)
             return false;
 
-        for (var i = 0; i < tailInstructions.Count; i++)
+        for (var i = 0; i < mergeInstructions.Count; i++)
         {
-            var a = tailInstructions[i];
+            var a = tailInstructions[start + i];
             var b = mergeInstructions[i];
 
             if (a.OpCode != b.OpCode || a.Operands.Count != b.Operands.Count)
@@ -393,7 +450,7 @@ public static class WriteBarrierRecovery
 
             for (var j = 0; j < a.Operands.Count; j++)
             {
-                if (!EquivalentOperands(a.Operands[j], b.Operands[j], merge, guard, definitions))
+                if (!EquivalentOperands(a.Operands[j], b.Operands[j], reloads, merge, guard, definitions))
                     return false;
             }
         }
@@ -401,10 +458,47 @@ public static class WriteBarrierRecovery
         return true;
     }
 
-    private static bool EquivalentOperands(IOperand tailOperand, IOperand mergeOperand, Block merge, Block guard, Dictionary<LocalVariable, ISIL.Instruction> definitions)
+    // A slot written exactly once in the whole method is still holding that value when it is read
+    // back later, whatever ran in between.
+    private static Dictionary<(IOperand?, long, IOperand?, int), IOperand> CollectStoredReloads(Block guard, ISILControlFlowGraph cfg)
     {
-        var a = ChaseCopies(tailOperand, definitions);
-        var b = ResolveMergePhi(ChaseCopies(mergeOperand, definitions), merge, guard, definitions);
+        var reloads = new Dictionary<(IOperand?, long, IOperand?, int), IOperand>();
+        var writes = new Dictionary<(IOperand?, long, IOperand?, int), int>();
+
+        foreach (var instruction in cfg.Instructions)
+        {
+            if (instruction.OpCode != OpCode.Move || instruction.Destination is not MemoryOperand slot)
+                continue;
+
+            var key = MemorySlot(slot);
+            writes[key] = writes.TryGetValue(key, out var count) ? count + 1 : 1;
+        }
+
+        if (writes.Count == 0)
+            return reloads;
+
+        foreach (var instruction in guard.Instructions)
+        {
+            if (instruction.OpCode != OpCode.Move
+                || instruction.Destination is not MemoryOperand slot
+                || instruction.Operands is not [_, { } source])
+                continue;
+
+            var key = MemorySlot(slot);
+            if (writes[key] == 1)
+                reloads[key] = source;
+        }
+
+        return reloads;
+    }
+
+    private static (IOperand?, long, IOperand?, int) MemorySlot(MemoryOperand operand) => (operand.Base, operand.Addend, operand.Index, operand.Scale);
+
+    private static bool EquivalentOperands(IOperand tailOperand, IOperand mergeOperand, Dictionary<(IOperand?, long, IOperand?, int), IOperand> reloads,
+        Block merge, Block guard, Dictionary<LocalVariable, ISIL.Instruction> definitions)
+    {
+        var a = ResolveValue(tailOperand, definitions, reloads);
+        var b = ResolveMergePhi(ResolveValue(mergeOperand, definitions, null), merge, guard, definitions);
 
         return (a, b) switch
         {
@@ -412,14 +506,15 @@ public static class WriteBarrierRecovery
             (Immediate ia, Immediate ib) => ia.Value == ib.Value,
             (StringLiteral sa, StringLiteral sb) => sa.Value == sb.Value,
             (MemoryOperand ma, MemoryOperand mb) => ma.Addend == mb.Addend && ma.Scale == mb.Scale
-                && EquivalentNullable(ma.Base, mb.Base, merge, guard, definitions)
-                && EquivalentNullable(ma.Index, mb.Index, merge, guard, definitions),
+                && EquivalentNullable(ma.Base, mb.Base, reloads, merge, guard, definitions)
+                && EquivalentNullable(ma.Index, mb.Index, reloads, merge, guard, definitions),
             _ => ReferenceEquals(a, b),
         };
     }
 
-    private static bool EquivalentNullable(IOperand? a, IOperand? b, Block merge, Block guard, Dictionary<LocalVariable, ISIL.Instruction> definitions) 
-        => a == null ? b == null : b != null && EquivalentOperands(a, b, merge, guard, definitions);
+    private static bool EquivalentNullable(IOperand? a, IOperand? b, Dictionary<(IOperand?, long, IOperand?, int), IOperand> reloads,
+        Block merge, Block guard, Dictionary<LocalVariable, ISIL.Instruction> definitions)
+        => a == null ? b == null : b != null && EquivalentOperands(a, b, reloads, merge, guard, definitions);
 
     private static IOperand ResolveMergePhi(IOperand operand, Block merge, Block guard, Dictionary<LocalVariable, ISIL.Instruction> definitions)
     {
@@ -446,6 +541,28 @@ public static class WriteBarrierRecovery
             operand = inner;
 
         return operand;
+    }
+
+    // Reads a copy chain as the value it was copied from, seeing through a read of a slot that can
+    // only ever hold what the guard stored into it.
+    private static IOperand ResolveValue(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions,
+        Dictionary<(IOperand?, long, IOperand?, int), IOperand>? reloads)
+    {
+        var hops = 0;
+
+        while (hops++ < 8)
+        {
+            if (reloads != null && operand is MemoryOperand slot && slot.Base != null && reloads.TryGetValue(MemorySlot(slot), out var stored))
+                operand = stored;
+            else if (operand is LocalVariable local
+                     && definitions.TryGetValue(local, out var definition)
+                     && definition is { OpCode: OpCode.Move, Operands: [_, { } source] })
+                operand = source;
+            else
+                break;
+        }
+
+        return ChaseCopies(operand, definitions);
     }
 
     private static bool IsBarrierInstruction(ISIL.Instruction instruction, ref bool sawBitmapStore, ref bool sawPageShift)

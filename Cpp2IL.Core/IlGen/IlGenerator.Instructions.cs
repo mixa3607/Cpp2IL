@@ -342,10 +342,17 @@ public static partial class IlGenerator
                 var floatType = FloatArithmeticType(instruction);
                 var floatConversion = ConvertedTypeOpCode(floatType);
 
-                LoadOperand(instruction.Operands[1], method, locals, writeLine, floatType);
+                // A comparison is only meaningful between operands of one type, so each side tells the
+                // other what to be. This is what makes `0xFFFFFF9C` a 32-bit -100 next to an int, and
+                // what makes a struct's offset-0 field be read next to an int literal.
+                var isComparison = instruction.OpCode is >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual;
+                var leftExpected = isComparison ? ComparisonSiblingType(instruction.Operands[2], context) : null;
+                var rightExpected = isComparison ? ComparisonSiblingType(instruction.Operands[1], context) : null;
+
+                LoadOperand(instruction.Operands[1], method, locals, writeLine, floatType ?? leftExpected);
                 if (floatConversion is { } conv1)
                     instructions.Add(conv1);
-                LoadOperand(instruction.Operands[2], method, locals, writeLine, floatType ?? instruction.ResultTypeHint);
+                LoadOperand(instruction.Operands[2], method, locals, writeLine, floatType ?? rightExpected ?? instruction.ResultTypeHint);
                 if (floatConversion is { } conv2)
                     instructions.Add(conv2);
 
@@ -495,4 +502,24 @@ public static partial class IlGenerator
             "System.Int64" => CilOpCodes.Conv_I8,
             _ => null,
         };
+
+    // A comparison can only compare like with like, so each side tells the other what to be: an int
+    // operand makes its sibling a 32-bit int (so 0xFFFFFF9C is -100 rather than a widened long), and a
+    // struct compared against an int is read through its own offset-0 field. A non-scalar struct says
+    // nothing, and a zero literal says nothing either - `x == 0` against a reference is a null test.
+    private static TypeAnalysisContext? ComparisonSiblingType(IOperand operand, MethodAnalysisContext context) => operand switch
+    {
+        LocalVariable { Type: { } local } => ScalarOrReferenceType(local),
+        FieldReference field => ScalarOrReferenceType(field.Field.FieldType),
+        ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: { } element } } => ScalarOrReferenceType(element),
+        MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } }
+            => ScalarOrReferenceType(referent),
+        Immediate { Value: not 0 and >= int.MinValue and <= 4294967295L } => context.AppContext.SystemTypes.SystemInt32Type,
+        _ => null,
+    };
+
+    private static TypeAnalysisContext? ScalarOrReferenceType(TypeAnalysisContext type) =>
+        !type.IsValueType || type.IsEnumType || type.Type is { } il2CppType && il2CppType.IsIl2CppPrimitive()
+            ? type
+            : null;
 }

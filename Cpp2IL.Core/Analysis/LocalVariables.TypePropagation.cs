@@ -339,11 +339,11 @@ public static partial class LocalVariables
 
         // Indexed native reads of a struct array may read an interior field. Leave
         // those to ArrayRecovery, which proves the element stride and field offset.
-        if (destination is LocalVariable { Type: null } elementDest
+        if (destination is LocalVariable elementDest
             && source is MemoryOperand { Base: LocalVariable { Type: SzArrayTypeAnalysisContext { ElementType: { } elementType } } } elementAccess
             && ArrayRecovery.HasScalarElements(elementType, method.AppContext.Binary.PointerSizeBytes)
             && (elementAccess.Index != null || elementAccess.Addend >= 4L * method.AppContext.Binary.PointerSizeBytes))
-            return SetTypeIfUnknown(elementDest, elementType);
+            return TypeResult(elementDest, elementType);
 
         // Move local, [byref]: dereferencing a managed pointer to a reference type yields that referent
         // (a struct byref accesses fields directly with no deref, so this only fires for class referents).

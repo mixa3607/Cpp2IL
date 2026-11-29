@@ -212,7 +212,7 @@ public static class InjectedCheckRemover
     {
         if (MetadataResolver.ChaseCopies(defs, tested) is not LocalVariable result || !defs.TryGetValue(result, out var call)
             || call is not { OpCode: OpCode.Call, Operands: [StringLiteral { Value: "il2cpp_vm_object_is_inst" }, _, var value, var elementClass, ..] }
-            || !guard.Instructions.Contains(call)
+            || !InstructionReachesGuard(call, guard)
             || ExactTypeCastRecovery.ChaseMoves(elementClass, defs) is not MemoryOperand { Addend: 0x40, Index: null, Scale: 0, Base: LocalVariable klass }
             || ExactTypeCastRecovery.ChaseMoves(klass, defs) is not MemoryOperand { Addend: 0, Index: null, Scale: 0, Base: LocalVariable array }
             || MetadataResolver.ChaseCopies(defs, array) is not LocalVariable arrayRoot
@@ -228,37 +228,93 @@ public static class InjectedCheckRemover
         {
             foreach (var instruction in block.Instructions)
             {
-                if (instruction is { OpCode: OpCode.Move, Operands: [var target, var stored] }
-                    && Equals(StoreValueOnEdge(stored, block, incoming, defs), valueRoot))
+                if (StoresValueInto(instruction, block, incoming, arrayRoot, valueRoot, defs))
                 {
-                    var storeArray = target switch
-                    {
-                        ArrayAccess access => access.Array,
-                        MemoryOperand { Base: LocalVariable b, Index: null, Scale: 0, Addend: >= 0x20 } m
-                            when m.Addend % 8 == 0 => b,
-                        MemoryOperand { Base: LocalVariable b, Index: not null, Scale: 8, Addend: 0x20 } => b,
-                        _ => null,
-                    };
-                    if (storeArray != null && ReferenceEquals(MetadataResolver.ChaseCopies(defs, storeArray), arrayRoot))
-                    {
-                        call.OpCode = OpCode.Move;
-                        call.SetOperands(result, value);
-                        return true;
-                    }
+                    call.OpCode = OpCode.Move;
+                    call.SetOperands(result, value);
+                    return true;
                 }
 
-                if (instruction.OpCode is OpCode.Nop or OpCode.Phi or OpCode.Jump
-                    || instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate] })
+                // Only trivia may run first, plus pure flag arithmetic: the bounds check il2cpp pairs
+                // with the store is one of those comparisons and cannot be observed on its own.
+                if (instruction.OpCode is OpCode.Nop or OpCode.Phi or OpCode.Jump or OpCode.ConditionalJump
+                    || instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate] }
+                    || instruction.OpCode is >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual && instruction.Destination is LocalVariable)
                     continue;
 
                 return false;
             }
+
             if (block.Successors.Count != 1)
                 break;
             incoming = block;
         }
+
         return false;
     }
+
+    // The call the test reads can be in the guard itself or in the straight-line run of blocks that
+    // feeds it - lifting spills the comparison into its own block once the call has many arguments.
+    private static bool InstructionReachesGuard(Instruction instruction, Block guard)
+    {
+        var block = guard;
+
+        for (var hops = 0; block != null && hops < 16; hops++)
+        {
+            if (block.Instructions.Contains(instruction))
+                return true;
+
+            block = block.Predecessors is [var only] ? only : null;
+        }
+
+        return false;
+    }
+
+    private static bool StoresValueInto(Instruction instruction, Block block, Block predecessor, LocalVariable arrayRoot,
+        IOperand? valueRoot, Dictionary<LocalVariable, Instruction> defs)
+    {
+        switch (instruction)
+        {
+            case { OpCode: OpCode.Move, Operands: [var target, var stored] }:
+                if (!Equals(StoreValueOnEdge(stored, block, predecessor, defs), valueRoot))
+                    return false;
+
+                return target switch
+                {
+                    ArrayAccess access => IsArrayLocal(access.Array, arrayRoot, defs),
+                    MemoryOperand memory => MemoryTargetsArray(memory, arrayRoot, defs),
+                    _ => false,
+                };
+
+            // An array store il2cpp left as a helper call takes the array, the element index and the
+            // value in that order.
+            case { OpCode: OpCode.Call or OpCode.CallVoid }:
+                for (var i = 0; i + 2 < instruction.Operands.Count; i++)
+                {
+                    if (IsArrayLocal(instruction.Operands[i], arrayRoot, defs)
+                        && Equals(StoreValueOnEdge(instruction.Operands[i + 2], block, predecessor, defs), valueRoot))
+                        return true;
+                }
+
+                return false;
+
+            default:
+                return false;
+        }
+    }
+
+    // A folded array element access addresses the array's data area, so the array is one end of the
+    // addressing mode - which end depends on how the lifter folded the element offset.
+    private static bool MemoryTargetsArray(MemoryOperand memory, LocalVariable arrayRoot, Dictionary<LocalVariable, Instruction> defs)
+    {
+        if (IsArrayLocal(memory.Base, arrayRoot, defs))
+            return memory.Index != null || memory is { Scale: 0, Addend: >= 0x20 };
+
+        return memory.Index != null && IsArrayLocal(memory.Index, arrayRoot, defs);
+    }
+
+    private static bool IsArrayLocal(IOperand? operand, LocalVariable arrayRoot, Dictionary<LocalVariable, Instruction> defs) =>
+        operand != null && ReferenceEquals(MetadataResolver.ChaseCopies(defs, operand), arrayRoot);
 
     private static IOperand? StoreValueOnEdge(IOperand value, Block block, Block predecessor, Dictionary<LocalVariable, Instruction> defs)
     {
@@ -273,10 +329,28 @@ public static class InjectedCheckRemover
     private static bool IsReferenceArray(LocalVariable array, Dictionary<LocalVariable, Instruction> defs)
     {
         var type = array.Type as SzArrayTypeAnalysisContext;
-        if (type == null && defs.TryGetValue(array, out var definition)
-            && definition is { OpCode: OpCode.Call,
-                Operands: [StringLiteral { Value: "SzArrayNew" or "il2cpp_vm_array_new_specific" or "il2cpp_array_new_specific" }, _, SzArrayTypeAnalysisContext allocated, ..] })
-            type = allocated;
+
+        if (type == null && defs.TryGetValue(array, out var definition))
+        {
+            switch (definition)
+            {
+                // An array the code allocated itself names its element type.
+                case { OpCode: OpCode.Call,
+                    Operands: [StringLiteral { Value: "SzArrayNew" or "il2cpp_vm_array_new_specific" or "il2cpp_array_new_specific" }, _, var allocated, ..] }
+                    when ExactTypeCastRecovery.ChaseMoves(allocated, defs) is SzArrayTypeAnalysisContext allocatedArray:
+                    type = allocatedArray;
+                    break;
+
+                // Otherwise the signature it came from does; the element type is resolved lazily.
+                case { OpCode: OpCode.Call, Operands: [MethodAnalysisContext { ReturnType: SzArrayTypeAnalysisContext returned }, ..] }:
+                    type = returned;
+                    break;
+
+                case { OpCode: OpCode.Move, Operands: [_, FieldReference { Field.FieldType: SzArrayTypeAnalysisContext fieldArray }] }:
+                    type = fieldArray;
+                    break;
+            }
+        }
 
         return type?.ElementType is { IsValueType: false }
             and not (PointerTypeAnalysisContext or ByRefTypeAnalysisContext or GenericParameterTypeAnalysisContext);
