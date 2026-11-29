@@ -27,12 +27,14 @@ public static class InvokerRecovery
         VirtSlotInvoker,
         HiddenBufferVirtInvoker,
         InterfaceInvoker,
+        HiddenBufferInterfaceInvoker,
         SzArrayRefSet,
         ListRefGetItem,
         ListRefAdd,
     }
 
     private static readonly ConcurrentDictionary<ApplicationAnalysisContext, ConcurrentDictionary<ulong, WrapperKind>> Cache = new();
+    private static readonly ConcurrentDictionary<ApplicationAnalysisContext, ConcurrentDictionary<ulong, MethodAnalysisContext?>> HiddenInterfaceInvokers = new();
 
     public static bool Run(MethodAnalysisContext method) =>
         Run(method, MetadataResolver.GetSsaDefinitions(method.ControlFlowGraph!), late: false);
@@ -43,24 +45,7 @@ public static class InvokerRecovery
     /// definition are trusted to still name a value.
     /// </summary>
     internal static bool RunAfterTypesSettled(MethodAnalysisContext method) =>
-        Run(method, SingleDefinitions(method.ControlFlowGraph!), late: true);
-
-    private static Dictionary<LocalVariable, Instruction> SingleDefinitions(ISILControlFlowGraph cfg)
-    {
-        var definitions = new Dictionary<LocalVariable, Instruction>();
-        var ambiguous = new HashSet<LocalVariable>();
-        foreach (var instruction in cfg.Instructions)
-        {
-            if (instruction.Destination is not LocalVariable destination)
-                continue;
-            if (!definitions.TryAdd(destination, instruction))
-                ambiguous.Add(destination);
-        }
-
-        foreach (var local in ambiguous)
-            definitions.Remove(local);
-        return definitions;
-    }
+        Run(method, MetadataResolver.GetSingleDefinitions(method.ControlFlowGraph!), late: true);
 
     private static bool Run(MethodAnalysisContext method, Dictionary<LocalVariable, Instruction> defs, bool late)
     {
@@ -103,10 +88,15 @@ public static class InvokerRecovery
                         || TryRecoverTailPhiInvoker(method, cfg, instruction, defs, callingConventions, hiddenBuffer);
                     break;
                 case WrapperKind.VirtSlotInvoker:
-                    changed |= TryRecoverVirtSlotInvoker(instruction, defs, callingConventions);
+                    changed |= TryRecoverVirtSlotInvoker(instruction, defs, callingConventions)
+                        || late && TrySplitMergedSlotInvoker(cfg, instruction, defs, callingConventions, WrapperKind.VirtSlotInvoker);
                     break;
                 case WrapperKind.InterfaceInvoker:
-                    changed |= TryRecoverInterfaceInvoker(instruction, defs, callingConventions);
+                    changed |= TryRecoverInterfaceInvoker(instruction, defs, callingConventions)
+                        || late && TrySplitMergedSlotInvoker(cfg, instruction, defs, callingConventions, WrapperKind.InterfaceInvoker);
+                    break;
+                case WrapperKind.HiddenBufferInterfaceInvoker:
+                    changed |= TryRecoverHiddenBufferInterfaceInvoker(method, cfg, instruction, defs, callingConventions);
                     break;
                 case WrapperKind.SzArrayRefSet:
                     changed |= TryRecoverSzArraySet(instruction, defs);
@@ -221,6 +211,200 @@ public static class InvokerRecovery
         return RewriteWrapper(call, resolved, cc, prefixSlots: 2, isVirtual: true);
     }
 
+    /// <summary>
+    /// <c>InterfaceFuncInvoker0&lt;T&gt;::Invoke(retBuffer, obj)</c> for a T too large to return in
+    /// registers. The interface and slot are compiled into the wrapper rather than passed, so the
+    /// callee is read from its body; the caller's buffer is the first argument and the object the
+    /// fourth, after two unused prefix slots.
+    /// </summary>
+    private static bool TryRecoverHiddenBufferInterfaceInvoker(MethodAnalysisContext method, ISILControlFlowGraph cfg,
+        Instruction call, Dictionary<LocalVariable, Instruction> defs, BaseCallingConventionResolver cc)
+    {
+        var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (call.OpCode != OpCode.Call || call.Operands.Count < argBase + 4
+            || call.Operands[0] is not Immediate target || call.Destination is not LocalVariable echoed
+            || call.Operands[argBase + 3] is not LocalVariable
+            || ResolveHiddenBufferInterfaceInvoker(method.AppContext, target.UnsignedValue) is not { } resolved
+            || !cc.ReturnsViaHiddenBuffer(resolved)
+            || !IsReturnBufferAddress(defs, call.Operands[argBase]))
+            return false;
+
+        // The struct the callee wrote replaces the address the native return echoed. Only fold the
+        // reads if the echoed pointer is used for nothing else.
+        var reads = new List<(Instruction Instruction, int Index, int Addend)>();
+        foreach (var instruction in cfg.Instructions)
+        {
+            for (var index = 0; index < instruction.Operands.Count; index++)
+            {
+                if (instruction == call && index <= argBase + 3)
+                    continue;
+
+                switch (instruction.Operands[index])
+                {
+                    case ISIL.MemoryOperand { Base: LocalVariable baseLocal, Index: null } memory when baseLocal == echoed:
+                        if (MetadataResolver.FindFieldChain(resolved.ReturnType, false, memory.Addend) is not { } chain)
+                            return false;
+                        reads.Add((instruction, index, (int)memory.Addend));
+                        break;
+                    case LocalVariable used when used == echoed:
+                        return false;
+                }
+            }
+        }
+
+        if (reads.Count == 0)
+            return false;
+
+        // The native buffer is stack storage the lifter also used for unrelated values, so give the
+        // returned struct a local of its own instead of retyping that slot.
+        var name = $"hiddenBuffer{method.Locals.Count}";
+        var buffer = new LocalVariable(name, new ISIL.Register(null, name), resolved.ReturnType);
+        method.Locals.Add(buffer);
+
+        call.Destination = buffer;
+        foreach (var (instruction, index, addend) in reads)
+            instruction.SetOperand(index, new FieldReference(
+                MetadataResolver.FindFieldChain(resolved.ReturnType, false, addend)!, buffer, addend));
+
+        return RewriteWrapper(call, resolved, cc, prefixSlots: 2, isVirtual: true);
+    }
+
+    private static MethodAnalysisContext? ResolveHiddenBufferInterfaceInvoker(ApplicationAnalysisContext app, ulong address)
+    {
+        var cache = HiddenInterfaceInvokers.GetOrAdd(app, _ => new ConcurrentDictionary<ulong, MethodAnalysisContext?>());
+        return cache.GetOrAdd(address, candidate => ReadHiddenBufferInterfaceInvoker(app, candidate));
+    }
+
+    private static MethodAnalysisContext? ReadHiddenBufferInterfaceInvoker(ApplicationAnalysisContext app, ulong address)
+    {
+        var insns = X86Utils.GetMethodBodyAtVirtAddressNew(address, false, app);
+        if (insns.Count is < 8 or > 80)
+            return null;
+
+        var typeInfo = insns.FirstOrDefault(i => i.Mnemonic == Mnemonic.Mov && i.Op0Kind == OpKind.Register
+            && i.Op1Kind == OpKind.Memory && i.IsIPRelativeMemoryOperand);
+        if (!typeInfo.IsIPRelativeMemoryOperand
+            || app.LibCpp2IlContext.GetTypeGlobalByAddress(typeInfo.IPRelativeMemoryAddress) is not { } typeGlobal
+            || app.ResolveIl2CppType(typeGlobal) is not { } declaringInterface
+            || !(declaringInterface.IsInterface
+                || declaringInterface is GenericInstanceTypeAnalysisContext { GenericType.IsInterface: true }))
+            return null;
+
+        // The interface's vtable index is its offset in the receiver's class plus the constant
+        // slot the wrapper was generated for; only a slot other than the first is added.
+        var slot = 0;
+        for (var i = 0; i < insns.Count - 1; i++)
+        {
+            var index = insns[i];
+            if (index.Mnemonic != Mnemonic.Movsxd || index.Op1Kind != OpKind.Memory || index.MemoryIndexScale != 8)
+                continue;
+
+            var add = insns[i + 1];
+            if (add.Mnemonic == Mnemonic.Add && add.Op0Kind == OpKind.Register
+                && add.Op1Kind is OpKind.Immediate8 or OpKind.Immediate32)
+                slot = (int)add.GetImmediate(1);
+            break;
+        }
+
+        var resolved = InterfaceDispatchRecovery.ResolveInterfaceSlot(declaringInterface, slot);
+        return resolved is { IsStatic: false, Parameters.Count: 0, ReturnType.IsValueType: true } ? resolved : null;
+    }
+
+    // A hidden return buffer is the address of stack storage, passed directly or through a carrier.
+    private static bool IsReturnBufferAddress(Dictionary<LocalVariable, Instruction> defs, IOperand operand) => operand switch
+    {
+        AddressOf { Target: LocalVariable } => true,
+        LocalVariable carrier when defs.TryGetValue(carrier, out var definition)
+            && definition is { OpCode: OpCode.Move, Operands: [_, AddressOf { Target: LocalVariable }] } => true,
+        _ => false,
+    };
+
+    /// <summary>
+    /// Branches that only choose which interface or vtable slot to invoke leave one shared call
+    /// block receiving the slot through a phi or a merged local. Give every incoming edge its own
+    /// call with that edge's constant, so each one names the method it reached.
+    /// </summary>
+    private static bool TrySplitMergedSlotInvoker(ISILControlFlowGraph cfg, Instruction call,
+        Dictionary<LocalVariable, Instruction> defs, BaseCallingConventionResolver cc, WrapperKind kind)
+    {
+        var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
+        if (call.OpCode is not (OpCode.Call or OpCode.CallVoid) || call.Operands.Count <= argBase + 1
+            || call.Operands[argBase] is not LocalVariable slot
+            || cfg.FindBlockByInstruction(call) is not { Predecessors.Count: >= 2 } merge
+            // Hoisting the call requires that nothing in the merge block defines what it reads.
+            || merge.Instructions.TakeWhile(i => i.OpCode is not (OpCode.Phi or OpCode.Nop))
+                .FirstOrDefault() != call)
+            return false;
+
+        var pending = new List<(Block Predecessor, Instruction Edge)>();
+        foreach (var predecessor in merge.Predecessors)
+        {
+            if (predecessor.Successors is not [var successor] || successor != merge
+                || ReachingConstant(predecessor, slot, 0) is not { } constant)
+                return false;
+
+            // The clone reads the same raw argument registers, so has no tracked layout of its own.
+            var edge = new Instruction(call.Index, call.OpCode, call.Operands.ToList());
+            edge.SetOperand(argBase, new Immediate(constant));
+            cc.TrackRawArgumentLayout(edge);
+
+            var resolved = kind == WrapperKind.InterfaceInvoker
+                ? TryRecoverInterfaceInvoker(edge, defs, cc)
+                : TryRecoverVirtSlotInvoker(edge, defs, cc);
+            if (!resolved || edge.Operands[0] is not MethodAnalysisContext)
+                return false;
+
+            pending.Add((predecessor, edge));
+        }
+
+        foreach (var (predecessor, edge) in pending)
+        {
+            var index = predecessor.Instructions.Count;
+            if (index > 0 && !predecessor.Instructions[index - 1].IsFallThrough)
+                index--;
+            predecessor.Instructions.Insert(index, edge);
+            predecessor.CalculateBlockType();
+        }
+
+        call.OpCode = OpCode.Nop;
+        call.SetOperands();
+        return true;
+    }
+
+    // The one constant the slot holds on every way into the block, or null when they disagree.
+    private static long? ReachingConstant(Block block, LocalVariable local, int depth)
+    {
+        if (depth > 16)
+            return null;
+
+        for (var i = block.Instructions.Count - 1; i >= 0; i--)
+        {
+            var instruction = block.Instructions[i];
+            if (instruction.Destination is not LocalVariable written || !ReferenceEquals(written, local))
+                continue;
+
+            return instruction switch
+            {
+                { OpCode: OpCode.Move, Operands: [_, Immediate { Value: >= 0 and <= ushort.MaxValue } constant] } => constant.Value,
+                { OpCode: OpCode.Move, Operands: [_, LocalVariable copy] } => ReachingConstant(block, copy, depth + 1),
+                _ => null,
+            };
+        }
+
+        if (block.Predecessors.Count == 0)
+            return null;
+
+        long? agreed = null;
+        foreach (var predecessor in block.Predecessors)
+        {
+            if (ReachingConstant(predecessor, local, depth + 1) is not { } constant
+                || agreed != null && agreed != constant)
+                return null;
+            agreed = constant;
+        }
+        return agreed;
+    }
+
     private static bool TryRecoverSzArraySet(Instruction call, Dictionary<LocalVariable, Instruction> defs)
     {
         var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
@@ -276,23 +460,31 @@ public static class InvokerRecovery
     }
 
     // The slot-only virtual invoker indexes the receiver's vtable directly, so the slot names the
-    // method without a MethodInfo argument.
+    // method without a MethodInfo argument. It passes no parameters, so the callee is
+    // parameterless; a struct return too large for a register would need a buffer it never passes.
     private static bool TryRecoverVirtSlotInvoker(Instruction call, Dictionary<LocalVariable, Instruction> defs,
         BaseCallingConventionResolver cc)
     {
         var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
         if (call.Operands.Count <= argBase + 1
             || ResolveArgument(defs, call.Operands[argBase]) is not Immediate { Value: >= 0 and <= ushort.MaxValue } slot
-            || MetadataResolver.ChaseCopies(defs, call.Operands[argBase + 1]) is not LocalVariable { Type: { } receiverType })
+            || ReceiverType(defs, call.Operands[argBase + 1]) is not { } receiverType)
             return false;
 
-        // VoidActionInvoker0 is only emitted for a parameterless void virtual method.
         var resolved = MetadataResolver.ResolveVirtualSlot(receiverType, (int)slot.Value);
-        if (resolved is not { IsStatic: false, IsVoid: true, Parameters.Count: 0 })
+        if (resolved is not { IsStatic: false, Parameters.Count: 0 } || cc.ReturnsViaHiddenBuffer(resolved))
             return false;
 
         return RewriteWrapper(call, resolved, cc, prefixSlots: 1, isVirtual: true);
     }
+
+    private static TypeAnalysisContext? ReceiverType(Dictionary<LocalVariable, Instruction> defs, IOperand operand) => operand switch
+    {
+        LocalVariable local => (MetadataResolver.ChaseCopies(defs, local) as LocalVariable ?? local).Type,
+        // A field already names its value, which is enough to pick the vtable.
+        ISIL.FieldReference { Field.FieldType.IsValueType: false } field => field.Field.FieldType,
+        _ => null,
+    };
 
     private static bool TryRecoverListMethod(Instruction call, Dictionary<LocalVariable, Instruction> defs, BaseCallingConventionResolver cc, string name)
     {
@@ -484,7 +676,7 @@ public static class InvokerRecovery
             return methodInfoRegister == IcedReg.RDX ? WrapperKind.HiddenBufferVirtInvoker : WrapperKind.VirtInvoker;
 
         if (hasInterfaceOffsets && hasInterfaceCount && hasShift4 && hasVtableAdd && hasInterfaceDispatch)
-            return WrapperKind.InterfaceInvoker;
+            return IsHiddenBufferInterfaceInvoker(insns) ? WrapperKind.HiddenBufferInterfaceInvoker : WrapperKind.InterfaceInvoker;
 
         if (IsVirtSlotInvoker(insns))
             return WrapperKind.VirtSlotInvoker;
@@ -525,6 +717,12 @@ public static class InvokerRecovery
         && instructions.Count(i => i is { Mnemonic: Mnemonic.Mov, Op1Kind: OpKind.Memory, MemoryIndexScale: 8,
             MemoryDisplacement64: 0x138 or 0x140 }) == 2
         && instructions.Any(i => i is { Mnemonic: Mnemonic.Movzx, Op1Kind: OpKind.Register, Op1Register: IcedReg.CX });
+
+    // The hidden-buffer interface invoker copies the callee's result out of its own buffer, and
+    // takes its slot from the class's interface table rather than from a register argument.
+    private static bool IsHiddenBufferInterfaceInvoker(InstructionList instructions) =>
+        instructions.Any(i => i.Mnemonic == Mnemonic.Movups && i.Op0Kind == OpKind.Memory && i.Op1Kind == OpKind.Register)
+        && !instructions.Any(i => i is { Mnemonic: Mnemonic.Movzx, Op1Kind: OpKind.Register, Op1Register: IcedReg.CX });
 
     private static bool IsSzArrayRefSet(InstructionList instructions) =>
         instructions.Any(i => i.Mnemonic == Mnemonic.Cmp && i.MemoryBase == IcedReg.RCX

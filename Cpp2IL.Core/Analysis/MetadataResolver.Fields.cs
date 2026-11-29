@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -11,6 +12,10 @@ namespace Cpp2IL.Core.Analysis;
 
 public static partial class MetadataResolver
 {
+    // Il2CppClass::static_fields, the block a class's static field offsets are relative to.
+    private const long StaticFieldsOffset64 = 0xB8;
+    private const long StaticFieldsOffset32 = 0x5C;
+
     /// <summary>
     /// Replaces every <c>[base + addend]</c> memory operand whose base is a typed local with a
     /// <see cref="FieldReference"/> to the field at that offset. Returns whether any operand was
@@ -21,6 +26,7 @@ public static partial class MetadataResolver
     public static bool ResolveFieldOffsets(MethodAnalysisContext method, bool includeNested = false)
     {
         var changed = false;
+        List<(Block Block, Instruction Use, Instruction Read)>? leadReads = null;
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -37,7 +43,21 @@ public static partial class MetadataResolver
 
                 if (memory.Base is not LocalVariable { Type: { } localType } local
                     || memory.Addend is < 0 or > int.MaxValue)
+                {
+                    // `typeof(T)` in a register followed by klass->static_fields: name the handle
+                    // (and the storage it yields) so the reads through it resolve to T's statics.
+                    if (memory is { Index: null, Scale: 0, Base: LocalVariable { Type: null } untyped }
+                        && memory.Addend == (method.AppContext.Binary.is32Bit ? StaticFieldsOffset32 : StaticFieldsOffset64)
+                        && TypeHandleOf(method, untyped) is { } handle)
+                    {
+                        untyped.Type = new RuntimeClassTypeAnalysisContext(handle, handle.DeclaringAssembly);
+                        if (instruction is { OpCode: OpCode.Move, Destination: LocalVariable storage }
+                            && storage.Type is not StaticFieldStorageTypeAnalysisContext)
+                            storage.Type = new StaticFieldStorageTypeAnalysisContext(handle, handle.DeclaringAssembly);
+                        changed = true;
+                    }
                     continue;
+                }
 
                 var isStatic = localType is StaticFieldStorageTypeAnalysisContext;
                 var owner = localType switch
@@ -52,14 +72,92 @@ public static partial class MetadataResolver
                     continue;
 
                 if (FindFieldChain(owner, isStatic, memory.Addend, includeNested) is not { } chain)
+                {
+                    // klass->static_fields is not a managed field. Name the block the following
+                    // static field reads are offset into, as the type seeding does for earlier ones.
+                    if (!isStatic && memory.Addend == (method.AppContext.Binary.is32Bit ? StaticFieldsOffset32 : StaticFieldsOffset64)
+                        && localType is RuntimeClassTypeAnalysisContext { RepresentedType: var represented }
+                        && instruction is { OpCode: OpCode.Move, Destination: LocalVariable storage })
+                    {
+                        if (storage.Type is not StaticFieldStorageTypeAnalysisContext)
+                        {
+                            storage.Type = new StaticFieldStorageTypeAnalysisContext(represented, represented.DeclaringAssembly);
+                            changed = true;
+                        }
+                        continue;
+                    }
+
+                    // A struct value whose offset-zero field is a reference stands in for that
+                    // reference once the code extracts it: il2cpp loads a whole TargetModel into
+                    // an xmm register, moves the pointer at offset 0 out of it, and copy
+                    // propagation then reads [struct + 0x1C] for [DropData + 0x1C].
+                    if (!isStatic && TryResolveLeadReference(method, instruction, local, localType, (int)memory.Addend, includeNested)
+                        is { } lead)
+                    {
+                        instruction.SetOperand(i, lead.Reference);
+                        (leadReads ??= []).Add((lead.Block, instruction, lead.Read));
+                        changed = true;
+                    }
                     continue;
+                }
 
                 instruction.SetOperand(i, new FieldReference(chain, local, (int)memory.Addend));
                 changed = true;
             }
         }
 
+        if (leadReads != null)
+        {
+            foreach (var (block, use, read) in leadReads)
+            {
+                var index = block.Instructions.IndexOf(use);
+                block.Instructions.Insert(index < 0 ? block.Instructions.Count : index, read);
+            }
+        }
+
         return (includeNested && ResolveConditionalFieldLoads(method, inSsa: false)) | changed;
+    }
+
+    private static (FieldReference Reference, Block Block, Instruction Read)? TryResolveLeadReference(
+        MethodAnalysisContext method, Instruction instruction, LocalVariable local, TypeAnalysisContext localType,
+        int addend, bool includeNested)
+    {
+        if (localType is ByRefTypeAnalysisContext || !localType.IsValueType || localType.IsEnumType
+            || localType.Type.IsIl2CppPrimitive()
+            || FindExactField(localType, false, 0) is not { } lead
+            || lead.FieldType.IsValueType || lead.FieldType is GenericParameterTypeAnalysisContext
+            || FindFieldChain(lead.FieldType, false, addend, includeNested) is not { } inner
+            || method.ControlFlowGraph!.FindBlockByInstruction(instruction) is not { } block)
+            return null;
+
+        var name = $"leadField{method.Locals.Count}";
+        var receiver = new LocalVariable(name, new Register(null, name), lead.FieldType);
+        method.Locals.Add(receiver);
+
+        // Read the reference immediately before the use so the register still holds the same
+        // struct value the native access saw, whatever else redefines it in the block.
+        var read = new Instruction(-1, OpCode.Move, receiver, new FieldReference([lead], local, 0));
+        return (new FieldReference(inner, receiver, addend), block, read);
+    }
+
+    // The type a runtime handle local was loaded from, for handles introduced after type seeding.
+    // Branches that pick different types for the same handle make the static field they read
+    // ambiguous, and choosing one of them would name the wrong field.
+    private static TypeAnalysisContext? TypeHandleOf(MethodAnalysisContext method, LocalVariable local)
+    {
+        TypeAnalysisContext? handle = null;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction.Destination is not LocalVariable written || written != local)
+                continue;
+            if (instruction is not { OpCode: OpCode.Move, Operands: [_, TypeAnalysisContext candidate] }
+                || handle != null && handle.FullName != candidate.FullName)
+                return null;
+
+            handle = candidate;
+        }
+
+        return handle;
     }
 
     internal static bool ResolveConditionalFieldLoads(MethodAnalysisContext method, bool inSsa)
@@ -391,15 +489,18 @@ public static partial class MetadataResolver
 
     private static FieldAnalysisContext? FindExactField(TypeAnalysisContext owner, bool isStatic, long offset)
     {
-        if (!isStatic && owner is GenericInstanceTypeAnalysisContext instance)
-            return GenericInstanceFieldLayout.FindFieldAtOffset(instance, offset) is { } field ? OnOwner(field, owner) : null;
-        if (!isStatic && owner.GenericParameters.Count > 0)
-            return GenericInstanceFieldLayout.FindFieldAtOffset(owner, offset);
-
         // Keep the existing nearest declaring type's exact match, except for an
         // ambiguous field in an explicit-layout value type.
-        for (var current = owner; current != null; current = current.BaseType)
+        for (var current = owner; current != null; current = isStatic ? null : DispatchBaseType(current))
         {
+            if (!isStatic && IsGenericDefinition(current))
+            {
+                foreach (var (field, genericOffset) in EnumerateGenericFields(current))
+                    if (genericOffset == offset)
+                        return field;
+                continue;
+            }
+
             var matches = DeclaredFields(current, isStatic).Where(field => field.Offset == offset);
             var match = current.IsValueType && (current.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.ExplicitLayout
                 ? matches.Take(2).ToArray() is [var unique] ? unique : null
@@ -412,19 +513,127 @@ public static partial class MetadataResolver
 
     private static IEnumerable<(FieldAnalysisContext Field, long Offset)> EnumerateFields(TypeAnalysisContext owner, bool isStatic)
     {
-        if (!isStatic && (owner is GenericInstanceTypeAnalysisContext || owner.GenericParameters.Count > 0))
-        {
-            foreach (var (field, offset) in GenericInstanceFieldLayout.FieldsWithOffsets(owner))
-                yield return (OnOwner(field, owner), offset);
-            yield break;
-        }
-
         // Field offsets from metadata already have the object header removed for value types.
-        for (var current = owner; current != null; current = isStatic ? null : current.BaseType)
+        for (var current = owner; current != null; current = isStatic ? null : DispatchBaseType(current))
         {
+            if (!isStatic && IsGenericDefinition(current))
+            {
+                foreach (var entry in EnumerateGenericFields(current))
+                    yield return entry;
+                continue;
+            }
+
             foreach (var field in DeclaredFields(current, isStatic))
                 yield return (OnOwner(field, current), field.Offset);
         }
+    }
+
+    // Metadata carries no offsets for the fields of a generic type or its instances.
+    private static bool IsGenericDefinition(TypeAnalysisContext type)
+        => type is GenericInstanceTypeAnalysisContext || type.GenericParameters.Count > 0;
+
+    /// <summary>
+    /// The fields of a generic instance (or open definition) with the offsets il2cpp gives them.
+    /// Metadata reports zero for every such field, and the instantiated layout starts at the
+    /// base type's instance size: <c>ParameterOverride&lt;float&gt;.value</c> sits at 0x18, right
+    /// after the 0x18 bytes of its non-generic base, not at 0x14 where laying it out from the
+    /// object header would put it.
+    /// </summary>
+    private static IEnumerable<(FieldAnalysisContext Field, long Offset)> EnumerateGenericFields(TypeAnalysisContext owner)
+    {
+        var definition = (owner as GenericInstanceTypeAnalysisContext)?.GenericType ?? owner;
+        var arguments = (owner as GenericInstanceTypeAnalysisContext)?.GenericArguments ?? [];
+        var layout = new List<(FieldAnalysisContext Field, long Offset)>();
+        if (LayoutInstanceFields(definition, arguments, layout) == null)
+            yield break;
+
+        foreach (var (field, offset) in layout)
+            yield return (OnOwner(field, owner), offset);
+    }
+
+    // Lays out a generic definition's own instance fields on top of its instantiated base and
+    // returns where the layout ends, or null when a field's size is unknown.
+    private static long? LayoutInstanceFields(TypeAnalysisContext definition,
+        IReadOnlyList<TypeAnalysisContext> typeArguments, List<(FieldAnalysisContext Field, long Offset)> layout)
+    {
+        if (InstanceSizeBelow(definition, typeArguments) is not { } offset)
+            return null;
+
+        var pointerSize = definition.AppContext.Binary.PointerSizeBytes;
+        var alignment = 1L;
+        foreach (var field in definition.Fields)
+        {
+            if (field.IsStatic || (field.Attributes & FieldAttributes.Literal) != 0)
+                continue;
+
+            var fieldType = typeArguments.Count == 0
+                ? field.FieldType
+                : GenericInstantiation.Instantiate(field.FieldType, typeArguments, []);
+            var (size, fieldAlignment) = FieldSizeAndAlignment(fieldType, pointerSize);
+            if (size <= 0)
+                return null;
+
+            offset = (offset + fieldAlignment - 1) & ~(fieldAlignment - 1);
+            layout.Add((field, offset));
+            offset += size;
+            alignment = Math.Max(alignment, fieldAlignment);
+        }
+
+        // An allocated object is padded to pointer alignment; a struct only to its own.
+        return definition.IsValueType ? (offset + alignment - 1) & ~(alignment - 1) : (offset + pointerSize - 1) & ~(pointerSize - 1);
+    }
+
+    private static long? InstanceSizeBelow(TypeAnalysisContext definition, IReadOnlyList<TypeAnalysisContext> typeArguments)
+    {
+        var pointerSize = definition.AppContext.Binary.PointerSizeBytes;
+        // An unboxed value starts at zero; only a heap object sits behind the two-pointer header,
+        // and its base type's instance size already includes it.
+        if (definition.IsValueType || definition.BaseType is not { } baseType)
+            return definition.IsValueType ? 0 : 2L * pointerSize;
+
+        var inflated = typeArguments.Count == 0 ? baseType : GenericInstantiation.Instantiate(baseType, typeArguments, []);
+        if (inflated.Definition?.RawSizes is { instance_size: > 0 } sizes)
+            return sizes.instance_size;
+
+        var baseDefinition = (inflated as GenericInstanceTypeAnalysisContext)?.GenericType ?? inflated;
+        var baseArguments = (inflated as GenericInstanceTypeAnalysisContext)?.GenericArguments ?? [];
+        return LayoutInstanceFields(baseDefinition, baseArguments, []);
+    }
+
+    private static (long Size, long Alignment) FieldSizeAndAlignment(TypeAnalysisContext fieldType, int pointerSize)
+    {
+        if (fieldType is GenericParameterTypeAnalysisContext or PointerTypeAnalysisContext
+                or SzArrayTypeAnalysisContext or ByRefTypeAnalysisContext
+            || !fieldType.IsValueType)
+            return (pointerSize, pointerSize);
+
+        if (fieldType.IsEnumType
+            && fieldType.Fields.FirstOrDefault(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0) is { } underlying)
+            return FieldSizeAndAlignment(underlying.FieldType, pointerSize);
+
+        switch (fieldType.FullName)
+        {
+            case "System.Boolean" or "System.Byte" or "System.SByte":
+                return (1, 1);
+            case "System.Int16" or "System.UInt16" or "System.Char":
+                return (2, 2);
+            case "System.Int32" or "System.UInt32" or "System.Single":
+                return (4, 4);
+            case "System.Int64" or "System.UInt64" or "System.Double":
+                return (8, 8);
+            case "System.IntPtr" or "System.UIntPtr":
+                return (pointerSize, pointerSize);
+        }
+
+        var size = GenericInstanceFieldLayout.ValueTypeSize(fieldType, pointerSize);
+        if (size <= 0)
+            return (0, 0);
+
+        // A struct aligns to its most-aligned field, which the padded size divides.
+        var alignment = 1L;
+        while (alignment < 8 && size % (alignment * 2) == 0)
+            alignment *= 2;
+        return (size, alignment);
     }
 
     private static IEnumerable<FieldAnalysisContext> DeclaredFields(TypeAnalysisContext owner, bool isStatic)

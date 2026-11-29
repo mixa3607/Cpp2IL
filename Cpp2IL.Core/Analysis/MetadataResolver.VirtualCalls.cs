@@ -24,7 +24,7 @@ public static partial class MetadataResolver
         var vtableOffset = pointerSize == 8 ? VTableOffset64 : VTableOffset32;
         var invokeDataSize = 2L * pointerSize;
         var cfg = method.ControlFlowGraph!;
-        var definitions = GetSsaDefinitions(cfg);
+        var definitions = GetSingleDefinitions(cfg);
         var changed = false;
 
         foreach (var block in cfg.Blocks)
@@ -343,6 +343,28 @@ public static partial class MetadataResolver
                 if (instruction.Destination is LocalVariable local)
                     definitions[local] = instruction;
 
+        return definitions;
+    }
+
+    /// <summary>
+    /// The locals that still name exactly one value once SSA is gone. Removing SSA turns a phi
+    /// into one definition of the same local per incoming edge, and chasing the last one would
+    /// pair a value with a definition that does not reach its use.
+    /// </summary>
+    internal static Dictionary<LocalVariable, Instruction> GetSingleDefinitions(ISILControlFlowGraph cfg)
+    {
+        var definitions = new Dictionary<LocalVariable, Instruction>();
+        var ambiguous = new HashSet<LocalVariable>();
+        foreach (var instruction in cfg.Instructions)
+        {
+            if (instruction.Destination is not LocalVariable destination)
+                continue;
+            if (!definitions.TryAdd(destination, instruction))
+                ambiguous.Add(destination);
+        }
+
+        foreach (var local in ambiguous)
+            definitions.Remove(local);
         return definitions;
     }
 

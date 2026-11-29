@@ -476,8 +476,11 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         LocalVariables.TypeAddressedLocals(this);
         StackStructRecovery.Run(this);
         // The copy simplifier recreates FieldReference operands from their leaf, so expose
-        // nested chains after it has finished forwarding receivers.
-        while (LocalVariables.PropagateTypesSweep(this) | MetadataResolver.ResolveFieldOffsets(this, includeNested: true))
+        // nested chains after it has finished forwarding receivers. Array element typing and
+        // stack struct recovery also type receivers only now, long after the SSA fixpoint, so the
+        // virtual-call pass has to run here too or their dispatch stays indirect.
+        while (LocalVariables.PropagateTypesSweep(this) | MetadataResolver.ResolveFieldOffsets(this, includeNested: true)
+               | MetadataResolver.ResolveVirtualCalls(this))
         {
         }
 
@@ -485,7 +488,8 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         ArrayRecovery.Run(this);
 
         // Array element typing can expose additional managed receivers.
-        while (LocalVariables.PropagateTypesSweep(this) | MetadataResolver.ResolveFieldOffsets(this, includeNested: true))
+        while (LocalVariables.PropagateTypesSweep(this) | MetadataResolver.ResolveFieldOffsets(this, includeNested: true)
+               | MetadataResolver.ResolveVirtualCalls(this))
         {
         }
 
