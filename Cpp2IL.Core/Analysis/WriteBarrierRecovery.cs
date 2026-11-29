@@ -15,7 +15,9 @@ public static class WriteBarrierRecovery
 {
     private static readonly ConcurrentDictionary<ApplicationAnalysisContext, ulong> FlagAddressCache = new();
 
-    private record Candidate(Block Guard, Block Entry, Block Merge, HashSet<Block> Region);
+    // Region blocks may also rejoin the guard's untaken arm one or more blocks later instead of
+    // jumping straight back to it, so the blocks they hand control to are recorded separately.
+    private record Candidate(Block Guard, Block Entry, Block Merge, HashSet<Block> Region, HashSet<Block> Continuations);
 
     public static void Run(MethodAnalysisContext method)
     {
@@ -63,10 +65,13 @@ public static class WriteBarrierRecovery
             {
                 var candidate = candidates[i];
 
-                var valid = !union.Contains(candidate.Merge) && candidate.Region.All(block =>
-                    block.Predecessors.All(predecessor => guards.Contains(predecessor) || union.Contains(predecessor))
-                    && block.Successors.All(successor => union.Contains(successor) || merges.Contains(successor)
-                        || (successor == cfg.ExitBlock && EndsInReturn(block))));
+                var valid = !union.Contains(candidate.Merge)
+                    && candidate.Continuations.All(block => !union.Contains(block) && !guards.Contains(block))
+                    && candidate.Region.All(block =>
+                        block.Predecessors.All(predecessor => guards.Contains(predecessor) || union.Contains(predecessor))
+                        && block.Successors.All(successor => union.Contains(successor) || merges.Contains(successor)
+                            || candidate.Continuations.Contains(successor)
+                            || (successor == cfg.ExitBlock && EndsInReturn(block))));
 
                 if (valid)
                     continue;
@@ -87,24 +92,32 @@ public static class WriteBarrierRecovery
     {
         var union = new HashSet<Block>(candidates.SelectMany(c => c.Region));
 
-        // 1. Repair each merge's phis
-        foreach (var merge in candidates.Select(c => c.Merge).Distinct())
+        // 1. Repair every join the regions feed. A barrier can hand control back to the guard's
+        // untaken arm and continue from there, so the phi to fix is not always the guard's merge.
+        var repaired = new HashSet<Block>();
+        foreach (var block in union)
         {
-            for (var i = merge.Predecessors.Count - 1; i >= 0; i--)
+            foreach (var successor in block.Successors)
             {
-                if (!union.Contains(merge.Predecessors[i]))
+                if (union.Contains(successor) || !repaired.Add(successor))
                     continue;
 
-                foreach (var phi in merge.Instructions)
-                    if (phi.OpCode == OpCode.Phi && 1 + i < phi.Operands.Count)
-                        phi.RemoveOperandAt(1 + i);
+                for (var i = successor.Predecessors.Count - 1; i >= 0; i--)
+                {
+                    if (!union.Contains(successor.Predecessors[i]))
+                        continue;
 
-                merge.Predecessors.RemoveAt(i);
+                    foreach (var phi in successor.Instructions)
+                        if (phi.OpCode == OpCode.Phi && 1 + i < phi.Operands.Count)
+                            CollapsePhi(phi, i);
+
+                    successor.Predecessors.RemoveAt(i);
+                }
             }
         }
 
         // 2. Fold each guard so it goes straight to its merge.
-        foreach (var (guard, entry, merge, _) in candidates)
+        foreach (var (guard, entry, merge, _, _) in candidates)
         {
             guard.Successors.Remove(entry);
             entry.Predecessors.Remove(guard);
@@ -127,6 +140,18 @@ public static class WriteBarrierRecovery
             block.Predecessors.Clear();
             cfg.Blocks.Remove(block);
         }
+    }
+
+    // A phi left with a single incoming arm is just a copy, and SSA assumes a join has at least two.
+    private static void CollapsePhi(ISIL.Instruction phi, int predecessorIndex)
+    {
+        phi.RemoveOperandAt(1 + predecessorIndex);
+
+        if (phi.Operands is not [var destination, var onlyInput])
+            return;
+
+        phi.OpCode = OpCode.Move;
+        phi.SetOperands(destination, onlyInput);
     }
 
     private static ulong FindBarrierFlagAddress(ApplicationAnalysisContext appContext)
@@ -176,27 +201,81 @@ public static class WriteBarrierRecovery
     private static bool IsFlagValue(IOperand operand, ulong flagAddress, Dictionary<LocalVariable, ISIL.Instruction> definitions) =>
         AllPathsReach(operand, definitions, (op, _) => op is MemoryOperand { IsConstant: true } memory && (ulong)memory.Addend == flagAddress);
 
-    private static bool AllPathsReach(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions, System.Func<IOperand, ISIL.Instruction?, bool> accept, Dictionary<LocalVariable, bool>? memo = null)
+    // Every value flowing into the guard's condition must bottom out in an accepted definition. A
+    // reference store inside a loop has its flag load hoisted out of the loop, so the value the guard
+    // tests is a loop-header phi whose back edge comes from a phi at the end of the barrier region,
+    // which itself takes the hoisted value back. Such a cycle is not a failure: it only means the
+    // value's provenance is one of the non-cyclic leaves, so a back edge to a local still being
+    // resolved counts as accepted (its arms are checked once, at the first visit).
+    private static bool AllPathsReach(IOperand operand, Dictionary<LocalVariable, ISIL.Instruction> definitions, System.Func<IOperand, ISIL.Instruction?, bool> accept)
     {
-        if (operand is not LocalVariable local)
-            return accept(operand, null);
+        var visited = new HashSet<LocalVariable>();
+        var memo = new Dictionary<LocalVariable, bool>();
+        var memoIsSafe = new HashSet<LocalVariable>();
+        var sawLeaf = false;
+        var backEdges = 0;
 
-        memo ??= [];
-        if (memo.TryGetValue(local, out var known))
-            return known;
+        return Walk(operand) && sawLeaf;
 
-        if (memo.Count > 64 || !definitions.TryGetValue(local, out var definition))
-            return false;
-
-        memo[local] = false;
-        var result = definition switch
+        bool Walk(IOperand current)
         {
-            { OpCode: OpCode.Move or OpCode.Not, Operands: [_, { } source] } => AllPathsReach(source, definitions, accept, memo),
-            { OpCode: OpCode.Phi } => definition.Operands.Skip(1).All(input => AllPathsReach(input, definitions, accept, memo)),
-            _ => accept(local, definition),
-        };
-        memo[local] = result;
-        return result;
+            if (current is not LocalVariable local)
+            {
+                sawLeaf = true;
+                return accept(current, null);
+            }
+
+            if (memoIsSafe.Contains(local))
+                return memo[local];
+
+            if (!visited.Add(local))
+            {
+                backEdges++;
+                return true; // a back edge into the phi cycle being walked
+            }
+
+            var edgesBefore = backEdges;
+            bool result;
+
+            if (memo.Count > 64 || !definitions.TryGetValue(local, out var definition))
+                result = false;
+            else
+            {
+                switch (definition)
+                {
+                    case { OpCode: OpCode.Move or OpCode.Not, Operands: [_, { } source] }:
+                        result = Walk(source);
+                        break;
+                    case { OpCode: OpCode.Phi }:
+                        result = true;
+                        foreach (var input in definition.Operands.Skip(1))
+                        {
+                            if (!Walk(input))
+                            {
+                                result = false;
+                                break;
+                            }
+                        }
+
+                        break;
+                    default:
+                        result = accept(local, definition);
+                        if (result)
+                            sawLeaf = true; // an accepted definition is itself a leaf
+                        break;
+                }
+            }
+
+            visited.Remove(local);
+            memo[local] = result;
+
+            // A result reached through a back edge rests on an optimistic assumption about the value
+            // flowing around the loop, so it cannot be reused from a sibling path.
+            if (backEdges == edgesBefore)
+                memoIsSafe.Add(local);
+
+            return result;
+        }
     }
 
     private static Candidate? TryCollectRegion(ISILControlFlowGraph cfg, Block guard, Block barrierEntry, Block merge, Dictionary<LocalVariable, ISIL.Instruction> definitions)
@@ -205,10 +284,29 @@ public static class WriteBarrierRecovery
             return null;
 
         var region = new HashSet<Block>();
+        var continuations = new HashSet<Block>();
         var sawReturnTail = false;
         var sawBitmapStore = false;
         var sawPageShift = false;
         var reconverges = false;
+
+        // Where the untaken arm leads. A barrier arm is allowed to rejoin it one or more blocks
+        // further on instead of jumping straight back to the guard, so anything reachable from the
+        // merge without passing back through the guard or the barrier entry is post-barrier code.
+        var afterMerge = new HashSet<Block>();
+        var reach = new Queue<Block>();
+        reach.Enqueue(merge);
+
+        while (reach.Count > 0 && afterMerge.Count < 256)
+        {
+            var block = reach.Dequeue();
+            if (block == guard || block == barrierEntry || block == cfg.EntryBlock || block == cfg.ExitBlock
+                || !afterMerge.Add(block))
+                continue;
+
+            foreach (var successor in block.Successors)
+                reach.Enqueue(successor);
+        }
 
         var queue = new Queue<Block>();
         queue.Enqueue(barrierEntry);
@@ -245,14 +343,33 @@ public static class WriteBarrierRecovery
             }
 
             foreach (var successor in block.Successors)
+            {
+                if (successor == merge)
+                {
+                    reconverges = true;
+                    continue;
+                }
+
+                if (region.Contains(successor))
+                    continue;
+
+                if (afterMerge.Contains(successor))
+                {
+                    // The region rejoins the untaken arm's continuation instead of the merge itself.
+                    continuations.Add(successor);
+                    reconverges = true;
+                    continue;
+                }
+
                 queue.Enqueue(successor);
+            }
         }
 
         // If the region doesn't contain the card-marking math (page shift + bitmap store), it's not a barrier.
         if ((!reconverges && !sawReturnTail) || !sawBitmapStore || !sawPageShift)
             return null;
 
-        return new Candidate(guard, barrierEntry, merge, region);
+        return new Candidate(guard, barrierEntry, merge, region, continuations);
     }
 
     private static bool EndsInReturn(Block block) 
