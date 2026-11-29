@@ -1,5 +1,49 @@
 # Cpp2IL
 
+## About This Fork
+
+This is a fork of [`SamboyCoding/Cpp2IL`](https://github.com/SamboyCoding/Cpp2IL) (`development` branch) focused on
+**semantically faithful x86_64 CIL recovery** via `--output-as dll_il_recovery`. The goal is CIL that not only
+disassembles, but preserves the original program's meaning when decompiled back to C# with ILSpy. Specifically, the
+fork eliminates:
+
+- silent expression and store drops (unresolved writes that upstream discarded without a diagnostic);
+- IL stack and type mismatches in the emitted CIL;
+- broken struct/SIMD vector and quaternion math (packed lane extraction and pair stores);
+- unresolved IL2CPP runtime, generic, virtual, interface and delegate dispatch;
+- invalid CIL emission that makes ILSpy fail or emit `//IL_xxxx: Expected ...` / `Unknown result type` diagnostics.
+
+Two optional parts ship alongside the core decompiler:
+
+- **Offline IDA Pro sidecar** (`--ida-hints <ida-hints.json>`) — feeds static analysis facts (function extents,
+  `noreturn` throw helpers, jump tables, icall thunks, CRT math symbols) from an existing IDA database into Cpp2IL.
+- **Standalone utilities** in [`utils/`](utils/) — [`utils/export_ida_hints.py`](utils/export_ida_hints.py) exports the
+  hints sidecar, and [`utils/measure.py`](utils/measure.py) builds, decompiles and scores end-to-end fidelity with
+  ILSpy and Roslyn. See [`docs/Utilities.md`](docs/Utilities.md) for their contracts and
+  [`docs/RecoveryProgress.md`](docs/RecoveryProgress.md) for measured results against upstream.
+
+### Tested Unity & IL2CPP Versions
+
+- **End-to-end production validation**: Unity `2022.3.62f2` LTS, IL2CPP metadata `v31.1`, Windows `x86_64` PE,
+  ~14.2k methods.
+- **Automated regression suite** (`Cpp2IL.Core.Tests`, 404 NUnit tests): Unity `2019.4.34f1`, Unity `2022.3.35f1` and
+  Unity `6000.5.0a6`, all Windows `x86_64` PE.
+
+### Quick Start
+
+```bash
+# Standalone semantic CIL recovery
+Cpp2IL --game-path /path/to/Game --output-as dll_il_recovery --output-to cpp2il_out
+
+# With offline IDA Pro static-analysis hints
+Cpp2IL --game-path /path/to/Game --output-as dll_il_recovery \
+  --ida-hints ida-hints.json --output-to cpp2il_out
+```
+
+The remainder of this document is the upstream project README, kept intact for reference.
+
+---
+
 [![NuGet](https://img.shields.io/nuget/v/Samboy063.Cpp2IL.Core)](https://www.nuget.org/packages/Samboy063.Cpp2IL.Core/)
 [![Coverage Status](https://coveralls.io/repos/github/SamboyCoding/Cpp2IL/badge.svg?branch=development)](https://coveralls.io/github/SamboyCoding/Cpp2IL?branch=development)
 
@@ -83,6 +127,7 @@ same argument as above but pass in the path to the APK, and cpp2il will extract 
 |      --output-as      |        dll_il_recovery        |                                                                          Specify the output format you wish to use.                                                                          |
 |      --output-to      |          cpp2il_out           |                     Root directory to output to. This path will be passed to the selected output format, which may then create subdirectories etc. within this location.                     |
 | --wasm-framework-file | C:\Path\To\webgl.framework.js | Only used in conjunction with WASM binaries. Some of these have obfuscated exports but they can be recovered via a framework.js file, which you can provide the path to using this argument. |
+|      --ida-hints      |    path/to/ida-hints.json     |                                         Optional path to an offline IDA Pro recovery hints JSON sidecar; see [docs/Utilities.md](docs/Utilities.md).                                         |
 
 ## Release Structure
 
