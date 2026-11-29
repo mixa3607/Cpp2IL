@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.CompilerServices;
 using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -60,18 +62,132 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
     public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx)
         => ResolveForManaged(ctx, includeMethodInfo: true);
 
+    private static readonly ConditionalWeakTable<MethodAnalysisContext, StrongBox<bool>> SharedGenericReturnBuffers = new();
+
+    /// <summary>
+    /// IL2CPP emits a shared body per generic method, and a definition's method pointer does not
+    /// always name the same kind: a body that can be shared by reference returns a pointer, while a
+    /// body that has to size its result takes a caller-provided buffer. Which body a definition was
+    /// given therefore has to be read off that body. A body that sizes its result reads
+    /// MethodInfo::rgctx_data, so an rgctx null test through an argument slot the signature does not
+    /// account for means the MethodInfo - and with it the return buffer - sits one slot later than
+    /// the signature alone implies.
+    /// </summary>
+    public override bool TakesSharedGenericReturnBuffer(MethodAnalysisContext method)
+        => SharedGenericReturnBuffers.GetValue(method, target => new StrongBox<bool>(DetectSharedGenericReturnBuffer(target))).Value;
+
+    private bool DetectSharedGenericReturnBuffer(MethodAnalysisContext method)
+    {
+        if (!HasVariableSizeReturn(method))
+            return false;
+
+        if (method.RawBytes.Length == 0 && method.UnderlyingPointer != 0)
+            method.EnsureRawBytes(); // a call site may ask before the body has been analyzed
+
+        var instructions = method.ConvertedIsil ?? method.AppContext.InstructionSet.GetIsilFromMethod(method);
+        if (instructions.Count == 0)
+            return false; // nothing to read the layout off
+
+        var assumedOperands = ResolveManagedArguments(method, includeMethodInfo: true, hasReturnBuffer: false, out _);
+        var assumedArguments = assumedOperands.OfType<Register>().Select(register => register.Name).ToHashSet();
+        // With four or more argument slots the MethodInfo is already a stack argument, so an rgctx
+        // read through memory cannot by itself tell the two layouts apart. Only a body that sizes
+        // its result copies it out, which is the memcpy this narrows to.
+        var methodInfoIsStackArgument = assumedOperands is [.., not Register];
+        if (methodInfoIsStackArgument && !CallsMemcpy(method, instructions))
+            return false;
+
+        var rgctxOffset = method.AppContext.Binary.is32Bit ? 0x1C : 0x38;
+        for (var index = 0; index < instructions.Count; index++)
+        {
+            var instruction = instructions[index];
+            if (instruction.OpCode is < OpCode.CheckEqual or > OpCode.CheckLessOrEqual
+                || !instruction.Operands.Any(operand => operand is Immediate { Value: 0 }))
+                continue;
+
+            foreach (var operand in instruction.Operands)
+                if (operand is MemoryOperand { Index: null, Scale: 0, Addend: var offset, Base: Register register }
+                    && offset == rgctxOffset
+                    && ClassifyRgctxBase(instructions, index, register.Name, assumedArguments) == RgctxBase.UnlistedArgument)
+                    return true;
+        }
+
+        return false;
+    }
+
+    private static bool CallsMemcpy(MethodAnalysisContext method, List<Instruction> instructions) =>
+        instructions.Any(instruction => instruction.IsCall && instruction.Operands[0] is Immediate target
+            && IdaHintMethodResolver.GetNormalizedSymbol(method.AppContext, target.UnsignedValue) == "memcpy");
+
+    private enum RgctxBase
+    {
+        /// <summary>The read goes through a slot the signature accounts for.</summary>
+        ListedArgument,
+        /// <summary>The read goes through an argument slot the signature does not list.</summary>
+        UnlistedArgument,
+        /// <summary>The pointer came from somewhere other than the incoming arguments.</summary>
+        Managed,
+    }
+
+    // Follow the register back to the value this read observes. Registers are reused throughout a
+    // body, and a shared-generic body also null-tests the rgctx of the methods it calls, so only a
+    // value that still is (or was loaded as) an incoming argument counts.
+    private static RgctxBase ClassifyRgctxBase(List<Instruction> instructions, int index, string register, HashSet<string> assumedArguments)
+    {
+        for (var hop = 0; hop < 4; hop++)
+        {
+            if (assumedArguments.Contains(register))
+                return RgctxBase.ListedArgument;
+
+            var definition = -1;
+            for (var earlier = index - 1; earlier >= 0 && definition < 0; earlier--)
+                if (instructions[earlier].Destination is Register written && written.Name == register)
+                    definition = earlier;
+
+            if (definition < 0)
+                return RgctxBase.UnlistedArgument; // an argument register nothing has overwritten
+
+            switch (instructions[definition])
+            {
+                case { OpCode: OpCode.Move, Operands: [_, Register source] }:
+                    register = source.Name;
+                    index = definition;
+                    continue;
+                // Arguments past the register file arrive as loads from the incoming stack area.
+                case { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Base: Register frame }] }
+                    when frame.Name is "rbp" or "rsp":
+                    return RgctxBase.UnlistedArgument;
+                default:
+                    return RgctxBase.Managed;
+            }
+        }
+
+        return RgctxBase.Managed;
+    }
+
+    public override Register? SharedGenericReturnBufferRegister(MethodAnalysisContext ctx)
+    {
+        ResolveManagedArguments(ctx, includeMethodInfo: true, TakesSharedGenericReturnBuffer(ctx), out var returnBuffer);
+        return returnBuffer is Register register ? register : null;
+    }
+
     // Stack operands are relative to the callee's entry RSP. StackAnalyzer translates call
     // arguments to the caller's pre-call RSP before matching them to the outgoing stores.
     public override IOperand[] ResolveForManaged(MethodAnalysisContext ctx, bool includeMethodInfo)
+        => ResolveManagedArguments(ctx, includeMethodInfo, TakesSharedGenericReturnBuffer(ctx), out _).ToArray();
+
+    private List<IOperand> ResolveManagedArguments(MethodAnalysisContext ctx, bool includeMethodInfo, bool hasReturnBuffer, out IOperand? returnBuffer)
     {
         // if (ctx.AppContext.Binary.is32Bit)
         //    throw new NotSupportedException("Resolution of 64-bit calling conventions in 32-bit binaries is not supported.");
 
         List<IOperand> args = new();
+        returnBuffer = null;
+        hasReturnBuffer &= includeMethodInfo;
 
         var addThis = !ctx.IsStatic;
-        // the buffer takes the first argument register but deliberately isn't in the list, as
-        // everything downstream reads that as [this?, params..., MethodInfo]
+        // a return buffer takes an argument slot but deliberately isn't in the list, as everything
+        // downstream reads that as [this?, params..., MethodInfo]
         var isReturningAnOversizedStructure = ReturnsViaHiddenBuffer(ctx);
 
         /*
@@ -176,18 +292,17 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
             var i = 0;
 
             // i is the argument slot, which is not the parameter index once 'this' has taken slot zero.
-            void AddParameter(ParameterAnalysisContext? par)
+            IOperand AddParameter(ParameterAnalysisContext? par, bool emit = true)
             {
-                if (i < 4)
-                {
-                    args.Add((par != null && IsXMM(par)) ? ToOperand(LinuxFloatingRegister.xmm0 + i) : ToOperand(MicrosoftNormalRegister.rcx + i));
-                }
-                else
-                {
-                    args.Add(new StackOffset(ReturnAddressSize + Win64HomeSize + (i - 4) * ptrSize));
-                }
+                IOperand operand = i < 4
+                    ? (par != null && IsXMM(par)) ? ToOperand(LinuxFloatingRegister.xmm0 + i) : ToOperand(MicrosoftNormalRegister.rcx + i)
+                    : new StackOffset(ReturnAddressSize + Win64HomeSize + (i - 4) * ptrSize);
+
+                if (emit)
+                    args.Add(operand);
 
                 i++;
+                return operand;
             }
 
             if (isReturningAnOversizedStructure)
@@ -204,6 +319,9 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
             {
                 AddParameter(par);
             }
+
+            if (hasReturnBuffer)
+                returnBuffer = AddParameter(null, emit: false); // The shared-generic return buffer
 
             if (includeMethodInfo)
                 AddParameter(null); // The MethodInfo argument
@@ -236,26 +354,31 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
             LinuxFloatingRegister freg = 0;
             var stack = ReturnAddressSize;
 
-            void AddParameter(ParameterAnalysisContext? par)
+            IOperand AddParameter(ParameterAnalysisContext? par, bool emit = true)
             {
+                IOperand operand;
                 if (par != null && IsXMM(par))
                 {
                     if (freg == LinuxFloatingRegister.Stack)
                     {
-                        args.Add(new StackOffset(stack));
+                        operand = new StackOffset(stack);
                         stack += ptrSize;
                     }
-                    else args.Add(ToOperand(freg++));
+                    else operand = ToOperand(freg++);
                 }
                 else
                 {
                     if (nreg == LinuxNormalRegister.Stack)
                     {
-                        args.Add(new StackOffset(stack));
+                        operand = new StackOffset(stack);
                         stack += ptrSize;
                     }
-                    else args.Add(ToOperand(nreg++));
+                    else operand = ToOperand(nreg++);
                 }
+
+                if (emit)
+                    args.Add(operand);
+                return operand;
             }
 
             if (isReturningAnOversizedStructure)
@@ -273,12 +396,15 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
                 AddParameter(par);
             }
 
+            if (hasReturnBuffer)
+                returnBuffer = AddParameter(null, emit: false); // The shared-generic return buffer
+
             if (includeMethodInfo)
                 AddParameter(null); // The MethodInfo argument
         }
         // else throw new NotSupportedException($"Resolution of 64-bit calling conventions is not supported for this binary type.");
 
-        return args.ToArray();
+        return args;
     }
 
     private static IOperand ToOperand(MicrosoftNormalRegister Reg) => Reg switch

@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
@@ -21,6 +22,44 @@ public abstract class BaseCallingConventionResolver
     public abstract bool ReturnsViaHiddenBuffer(MethodAnalysisContext ctx);
 
     public abstract Register? HiddenReturnBufferRegister(MethodAnalysisContext ctx);
+
+    /// <summary>
+    /// The register carrying the return buffer of a shared-generic body, when that buffer did not
+    /// spill to the stack. See <see cref="TakesSharedGenericReturnBuffer"/>.
+    /// </summary>
+    public virtual Register? SharedGenericReturnBufferRegister(MethodAnalysisContext ctx) => null;
+
+    /// <summary>
+    /// Whether the method's body receives the caller's return buffer in a pointer slot appended
+    /// after its declared parameters and immediately before the MethodInfo.
+    /// </summary>
+    public virtual bool TakesSharedGenericReturnBuffer(MethodAnalysisContext method) => false;
+
+    /// <summary>
+    /// IL2CPP compiles every instantiation of a generic method into one shared body when the return
+    /// value has no fixed runtime size. Such a body cannot hand the value back in a register, so it
+    /// copies the result into a caller-provided buffer instead.
+    /// </summary>
+    protected static bool HasVariableSizeReturn(MethodAnalysisContext method)
+    {
+        if (method.IsVoid)
+            return false;
+
+        return method.ReturnType switch
+        {
+            // A parameter that is known to be a reference is a plain pointer at runtime.
+            GenericParameterTypeAnalysisContext parameter => !IsReferenceTypeParameter(parameter),
+            // An open value type is sized by its substitution; anything that is not a value type
+            // is a pointer no matter what it is instantiated with.
+            var type => type.IsValueType && type.HasAnyGenericParameters(),
+        };
+    }
+
+    // Either the class constraint flag or a non-interface constraint type pins the parameter to a
+    // reference, which is what lets IL2CPP share the body by reference instead.
+    private static bool IsReferenceTypeParameter(GenericParameterTypeAnalysisContext parameter) =>
+        (parameter.Attributes & GenericParameterAttributes.ReferenceTypeConstraint) != 0
+        || parameter.ConstraintTypes.Any(constraint => !constraint.IsInterface && !constraint.IsValueType);
 
     public abstract IOperand[] ResolveForManaged(MethodAnalysisContext ctx);
 
@@ -107,6 +146,9 @@ public abstract class BaseCallingConventionResolver
             slots.Add((false, true));
         foreach (var parameter in resolved.Parameters)
             slots.Add((IsFloatingPoint(parameter), true));
+        // The shared-generic return buffer sits between the declared parameters and the MethodInfo.
+        if (!wrapper && TakesSharedGenericReturnBuffer(resolved))
+            slots.Add((false, false));
         if (!wrapper)
             slots.Add((false, true)); // the MethodInfo argument
 

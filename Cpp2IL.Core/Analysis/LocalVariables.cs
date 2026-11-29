@@ -160,12 +160,25 @@ public static class LocalVariables
         // the hidden return buffer takes the first argument register. we type it as the return
         // type so stores into it resolve to fields
         if (method.AppContext.Binary.PointerSizeBytes == 8
-            && method.AppContext.InstructionSet.CallingConventionResolver?.HiddenReturnBufferRegister(method) is { } bufferRegister
-            && method.Locals.FirstOrDefault(l => l.Register.Number == bufferRegister.Number && l.Register.Version == -1) is { } bufferLocal)
-        {
-            bufferLocal.Name = "returnBuffer";
+            && method.AppContext.InstructionSet.CallingConventionResolver?.HiddenReturnBufferRegister(method) is { } bufferRegister)
+            NameReturnBuffer(method, bufferRegister, typeAsReturnValue: true);
+
+        // A shared-generic body takes the caller's return buffer in a pointer slot appended after
+        // the declared parameters and only ever copies the result into it. Naming it keeps the
+        // generated code readable; it is left untyped because an open value type has no field
+        // layout to resolve its contents against.
+        if (method.AppContext.InstructionSet.CallingConventionResolver?.SharedGenericReturnBufferRegister(method) is { } sharedBufferRegister)
+            NameReturnBuffer(method, sharedBufferRegister, typeAsReturnValue: false);
+    }
+
+    private static void NameReturnBuffer(MethodAnalysisContext method, Register register, bool typeAsReturnValue)
+    {
+        if (method.Locals.FirstOrDefault(l => l.Register.Number == register.Number && l.Register.Version == -1) is not { } bufferLocal)
+            return;
+
+        bufferLocal.Name = "returnBuffer";
+        if (typeAsReturnValue)
             bufferLocal.Type = method.ReturnType;
-        }
     }
 
     // A stack address alone does not overwrite a saved receiver. SSA splits the
