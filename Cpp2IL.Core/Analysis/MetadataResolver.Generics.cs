@@ -44,7 +44,7 @@ public static partial class MetadataResolver
                 continue;
 
             definitions ??= GetSsaDefinitions(method.ControlFlowGraph);
-            var refined = RefineCanonicalCall(instruction, original, definitions);
+            var refined = RefineCanonicalCall(method, instruction, original, definitions);
             if (ReferenceEquals(original, refined))
                 continue;
 
@@ -122,15 +122,19 @@ public static partial class MetadataResolver
             _ => false,
         };
 
+    // IL2CPP's reference-shared stand-in for any reference type instantiation.
+    private const string FullySharedGenericType = "Unity.IL2CPP.Metadata.__Il2CppFullySharedGenericType";
+
     private static bool IsCanonical(TypeAnalysisContext type) =>
-        type == type.AppContext.SystemTypes.SystemObjectType || type.DefaultFullName == "System.Int32Enum";
+        type == type.AppContext.SystemTypes.SystemObjectType || type.DefaultFullName is "System.Int32Enum" or FullySharedGenericType;
 
     private static bool CanRefine(TypeAnalysisContext canonical, TypeAnalysisContext actual)
     {
         if (IsCanonical(actual) || actual is GenericParameterTypeAnalysisContext)
             return false;
 
-        if (canonical == canonical.AppContext.SystemTypes.SystemObjectType)
+        if (canonical == canonical.AppContext.SystemTypes.SystemObjectType
+            || canonical.DefaultFullName == FullySharedGenericType)
             return !actual.IsValueType && actual is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext
                 or RuntimeClassTypeAnalysisContext or RuntimeTypeAnalysisContext or RuntimeMethodInfoAnalysisContext);
 
@@ -138,14 +142,29 @@ public static partial class MetadataResolver
             && actual.IsEnumType && actual.EnumUnderlyingType?.Type is Il2CppTypeEnum.IL2CPP_TYPE_I4 or Il2CppTypeEnum.IL2CPP_TYPE_U4;
     }
 
-    private static ConcreteGenericMethodAnalysisContext RefineCanonicalCall(Instruction call, ConcreteGenericMethodAnalysisContext original,
-        Dictionary<LocalVariable, Instruction> definitions)
+    private static ConcreteGenericMethodAnalysisContext RefineCanonicalCall(MethodAnalysisContext caller, Instruction call,
+        ConcreteGenericMethodAnalysisContext original, Dictionary<LocalVariable, Instruction> definitions)
     {
         if (!original.TypeGenericParameters.Any(IsCanonical) && !original.MethodGenericParameters.Any(IsCanonical))
             return original;
 
         var arguments = ManagedCallArguments(call, original);
         var bindings = InferGenericArguments(original.BaseMethodContext, arguments, definitions);
+
+        // A generic parameter that only appears in the return type (GetComponent<T>, Resources.Load<T>,
+        // GetComponentsInChildren<T>) is identified by what the caller does with the result.
+        if (GetReturnConstraint(caller, call, definitions) is { } constraint)
+            UnifyType(original.BaseMethodContext.ReturnType, constraint, BindFromConsumer);
+
+        void BindFromConsumer(GenericParameterTypeAnalysisContext parameter, TypeAnalysisContext type)
+        {
+            if (IsCanonical(type) || type is GenericParameterTypeAnalysisContext)
+                return;
+            if (!bindings.TryGetValue(parameter, out var existing))
+                bindings[parameter] = type;
+            else if (existing?.DefaultFullName == FullySharedGenericType)
+                bindings[parameter] = type;
+        }
         var typeArguments = Refine(original.BaseMethodContext.DeclaringType!.GenericParameters, original.TypeGenericParameters);
         var methodArguments = Refine(original.BaseMethodContext.GenericParameters, original.MethodGenericParameters);
         return SameTypes(typeArguments, original.TypeGenericParameters) && SameTypes(methodArguments, original.MethodGenericParameters)
@@ -361,7 +380,7 @@ public static partial class MetadataResolver
                 || !Matches(candidate.MethodGenericParameters, definition.GenericParameters))
                 continue;
 
-            var exact = RefineCanonicalCall(call, candidate, definitions);
+            var exact = RefineCanonicalCall(caller, call, candidate, definitions);
             if (returnConstraint != null && !IsSameType(returnConstraint, exact.ReturnType))
                 continue;
             if (match != null && !IsSameMethod(match, exact))

@@ -90,6 +90,13 @@ public static partial class MetadataResolver
                 if (DelegateConstructorRecovery.IsOutlinedHelper(method.AppContext, target))
                     continue;
 
+                if (MatchOutlinedStaticSetter(method, target) is { } setter && callInstruction.TrySelectFloatingCallResult(setter))
+                {
+                    callInstruction.SetOperand(0, setter);
+                    setter.AppContext.InstructionSet.CallingConventionResolver?.RemapRawArguments(callInstruction, setter);
+                    continue;
+                }
+
                 if (MatchClonedBaseMethod(method, target) is { } baseMethod && callInstruction.TrySelectFloatingCallResult(baseMethod))
                 {
                     callInstruction.SetOperand(0, baseMethod);

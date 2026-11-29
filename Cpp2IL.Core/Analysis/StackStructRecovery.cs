@@ -80,6 +80,166 @@ public static class StackStructRecovery
             method.PutExtraData(StackCopiesKey, copies);
 
         PreserveCollectionEnumeratorLanes(method);
+        PreserveInlinedEnumeratorBindings(method);
+    }
+
+    // An inlined List<T>.Enumerator is staged by a SIMD stack copy that only names its first
+    // lane, and the loop reads the staged copy through the slot's addressed SSA version, which
+    // starts out with no definition at all. Rebind that version to the value the block last
+    // stored so the collection's type reaches the head lane, and copy the interior _index /
+    // _version lanes so the loop's counter has a reaching definition.
+    private static void PreserveInlinedEnumeratorBindings(MethodAnalysisContext method)
+    {
+        if (method.AppContext.Binary is not PE || method.AppContext.Binary.PointerSizeBytes != 8)
+            return;
+
+        var cfg = method.ControlFlowGraph!;
+        var definitions = new HashSet<LocalVariable>();
+        var singleDefinitions = new Dictionary<LocalVariable, Instruction>();
+        var rawSlots = new Dictionary<long, LocalVariable>();
+        foreach (var local in method.Locals)
+        {
+            if (local.Register.Version != -1 || StackOffsetOf(local) is not { } offset)
+                continue;
+            rawSlots.TryAdd(offset, local);
+        }
+
+        var readLocals = new HashSet<LocalVariable>();
+        foreach (var instruction in cfg.Instructions)
+        {
+            foreach (var local in DeadCodeEliminator.UsedLocals(instruction))
+                readLocals.Add(local);
+            if (instruction.Destination is not LocalVariable defined)
+                continue;
+            if (definitions.Add(defined))
+                singleDefinitions[defined] = instruction;
+            else
+                singleDefinitions.Remove(defined);
+        }
+
+        foreach (var block in cfg.Blocks)
+        {
+            var stores = new Dictionary<long, IOperand>();
+            var storeSources = new Dictionary<long, IOperand>();
+            List<(int Index, Instruction Instruction)>? additions = null;
+            var inserted = new HashSet<LocalVariable>();
+
+            for (var i = 0; i < block.Instructions.Count; i++)
+            {
+                var instruction = block.Instructions[i];
+
+                // A 16-byte SIMD stack copy carries the interior lanes with it.
+                if (instruction is { OpCode: OpCode.Move, Operands: [LocalVariable packed, LocalVariable laneSource] }
+                    && packed.Register.Name.StartsWith("xmm", System.StringComparison.Ordinal)
+                    && StackOffsetOf(laneSource) is { } laneStart
+                    && i + 1 < block.Instructions.Count
+                    && block.Instructions[i + 1] is { OpCode: OpCode.Move, Operands: [LocalVariable laneTarget, var laneValue] }
+                    && laneValue == packed && StackOffsetOf(laneTarget) is { } laneDestination
+                    && laneDestination != laneStart)
+                {
+                    foreach (var interior in InteriorLanes)
+                    {
+                        if (!stores.TryGetValue(laneStart + interior, out var lane)
+                            || lane is not LocalVariable
+                            || !rawSlots.TryGetValue(laneDestination + interior, out var target)
+                            || !readLocals.Contains(target)
+                            || definitions.Contains(target) || !inserted.Add(target))
+                            continue;
+                        (additions ??= []).Add((i + 2, new Instruction(-1, OpCode.Move, target, lane)
+                        {
+                            ResultTypeHint = interior == 8 && IsIntegerCounter(lane, singleDefinitions)
+                                ? method.AppContext.SystemTypes.SystemInt32Type : null,
+                        }));
+                    }
+                }
+
+                for (var operand = 0; operand < instruction.Operands.Count; operand++)
+                {
+                    if (instruction.Operands[operand] is not AddressOf { Target: LocalVariable addressed }
+                        || addressed.Register.Version < 0 || definitions.Contains(addressed) || !inserted.Add(addressed)
+                        || StackOffsetOf(addressed) is not { } addressedOffset
+                        || !stores.TryGetValue(addressedOffset, out var stored) || stored == addressed
+                        || !storeSources.TryGetValue(addressedOffset, out var storedSource)
+                        || !IsStagedValue(storedSource, singleDefinitions)
+                        || !AddressNeverEscapes(cfg, instruction))
+                        continue;
+
+                    (additions ??= []).Add((i, new Instruction(-1, OpCode.Move, addressed, stored)));
+                }
+
+                // The store's own destination carries the reaching SSA value for that slot.
+                if (instruction.Destination is LocalVariable destination && StackOffsetOf(destination) is { } offset
+                    && instruction.Operands.Count > 1)
+                {
+                    stores[offset] = destination;
+                    storeSources[offset] = instruction.Operands[1];
+                }
+            }
+
+            if (additions == null)
+                continue;
+            foreach (var (index, addition) in additions.OrderByDescending(addition => addition.Index))
+                block.Instructions.Insert(index, addition);
+        }
+    }
+
+    // A staged object arrives by a copy or a merge; an arithmetic expression or a callee's
+    // result in the same slot describes something else that happens to share the address.
+    private static bool IsStagedValue(IOperand value, Dictionary<LocalVariable, Instruction> definitions) =>
+        value is not LocalVariable local || !definitions.TryGetValue(local, out var definition)
+        || definition is { OpCode: OpCode.Phi } or { OpCode: OpCode.Move, Operands: [_, not Immediate] };
+
+    // A loop counter lane always starts from an integer literal; a struct's interior lane
+    // may hold anything, so only the literal case can be typed without further evidence.
+    private static bool IsIntegerCounter(IOperand value, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        for (var depth = 0; depth < 4; depth++)
+        {
+            switch (value)
+            {
+                case Immediate { Value: >= 0 and <= int.MaxValue }:
+                    return true;
+                case LocalVariable local when definitions.TryGetValue(local, out var definition)
+                    && definition is { OpCode: OpCode.Move, Operands: [_, var source] }:
+                    value = source;
+                    continue;
+                default:
+                    return false;
+            }
+        }
+
+        return false;
+    }
+
+    // Offsets inside the 16-byte staging copy that hold a separate scalar lane.
+    private static readonly long[] InteriorLanes = [8, 12];
+
+    // Only rebind across an address that stays local; anything reaching a callee may write
+    // through it, so the block's last store no longer describes the value read afterwards.
+    private static bool AddressNeverEscapes(ISILControlFlowGraph cfg, Instruction address)
+    {
+        if (address.IsCall || address.Destination is not LocalVariable carrier)
+            return false;
+
+        var visited = new HashSet<LocalVariable>();
+        var pending = new Queue<LocalVariable>([carrier]);
+        while (pending.TryDequeue(out var local))
+        {
+            if (!visited.Add(local))
+                continue;
+            foreach (var use in cfg.Instructions)
+            {
+                if (!DeadCodeEliminator.UsedLocals(use).Contains(local))
+                    continue;
+                if (use.IsCall || use.Operands.Any(operand => operand is AddressOf))
+                    return false;
+                if (use is { OpCode: OpCode.Move, Operands: [_, var value] } && use.Destination is LocalVariable next
+                    && value == local)
+                    pending.Enqueue(next);
+            }
+        }
+
+        return true;
     }
 
     // Win64's inlined KeyCollection/ValueCollection enumerator copies the
@@ -216,8 +376,12 @@ public static class StackStructRecovery
     public static void Run(MethodAnalysisContext method)
     {
         var cfg = method.ControlFlowGraph!;
+        // The indirect-call guard remover runs after the last virtual-call pass, so a merged
+        // generic tail call only becomes explicit here.
+        MetadataResolver.LowerIndirectTailCalls(method);
         RecoverHiddenReturnBuffers(method);
         RecoverInlinedEnumeratorCopies(method);
+        TypeEnumeratorLanes(method);
         var definitions = new Dictionary<LocalVariable, (Block Block, int Index, Instruction Instruction)?>();
         foreach (var block in cfg.Blocks)
         {
@@ -364,6 +528,29 @@ public static class StackStructRecovery
         }
         copies.Clear();
     }
+
+    // A staged List<T> or Dictionary<K,V> copy keeps an Int32 _index and _version next to the
+    // collection or enumerator lane, whatever the element type is.
+    private static void TypeEnumeratorLanes(MethodAnalysisContext method)
+    {
+        var heads = new HashSet<long>();
+        foreach (var local in method.Locals)
+            if (local.Type is GenericInstanceTypeAnalysisContext type && IsCollectionOrEnumerator(type)
+                && StackOffsetOf(local) is { } offset)
+                heads.Add(offset);
+        if (heads.Count == 0)
+            return;
+
+        var int32 = method.AppContext.SystemTypes.SystemInt32Type;
+        foreach (var local in method.Locals)
+            if (local.Type == null && StackOffsetOf(local) is { } offset
+                && (heads.Contains(offset - 8) || heads.Contains(offset - 12)))
+                local.Type = int32;
+    }
+
+    private static bool IsCollectionOrEnumerator(GenericInstanceTypeAnalysisContext type) =>
+        type.GenericType.FullName is "System.Collections.Generic.List`1" or "System.Collections.Generic.Dictionary`2"
+        || type.GenericType is { Name: "Enumerator", DeclaringType.FullName: "System.Collections.Generic.List`1" or "System.Collections.Generic.Dictionary`2" };
 
     private static bool IsKeyValuePairEnumerator(GenericInstanceTypeAnalysisContext enumerator, (bool ModeAt32, bool ModeAt40) copy)
     {

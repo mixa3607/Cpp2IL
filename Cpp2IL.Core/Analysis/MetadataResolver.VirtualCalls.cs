@@ -120,6 +120,130 @@ public static partial class MetadataResolver
             ?? ((ChaseCopies(definitions, local) as LocalVariable)?.Type as RuntimeClassTypeAnalysisContext)?.RepresentedType;
     }
 
+    // A generic tail call whose target is chosen per branch leaves the merge block jumping through
+    // a value that each predecessor set to its own method. Give every predecessor its own call and
+    // return, so the merge no longer dispatches indirectly.
+    internal static bool LowerIndirectTailCalls(MethodAnalysisContext method)
+    {
+        var cfg = method.ControlFlowGraph!;
+        var cc = method.AppContext.InstructionSet.CallingConventionResolver;
+        if (cc == null)
+            return false;
+
+        List<Block>? lowered = null;
+        foreach (var block in cfg.Blocks)
+        {
+            if (block.Instructions.Count == 0 || block.Instructions[^1] is not { OpCode: OpCode.IndirectJump } tail
+                || tail.Operands[0] is not LocalVariable target || block.Predecessors.Count < 2
+                || !cc.HasRawArgumentLayout(tail, method.AppContext))
+                continue;
+
+            var arms = new List<(Block Block, MethodAnalysisContext Method)>();
+            var valid = true;
+            foreach (var predecessor in block.Predecessors)
+            {
+                if (ReachingMethod(predecessor, target) is not { } arm)
+                {
+                    valid = false;
+                    break;
+                }
+                arms.Add((predecessor, arm));
+            }
+            if (!valid || arms.Select(arm => arm.Method).Distinct().Count() < 2)
+                continue;
+
+            foreach (var (predecessor, arm) in arms)
+            {
+                var loweredCall = new Instruction(tail.Index, tail.OpCode, tail.Operands.ToList());
+                loweredCall.OpCode = arm.IsVoid ? OpCode.CallVoid : OpCode.Call;
+                loweredCall.IsVirtualCall = false;
+
+                LocalVariable? result = null;
+                if (arm.IsVoid)
+                {
+                    loweredCall.RemoveOperandAt(1);
+                }
+                else
+                {
+                    result = new LocalVariable($"tailCall_{method.Locals.Count}", cc.ReturnRegister(arm))
+                    {
+                        Type = arm.ReturnType,
+                    };
+                    method.Locals.Add(result);
+                    loweredCall.SetOperand(1, result);
+                }
+
+                loweredCall.SetOperand(0, arm);
+                cc.RemapRawArguments(loweredCall, arm);
+
+                // Drop the predecessor's jump to the merge and the value it selected;
+                // the merge block keeps only the dispatch this replaces.
+                while (predecessor.Instructions.Count > 0
+                       && (predecessor.Instructions[^1].OpCode is OpCode.Jump or OpCode.ConditionalJump
+                           || predecessor.Instructions[^1].Destination == target))
+                    predecessor.Instructions.RemoveAt(predecessor.Instructions.Count - 1);
+
+                predecessor.Instructions.Add(loweredCall);
+                predecessor.Instructions.Add(new Instruction(-1, OpCode.Return, result == null ? [] : [result]));
+                predecessor.CalculateBlockType();
+            }
+
+            tail.OpCode = OpCode.Nop;
+            tail.SetOperands();
+            (lowered ??= []).Add(block);
+        }
+
+        if (lowered == null)
+            return false;
+
+        cfg.RemoveEmptyBlocks();
+        return true;
+    }
+
+    // The method a predecessor leaves in the dispatch slot, following copies and the ways in.
+    private static MethodAnalysisContext? ReachingMethod(Block block, LocalVariable target)
+    {
+        HashSet<LocalVariable>? active = null;
+        MethodAnalysisContext? match = null;
+        return Follow(block, target);
+
+        MethodAnalysisContext? Follow(Block current, LocalVariable local)
+        {
+            if (!(active ??= []).Add(local))
+                return null;
+
+            for (var i = current.Instructions.Count - 1; i >= 0; i--)
+            {
+                var instruction = current.Instructions[i];
+                if (instruction.Destination is not LocalVariable written || !ReferenceEquals(written, local))
+                    continue;
+
+                var resolved = instruction switch
+                {
+                    { OpCode: OpCode.Move, Operands: [_, RuntimeMethodInfoAnalysisContext { RepresentedMethod: { } represented }] } => represented,
+                    { OpCode: OpCode.Move, Operands: [_, MethodAnalysisContext direct] } => direct,
+                    { OpCode: OpCode.Move, Operands: [_, LocalVariable copy] } => Follow(current, copy),
+                    _ => null,
+                };
+                active.Remove(local);
+                return resolved;
+            }
+
+            foreach (var predecessor in current.Predecessors)
+            {
+                if (Follow(predecessor, local) is not { } arm || match != null && !IsSameMethod(match, arm))
+                {
+                    active.Remove(local);
+                    return null;
+                }
+                match = arm;
+            }
+
+            active.Remove(local);
+            return match;
+        }
+    }
+
     private static MethodAnalysisContext? ResolveVTableSlot(TypeAnalysisContext type, int slot)
     {
         if (type is GenericParameterTypeAnalysisContext)

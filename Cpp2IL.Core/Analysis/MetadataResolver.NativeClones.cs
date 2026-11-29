@@ -156,6 +156,115 @@ public static partial class MetadataResolver
             => type.IsValueType ? GenericInstanceFieldLayout.ValueTypeSize(type, 8) : 8;
     }
 
+    // MSVC outlines a second copy of a small generated static-property setter and calls it
+    // directly from every site it was originally inlined into. The copy has no method-table
+    // entry, but it still names its owner's TypeInfo global and stores one pointer into that
+    // type's static storage, which identifies the setter it implements.
+    private static MethodAnalysisContext? MatchOutlinedStaticSetter(MethodAnalysisContext caller, ulong address)
+    {
+        var app = caller.AppContext;
+        if (!NativeHelperRecovery.IsWin64(app) || app.IdaHints?.Functions.TryGetValue(address, out var end) != true
+            || end <= address || end - address > 0x100)
+            return null;
+
+        var body = NativeHelperRecovery.ReadInstructions(app, address, (int)(end - address)).ToArray();
+        NativeRegister argument = NativeRegister.None;
+        ulong typeInfoAddress = 0;
+        NativeInstruction? loadTypeInfo = null;
+        NativeRegister? pendingStorage = null;
+        var stored = false;
+        var metadataInit = false;
+
+        foreach (var instruction in body)
+        {
+            if (instruction.Mnemonic is NativeMnemonic.INVALID)
+                return null;
+
+            if (instruction.Mnemonic == NativeMnemonic.Call)
+            {
+                if (stored || instruction.Op0Kind != NativeOperandKind.NearBranch64
+                    || !IsMetadataInit(app, instruction.NearBranch64))
+                    return null;
+                metadataInit = true;
+                continue;
+            }
+
+            if (pendingStorage is { } storage)
+            {
+                // The identity of the clone is the single store into the type's static storage.
+                if (instruction is not { Mnemonic: NativeMnemonic.Mov, Op0Kind: NativeOperandKind.Memory,
+                        Op1Kind: NativeOperandKind.Register, MemoryDisplacement64: 0, MemoryIndex: NativeRegister.None }
+                    || instruction.MemoryBase != storage || instruction.Op1Register != argument)
+                    return null;
+                pendingStorage = null;
+                stored = true;
+                continue;
+            }
+
+            if (instruction is { Mnemonic: NativeMnemonic.Mov, Op0Kind: NativeOperandKind.Register,
+                    Op1Kind: NativeOperandKind.Register, Op1Register: NativeRegister.RCX, MemoryBase: NativeRegister.None })
+            {
+                argument = instruction.Op0Register;
+                continue;
+            }
+
+            // Everything after the store is the write barrier; the call check above bounds it.
+            if (stored)
+                continue;
+
+            if (instruction is { Mnemonic: NativeMnemonic.Mov, Op0Kind: NativeOperandKind.Register,
+                    Op1Kind: NativeOperandKind.Memory, IsIPRelativeMemoryOperand: true, MemoryIndex: NativeRegister.None } load
+                && app.LibCpp2IlContext.GetTypeGlobalByAddress(load.IPRelativeMemoryAddress) != null)
+            {
+                if (typeInfoAddress != 0 && typeInfoAddress != load.IPRelativeMemoryAddress)
+                    return null;
+                typeInfoAddress = load.IPRelativeMemoryAddress;
+                loadTypeInfo = load;
+                continue;
+            }
+
+            if (loadTypeInfo is { } source && instruction is { Mnemonic: NativeMnemonic.Mov, Op0Kind: NativeOperandKind.Register,
+                    Op1Kind: NativeOperandKind.Memory, MemoryDisplacement64: 0xB8, MemoryIndex: NativeRegister.None } staticFields
+                && staticFields.MemoryBase == source.Op0Register)
+            {
+                pendingStorage = staticFields.Op0Register;
+                continue;
+            }
+
+            if (instruction.Op0Kind == NativeOperandKind.Memory && instruction.MemoryBase != NativeRegister.RSP
+                && !instruction.IsIPRelativeMemoryOperand)
+                return null;
+        }
+
+        if (!stored || !metadataInit || typeInfoAddress == 0 || argument == NativeRegister.None
+            || app.LibCpp2IlContext.GetTypeGlobalByAddress(typeInfoAddress) is not { } typeGlobal
+            || app.ResolveIl2CppType(typeGlobal) is not { } ownerType)
+            return null;
+
+        var field = ownerType.Fields.FirstOrDefault(candidate => candidate.IsStatic
+            && (candidate.Attributes & System.Reflection.FieldAttributes.Literal) == 0
+            && candidate.BackingData?.FieldOffset == 0);
+        if (field == null || !field.Name.StartsWith('<')
+            || !field.Name.EndsWith(">k__BackingField", System.StringComparison.Ordinal))
+            return null;
+
+        var propertyName = field.Name[1..^">k__BackingField".Length];
+        return ownerType.Methods.FirstOrDefault(candidate => candidate is { IsStatic: true, IsVoid: true, Parameters.Count: 1 }
+            && candidate.Name == $"set_{propertyName}"
+            && IsSameType(candidate.Parameters[0].ParameterType, field.FieldType));
+    }
+
+    private static bool IsMetadataInit(ApplicationAnalysisContext app, ulong address)
+    {
+        var keys = app.GetOrCreateKeyFunctionAddresses();
+        return address == keys.il2cpp_codegen_initialize_runtime_metadata
+            || address == keys.il2cpp_codegen_initialize_runtime_metadata_inline
+            || address == keys.il2cpp_codegen_initialize_method
+            || address == keys.il2cpp_runtime_class_init_export
+            || address == keys.il2cpp_runtime_class_init_actual
+            || address == keys.il2cpp_codegen_runtime_class_init;
+    }
+
     private static MethodAnalysisContext? MatchSpecializedGenericVirtualInvoker(ApplicationAnalysisContext app, NativeInstruction[] body)
     {
         // Generic virtual dispatch uses the declaration's slot, then inflates the
