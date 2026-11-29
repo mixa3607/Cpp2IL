@@ -8,6 +8,7 @@ using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils.AsmResolver;
+using LibCpp2IL.BinaryStructures;
 
 namespace Cpp2IL.Core;
 
@@ -19,6 +20,26 @@ public static partial class IlGenerator
     {
         var instructions = method.CilMethodBody!.Instructions;
 
+        // A by-value value type arrives natively as the address of a copy, so the operand names
+        // storage rather than a value and has to be dereferenced exactly as the signature says.
+        if (expectedType is { IsValueType: true } and not ByRefTypeAnalysisContext
+            && TryLoadValueTypeValue(operand, expectedType, method, locals, writeLine))
+            return;
+
+        var loadedType = LoadOperandValue(operand, method, locals, writeLine, expectedType);
+
+        // A stack slot is always 32 or 64 bits, so moving between the two widths needs an explicit
+        // conversion both for the consumer's signature and for the verifier.
+        if (IntegerWidthConversion(loadedType, expectedType) is { } conversion)
+            instructions.Add(conversion);
+    }
+
+    private static TypeAnalysisContext? LoadOperandValue(IOperand operand, MethodDefinition method,
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine,
+        TypeAnalysisContext? expectedType)
+    {
+        var instructions = method.CilMethodBody!.Instructions;
+
         var module = method.DeclaringModule!;
 
         // A null reference reaches us as an integer zero, which would otherwise be emitted as a literal 0
@@ -26,56 +47,56 @@ public static partial class IlGenerator
         if (expectedType is { IsValueType: false } && IsZeroConstant(operand))
         {
             instructions.Add(CilOpCodes.Ldnull);
-            return;
+            return null;
         }
 
         switch (operand)
         {
             case Immediate immediate when expectedType?.FullName is "System.Int64" or "System.UInt64":
                 instructions.Add(CilOpCodes.Ldc_I8, immediate.Value);
-                break;
+                return null;
             case Immediate { Value: >= int.MinValue and <= int.MaxValue } immediate:
                 instructions.Add(CilOpCodes.Ldc_I4, (int)immediate.Value);
-                break;
+                return null;
             case Immediate immediate:
                 instructions.Add(CilOpCodes.Ldc_I8, immediate.Value);
-                break;
+                return null;
             case FloatLiteral f:
                 instructions.Add(CilOpCodes.Ldc_R4, f.Value);
-                break;
+                return null;
             case DoubleLiteral d:
                 instructions.Add(CilOpCodes.Ldc_R8, d.Value);
-                break;
+                return null;
             case StringLiteral s:
                 instructions.Add(CilOpCodes.Ldstr, s.Value);
-                break;
+                return null;
             case LocalVariable local:
                 LoadLocal(local, method, locals);
-                break;
+                return local.Type;
             case ArrayLength arrayLength:
                 LoadLocal(arrayLength.Array, method, locals);
                 instructions.Add(CilOpCodes.Ldlen);
                 instructions.Add(CilOpCodes.Conv_I4);
-                break;
+                return null;
             case AddressOf { Target: LocalVariable addressed }:
                 LoadLocalAddress(addressed, method, locals);
-                break;
+                return null;
             case AddressOf { Target: ArrayAccess elementAddress }:
                 LoadLocal(elementAddress.Array, method, locals);
                 LoadArrayIndex(elementAddress, method, locals, writeLine);
                 instructions.Add(CilOpCodes.Ldelema,
                     ((SzArrayTypeAnalysisContext)elementAddress.Array.Type!).ElementType.ToTypeSignature().ToTypeDefOrRef());
-                break;
+                return null;
             case ArrayAccess arrayAccess:
                 LoadLocal(arrayAccess.Array, method, locals);
                 LoadArrayIndex(arrayAccess, method, locals, writeLine);
-                instructions.Add(CilOpCodes.Ldelem,
-                    ((SzArrayTypeAnalysisContext)arrayAccess.Array.Type!).ElementType.ToTypeSignature().ToTypeDefOrRef());
-                break;
+                var elementType = ((SzArrayTypeAnalysisContext)arrayAccess.Array.Type!).ElementType;
+                instructions.Add(CilOpCodes.Ldelem, elementType.ToTypeSignature().ToTypeDefOrRef());
+                return elementType;
             case FieldReference field:
                 LoadFieldReceiver(field, method, locals);
                 instructions.Add(field.Field.IsStatic ? CilOpCodes.Ldsfld : CilOpCodes.Ldfld, field.Field.ToFieldDescriptor());
-                break;
+                return field.Field.FieldType;
             case MemoryOperand memory:
                 if (memory.Index == null && memory.Addend == 0 && memory.Scale == 0
                     && memory.Base is LocalVariable local2)
@@ -84,44 +105,48 @@ public static partial class IlGenerator
 
                     // A load through a managed pointer (byref) dereferences it to yield the referent.
                     if (local2.Type is ByRefTypeAnalysisContext { ElementType: { } referent })
+                    {
                         instructions.Add(NeedsTypedIndirectAccess(referent)
                             ? new CilInstruction(CilOpCodes.Ldobj, referent.ToTypeSignature().ToTypeDefOrRef())
                             : new CilInstruction(CilOpCodes.Ldind_Ref));
-                    break;
+                        return referent;
+                    }
+
+                    return null;
                 }
                 instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unmanaged memory load: " + operand));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 instructions.Add(CilOpCodes.Ldc_I4_0);
                 instructions.Add(CilOpCodes.Conv_I);
-                break;
+                return null;
             case RuntimeMethodInfoAnalysisContext runtimeMethod:
                 // A delegate constructor takes its target as a native pointer, which is exactly ldftn.
                 if (expectedType?.FullName == "System.IntPtr")
                 {
                     instructions.Add(CilOpCodes.Ldftn, runtimeMethod.RepresentedMethod.ToMethodDescriptor());
-                    break;
+                    return null;
                 }
 
                 //Not fully implemented, these basically shouldn't actually ever exist in the final IL.
                 instructions.Add(CilOpCodes.Ldc_I4_0);
                 instructions.Add(CilOpCodes.Conv_I);
-                break;
+                return null;
             case RuntimeFieldInfoAnalysisContext runtimeField:
                 // fieldof(F), e.g. the handle InitializeArray takes.
                 if (expectedType?.FullName == "System.RuntimeFieldHandle")
                 {
                     instructions.Add(CilOpCodes.Ldtoken, runtimeField.RepresentedField.ToFieldDescriptor());
-                    break;
+                    return null;
                 }
 
                 instructions.Add(CilOpCodes.Ldc_I4_0);
                 instructions.Add(CilOpCodes.Conv_I);
-                break;
+                return null;
             case RuntimeClassTypeAnalysisContext or RuntimeTypeAnalysisContext or RgctxTableTypeAnalysisContext
                 or MethodRgctxTableTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext:
                 instructions.Add(CilOpCodes.Ldc_I4_0);
                 instructions.Add(CilOpCodes.Conv_I);
-                break;
+                return null;
             case TypeAnalysisContext type:
                 //typeof(T)
                 var corLibScope = module.CorLibTypeFactory.CorLibScope;
@@ -133,13 +158,107 @@ public static partial class IlGenerator
 
                 instructions.Add(CilOpCodes.Ldtoken, type.ToTypeSignature().ToTypeDefOrRef());
                 instructions.Add(CilOpCodes.Call, typeFromHandle);
-                break;
+                return null;
             default:
                 instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unknown operand: " + operand));
                 instructions.Add(CilOpCodes.Call, writeLine);
                 instructions.Add(CilOpCodes.Ldnull);
-                break;
+                return null;
         }
+    }
+
+    // A value type that Win64 does not fit into one of the argument slots reaches the generator as the
+    // address of the caller's copy, even though the managed parameter is by value. The address has to
+    // be turned back into the value: read the local, load the array element, dereference the byref, or
+    // treat a zeroed slot as the default value.
+    private static bool TryLoadValueTypeValue(IOperand operand, TypeAnalysisContext expectedType,
+        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+    {
+        var instructions = method.CilMethodBody!.Instructions;
+
+        switch (operand)
+        {
+            // 'this' of a value type method is itself a managed pointer to the value.
+            case AddressOf { Target: LocalVariable { IsThis: true } self } when IsSameType(self.Type, expectedType):
+                LoadLocal(self, method, locals);
+                instructions.Add(CilOpCodes.Ldobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
+                return true;
+
+            case AddressOf { Target: LocalVariable addressed } when IsSameType(addressed.Type, expectedType):
+                LoadLocal(addressed, method, locals);
+                return true;
+
+            case AddressOf { Target: ArrayAccess element }
+                when element.Array.Type is SzArrayTypeAnalysisContext { ElementType: { } elementType }
+                     && IsSameType(elementType, expectedType):
+                LoadLocal(element.Array, method, locals);
+                LoadArrayIndex(element, method, locals, writeLine);
+                instructions.Add(CilOpCodes.Ldelem, elementType.ToTypeSignature().ToTypeDefOrRef());
+                return true;
+
+            case LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } pointer
+                when IsSameType(referent, expectedType):
+                LoadLocal(pointer, method, locals);
+                instructions.Add(CilOpCodes.Ldobj, referent.ToTypeSignature().ToTypeDefOrRef());
+                return true;
+
+            case Immediate { Value: 0 } when !expectedType.IsEnumType && !expectedType.Type.IsIl2CppPrimitive():
+                var zero = new CilLocalVariable(expectedType.ToTypeSignature());
+                method.CilMethodBody.LocalVariables.Add(zero);
+                instructions.Add(CilOpCodes.Ldloca, zero);
+                instructions.Add(CilOpCodes.Initobj, expectedType.ToTypeSignature().ToTypeDefOrRef());
+                instructions.Add(CilOpCodes.Ldloc, zero);
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsSameType(TypeAnalysisContext? candidate, TypeAnalysisContext expected) =>
+        candidate != null && candidate.FullName == expected.FullName;
+
+    // The evaluation stack only knows 32-bit and 64-bit integers, so a value loaded at one width and
+    // consumed at the other needs an explicit conversion to match the consumer's signature.
+    private static CilOpCode? IntegerWidthConversion(TypeAnalysisContext? loadedType, TypeAnalysisContext? expectedType)
+    {
+        if (IntegerShape(loadedType, allowNative: true) is not { } source
+            || IntegerShape(expectedType, allowNative: false) is not { } target)
+            return null;
+
+        if (target.Width == 8 && source.Width < 8)
+            return source.Unsigned ? CilOpCodes.Conv_U8 : CilOpCodes.Conv_I8;
+
+        if (target.Width < 8 && source.Width == 8)
+            return expectedType!.FullName == "System.UInt32" ? CilOpCodes.Conv_U4 : CilOpCodes.Conv_I4;
+
+        return null;
+    }
+
+    // The width and signedness a value of this type has once it is a plain integer on the stack, or null
+    // when it is not one. A native-sized integer converts like a 64-bit value but can never be an
+    // expected type: an IL native int is a distinct stack type, not an Int64.
+    private static (int Width, bool Unsigned)? IntegerShape(TypeAnalysisContext? type, bool allowNative)
+    {
+        if (type == null)
+            return null;
+
+        var name = (type.IsEnumType ? type.EnumUnderlyingType : type)?.FullName;
+
+        return name switch
+        {
+            "System.SByte" => (1, false),
+            "System.Byte" or "System.Boolean" => (1, true),
+            "System.Int16" => (2, false),
+            "System.UInt16" or "System.Char" => (2, true),
+            "System.Int32" => (4, false),
+            "System.UInt32" => (4, true),
+            "System.Int64" => (8, false),
+            "System.UInt64" => (8, true),
+            "System.UIntPtr" when allowNative => (8, true),
+            "System.IntPtr" when allowNative => (8, false),
+            _ => null,
+        };
     }
 
     private static void EmitDefaultReturn(MethodAnalysisContext context, MethodDefinition method)

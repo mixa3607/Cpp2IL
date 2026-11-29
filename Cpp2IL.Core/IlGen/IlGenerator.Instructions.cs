@@ -205,8 +205,12 @@ public static partial class IlGenerator
 
                 if (!targetMethod.IsStatic) // Load 'this' param
                 {
+                    // A value type's instance method takes 'this' as a managed pointer even though
+                    // DeclaringType names the value, so there is no by-value expectation here.
+                    var receiverType = targetMethod.DeclaringType is { IsValueType: true } ? null : targetMethod.DeclaringType;
+
                     if ((instruction.Operands.Count - 1) >= thisParamIndex)
-                        LoadOperand(instruction.Operands[thisParamIndex], method, locals, writeLine, targetMethod.DeclaringType);
+                        LoadOperand(instruction.Operands[thisParamIndex], method, locals, writeLine, receiverType);
                     else
                     {
                         instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Non static method called without 'this' param ({instruction})"));

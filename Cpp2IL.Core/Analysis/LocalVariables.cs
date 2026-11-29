@@ -3,6 +3,7 @@ using System.Linq;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
+using LibCpp2IL.PE;
 using NativeCode = Iced.Intel.Code;
 using NativeOperandKind = Iced.Intel.OpKind;
 
@@ -417,8 +418,29 @@ public static class LocalVariables
             return calledMethod.DeclaringType is { IsValueType: true } declaringType ? declaringType : null;
 
         var index = operandIndex - firstArg - (calledMethod.IsStatic ? 0 : 1);
-        return index >= 0 && index < calledMethod.Parameters.Count
-            && calledMethod.Parameters[index].ParameterType is ByRefTypeAnalysisContext byRef ? byRef.ElementType : null;
+        var parameterType = index >= 0 && index < calledMethod.Parameters.Count
+            ? calledMethod.Parameters[index].ParameterType
+            : null;
+
+        if (parameterType is ByRefTypeAnalysisContext byRef)
+            return byRef.ElementType;
+
+        // On Win64 a value type that does not fit one of the integer/pointer slots is passed as a
+        // pointer to a caller-owned copy even though the managed parameter is by value, so the
+        // addressed local holds that value type and not a referent.
+        return IsPassedThroughHiddenPointer(parameterType, calledMethod.AppContext) ? parameterType : null;
+    }
+
+    private static bool IsPassedThroughHiddenPointer(TypeAnalysisContext? parameterType, ApplicationAnalysisContext app)
+    {
+        if (parameterType is not { IsValueType: true } || parameterType is ByRefTypeAnalysisContext)
+            return false;
+
+        if (app.Binary is not PE { PointerSizeBytes: 8 })
+            return false;
+
+        var size = TypeSizes.UnboxedSize(parameterType, 8);
+        return size > 0 && size is not (1 or 2 or 4 or 8);
     }
 
     // Backward constraints are upper bounds, so they can seed an unknown but cannot refine it.
