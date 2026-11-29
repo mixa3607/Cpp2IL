@@ -111,74 +111,22 @@ public partial class X86InstructionSet
                     }
                 case Mnemonic.Shufps: // Packed Interleave Shuffle of Quadruplets of Single Precision Floating-Point Values
                     {
-                        if (instruction.Op1Kind == OpKind.Memory)
-                            return false;
-
-                        var imm = instruction.Immediate8;
-                        var src1 = X86Utils.GetRegisterName(instruction.Op0Register);
-                        var src2 = X86Utils.GetRegisterName(instruction.Op1Register);
-
-                        // Element selection
-                        Add(instruction.IP, ISIL.OpCode.Move,
-                            new ISIL.Register(null, "XMM_TEMP" + "_0"),
-                            new ISIL.Register(null, $"{src1}_{imm & 0b11}"));
-
-                        Add(instruction.IP, ISIL.OpCode.Move,
-                            new ISIL.Register(null, "XMM_TEMP" + "_1"),
-                            new ISIL.Register(null, $"{src1}_{(imm >> 2) & 0b11}"));
-
-                        Add(instruction.IP, ISIL.OpCode.Move,
-                            new ISIL.Register(null, "XMM_TEMP" + "_2"),
-                            new ISIL.Register(null, $"{src2}_{(imm >> 4) & 0b11}"));
-
-                        Add(instruction.IP, ISIL.OpCode.Move,
-                            new ISIL.Register(null, "XMM_TEMP" + "_3"),
-                            new ISIL.Register(null, $"{src2}_{(imm >> 6) & 0b11}"));
-
-                        Add(instruction.IP, ISIL.OpCode.Move,
-                            ConvertOperand(instruction, 0),
-                            new ISIL.Register(null, "XMM_TEMP"));
-
+                        // DEST = shuffle(DEST, SRC, imm8): every lane is replaced, and only the low
+                        // one is ever consumed on its own. PlanPackedExtractions names that lane when
+                        // it can trace it, which is the only case the lifter can model; otherwise the
+                        // destination keeps the value it already held rather than a fabricated one.
+                        Add(instruction.IP, ISIL.OpCode.Nop);
                         break;
                     }
 
                 case Mnemonic.Unpcklps: // Unpack and Interleave Low Packed Single Precision Floating-Point Values
                 case Mnemonic.Unpcklpd:
                     {
-                        if (instruction.Op1Kind == OpKind.Memory)
-                            return false;
-
-                        var src1 = X86Utils.GetRegisterName(instruction.Op0Register);
-                        var src2 = X86Utils.GetRegisterName(instruction.Op1Register);
-
-                        if (instruction.Mnemonic == Mnemonic.Unpcklpd)
-                        {
-                            Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, $"{src1}_2"), ConvertOperand(instruction, 1));
-                            Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, $"{src1}_3"), new ISIL.Register(null, $"{src2}_1"));
-                            break;
-                        }
-
-                        // Interleaving lanes
-                        Add(instruction.IP, ISIL.OpCode.Move,
-                            new ISIL.Register(null, (string?)"XMM_TEMP" + "_0"),
-                            new ISIL.Register(null, $"{src1}_0")); // SRC1[31:0]
-
-                        Add(instruction.IP, ISIL.OpCode.Move,
-                            new ISIL.Register(null, (string?)"XMM_TEMP" + "_1"),
-                            new ISIL.Register(null, $"{src2}_0")); // SRC2[31:0]
-
-                        Add(instruction.IP, ISIL.OpCode.Move,
-                            new ISIL.Register(null, (string?)"XMM_TEMP" + "_2"),
-                            new ISIL.Register(null, $"{src1}_1")); // SRC1[63:32]
-
-                        Add(instruction.IP, ISIL.OpCode.Move,
-                            new ISIL.Register(null, (string?)"XMM_TEMP" + "_3"),
-                            new ISIL.Register(null, $"{src2}_1")); // SRC2[63:32]
-
-                        Add(instruction.IP, ISIL.OpCode.Move,
-                            ConvertOperand(instruction, 0),
-                            new ISIL.Register(null, (string?)"XMM_TEMP"));
-
+                        // Both forms leave the destination's low lane bit-for-bit unchanged. The two
+                        // lanes a 64-bit store consumes are captured by PlanPackedPairStores before
+                        // this instruction, so there is nothing left to model here. Interleaving
+                        // lanes into temporaries would name registers the lifter never materialises.
+                        Add(instruction.IP, ISIL.OpCode.Nop);
                         break;
                     }
 

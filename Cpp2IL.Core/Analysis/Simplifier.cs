@@ -64,6 +64,11 @@ public static class Simplifier
                     if (IsLocalUsedAfterInstruction(block, i + 1, local, out _))
                         continue;
 
+                    // A frame slot can still be read through another name for the same storage,
+                    // which only StackStructRecovery can see.
+                    if (StackStructRecovery.StackOffsetOf(local) != null)
+                        continue;
+
                     if (localsOnly && definitionCounts[local.Register] == 1 && !_method.ParameterLocals.Contains(local))
                         _method.Locals.Remove(local);
 

@@ -29,7 +29,7 @@ public static class InternalCallGuardRemover
             removedAny = true;
 
         if (removedAny)
-            DeadCodeEliminator.Run(cfg);
+            DeadCodeEliminator.EliminateDeadRegisters(cfg);
     }
 
     private static bool IsResolveCall(Instruction instruction) =>

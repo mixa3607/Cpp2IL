@@ -430,7 +430,7 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         DelegateConstructorRecovery.Run(this);
         DelegateInvokeRecovery.Run(this);
         BooleanFlagSimplifier.Run(this);
-        DeadCodeEliminator.Run(this);
+        DeadCodeEliminator.EliminateDeadRegisters(this);
 
         // Copy/constant propagation belongs in SSA, where one definition dominates all uses and phis
         // make joins explicit, so forwarding a value is an unconditional global substitution.
@@ -467,6 +467,12 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         // the ones whose `ref`/`out` struct parameters name a stack slot. Without the type the
         // coalescer below cannot tell two structs sharing one reused slot apart.
         LocalVariables.TypeAddressedLocals(this);
+
+        // The lanes such a call writes only become visible now that the callee is known, and the
+        // slot still carries the struct's type, so recover them before copy propagation and phi
+        // removal destroy the single-assignment form they are indexed by.
+        if (StackStructRecovery.RecoverSubSlotsInSsa(this))
+            LocalVariables.ResolveTypesAndFields(this);
 
         CollectionIdiomRecovery.Run(this);
         StringIdiomRecovery.Run(this);

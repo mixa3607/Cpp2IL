@@ -42,13 +42,18 @@ public static class SsaSimplifier
         // A forwarded local is dead now unless a use still needs its storage or requires a local
         // operand and could not take its value. Drop the defining Move only
         // once the local truly has no reads left; the leftover nops are cleared by SsaForm.Remove.
+        // A frame slot can be written lane by lane through the offset-named local the lifter gave
+        // it while another name for the same storage reads it back. Only StackStructRecovery can
+        // prove such a write dead, so it keeps its definition here even though nothing reads the
+        // local yet.
         var reads = CollectReadLocals(cfg);
         foreach (var block in cfg.Blocks)
             foreach (var instruction in block.Instructions)
                 if (instruction.OpCode == OpCode.Move
                     && instruction.Operands[0] is LocalVariable dest
                     && forwarded.ContainsKey(dest)
-                    && !reads.Contains(dest))
+                    && !reads.Contains(dest)
+                    && StackStructRecovery.StackOffsetOf(dest) == null)
                 {
                     instruction.OpCode = OpCode.Nop;
                     instruction.SetOperands();

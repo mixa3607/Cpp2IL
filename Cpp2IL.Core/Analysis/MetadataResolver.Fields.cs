@@ -145,7 +145,7 @@ public static partial class MetadataResolver
                     continue;
                 }
 
-                instruction.SetOperand(i, new FieldReference(chain, local, (int)memory.Addend));
+                instruction.SetOperand(i, new FieldReference(NarrowScalarStore(method, instruction, isStore, chain), local, (int)memory.Addend));
                 changed = true;
             }
         }
@@ -160,6 +160,35 @@ public static partial class MetadataResolver
         }
 
         return (includeNested && ResolveConditionalFieldLoads(method, inSsa: false)) | changed;
+    }
+
+    // A store narrower than the struct field it targets only writes that field's leading lane: a
+    // `movsd [vec + 0], xmm` writes .x and .y of a Vector3, and the single scalar the graph names is
+    // .x. Naming the struct instead would ask the generator to store a float into a Vector3.
+    private static IReadOnlyList<FieldAnalysisContext> NarrowScalarStore(MethodAnalysisContext method,
+        Instruction instruction, bool isStore, IReadOnlyList<FieldAnalysisContext> chain)
+    {
+        if (!isStore || chain.Count == 0 || instruction is not { OpCode: OpCode.Move, Operands: [_, var stored] })
+            return chain;
+
+        var fieldType = chain[^1].FieldType;
+        if (!fieldType.IsValueType || fieldType.IsEnumType || fieldType.Type.IsIl2CppPrimitive())
+            return chain;
+
+        var storedType = stored switch
+        {
+            LocalVariable { Type: { } localType } => localType,
+            FieldReference reference => reference.Field.FieldType,
+            _ => null,
+        };
+        if (storedType?.FullName is not ("System.Single" or "System.Double"))
+            return chain;
+
+        var size = GenericInstanceFieldLayout.ValueTypeSize(fieldType, method.AppContext.Binary.PointerSizeBytes);
+        var width = NativeAccessWidth(method, instruction);
+        return size > 0 && width > 0 && width < size && FindFieldChain(fieldType, false, 0) is { Count: > 0 } inner
+            ? [.. chain, inner[0]]
+            : chain;
     }
 
     private static (FieldReference Reference, Block Block, Instruction Read)? TryResolveLeadReference(
@@ -754,6 +783,12 @@ public static partial class MetadataResolver
     /// </summary>
     internal static int NativeAccessWidth(MethodAnalysisContext method, Instruction instruction)
     {
+        // A synthesised scalar lane store: the 8-byte native store it was split from covers the
+        // whole pair, but this instruction only writes four bytes of it.
+        if (instruction.ResultTypeHint?.FullName == "System.Single"
+            || instruction is { OpCode: OpCode.Move, Operands: [_, var stored] } && IsPackedPairLane(stored))
+            return 4;
+
         if (method.GetExtraData<Dictionary<int, int>>(NativeAccessWidthsKey) is not { } widths)
         {
             widths = BuildNativeAccessWidths(method);
@@ -762,6 +797,18 @@ public static partial class MetadataResolver
 
         return widths.TryGetValue(instruction.Index, out var width) ? width : 0;
     }
+
+    // One half of a pair of float lanes the lifter split an 8-byte store into. The value is named
+    // after the store and lane it came from, so the split survives SSA renaming the register.
+    private static bool IsPackedPairLane(IOperand operand) =>
+        (operand switch
+        {
+            Register register => register.Name,
+            LocalVariable local => local.Register.Name,
+            _ => null,
+        }) is { } name
+        && (name.StartsWith("PAIR_LO_", System.StringComparison.Ordinal)
+            || name.StartsWith("PAIR_HI_", System.StringComparison.Ordinal));
 
     private readonly record struct MemoryAccess(string? Base, string? Index, int Scale, long Addend);
 

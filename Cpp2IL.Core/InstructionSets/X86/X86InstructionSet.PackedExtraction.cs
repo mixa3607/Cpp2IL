@@ -16,6 +16,22 @@ public partial class X86InstructionSet
                     Add(instruction.IP, ISIL.OpCode.Move, destination, source);
             }
 
+            if (_packedPairStores.TryGetValue(index, out var pair))
+            {
+                // A native 8-byte store splits into its two proven Single lanes. The hint is what
+                // says each store only covers four bytes; a frame slot keeps the struct type its
+                // address is taken with, so only the lanes that land elsewhere are marked.
+                var single = context?.AppContext.SystemTypes.SystemSingleType;
+                var low = Add(instruction.IP, ISIL.OpCode.Move, OffsetOperand(instruction, 0, 0), pair.Low);
+                var high = Add(instruction.IP, ISIL.OpCode.Move, OffsetOperand(instruction, 0, 4), pair.High);
+                if (!IsStackRelative(instruction))
+                {
+                    low.ResultTypeHint = single;
+                    high.ResultTypeHint = single;
+                }
+                return true;
+            }
+
             if (!_packedExtracts.TryGetValue(index, out var extract))
                 return false;
 
@@ -26,13 +42,26 @@ public partial class X86InstructionSet
         private readonly Dictionary<int, List<(ISIL.Register Destination, ISIL.IOperand Source)>> _packedCaptures = new();
         private readonly Dictionary<int, ISIL.IOperand> _packedExtracts = new();
 
+        // An 8-byte store whose value provably is the two Single lanes an unpcklps/broadcast shufps
+        // packed, split back into its two scalar stores.
+        private readonly Dictionary<int, (ISIL.Register Low, ISIL.Register High)> _packedPairStores = new();
+
         public void PlanPackedExtractions(List<Instruction> native, HashSet<ulong> branchTargets)
         {
-            if (!native.Any(i => i.Mnemonic == Mnemonic.Psrldq))
+            if (!native.Any(i => i.Mnemonic is Mnemonic.Psrldq or Mnemonic.Shufps or Mnemonic.Pshufd
+                    or Mnemonic.Movhlps or Mnemonic.Unpckhps or Mnemonic.Unpcklps))
                 return;
 
             var predecessors = PackedPredecessors(native);
             var infoFactory = new InstructionInfoFactory();
+            PlanPackedShiftExtractions(native, predecessors, branchTargets, infoFactory);
+            PlanPackedLaneExtractions(native, predecessors, infoFactory);
+            PlanPackedPairStores(native, predecessors, infoFactory);
+        }
+
+        private void PlanPackedShiftExtractions(List<Instruction> native, List<int>[] predecessors,
+            HashSet<ulong> branchTargets, InstructionInfoFactory infoFactory)
+        {
             for (var index = 0; index < native.Count; index++)
             {
                 var shift = native[index];
@@ -77,9 +106,167 @@ public partial class X86InstructionSet
             }
         }
 
-        private ISIL.IOperand PackedMemorySlice(Instruction instruction, int offset)
+        // The other lane selectors. Each one leaves a single 32-bit slice in the destination's low
+        // lane, which is exactly what TryPlanPackedSlice names.
+        private void PlanPackedLaneExtractions(List<Instruction> native, List<int>[] predecessors,
+            InstructionInfoFactory infoFactory)
         {
-            var memory = ConvertOperand(instruction, 1);
+            for (var index = 0; index < native.Count; index++)
+            {
+                var instruction = native[index];
+                switch (instruction.Mnemonic)
+                {
+                    // SHUFPS xmm1, xmm2, imm8: DEST[31:0] is a lane of xmm1, the old destination.
+                    case Mnemonic.Shufps when instruction.Op0Kind == OpKind.Register
+                                              && instruction.Op1Kind == OpKind.Register
+                                              && (instruction.Immediate8 & 3) > 0:
+                        if (TryPlanPackedSlice(native, predecessors, index, instruction.Op0Register,
+                                (instruction.Immediate8 & 3) * 4, 4, index, infoFactory, out var shuffled))
+                            _packedExtracts[index] = shuffled;
+                        break;
+
+                    // PSHUFD xmm1, xmm2/m128, imm8: DEST[31:0] is a lane of the source.
+                    case Mnemonic.Pshufd when instruction.Op0Kind == OpKind.Register:
+                        {
+                            var lane = (instruction.Immediate8 & 3) * 4;
+                            if (instruction.Op1Kind == OpKind.Memory)
+                                _packedExtracts[index] = PackedMemorySlice(instruction, lane);
+                            else if (instruction.Op1Kind == OpKind.Register && lane == 0)
+                                _packedExtracts[index] = ConvertOperand(instruction, 1);
+                            else if (instruction.Op1Kind == OpKind.Register
+                                     && TryPlanPackedSlice(native, predecessors, index, instruction.Op1Register, lane, 4,
+                                         index, infoFactory, out var permuted))
+                                _packedExtracts[index] = permuted;
+                            break;
+                        }
+
+                    // MOVHLPS xmm1, xmm2: DEST[31:0] = xmm2[63:32].
+                    case Mnemonic.Movhlps when instruction.Op0Kind == OpKind.Register
+                                               && instruction.Op1Kind == OpKind.Register:
+                        if (TryPlanPackedSlice(native, predecessors, index, instruction.Op1Register, 8, 4, index,
+                                infoFactory, out var moved))
+                            _packedExtracts[index] = moved;
+                        break;
+
+                    // UNPCKHPS xmm1, xmm2: DEST[31:0] = xmm1[63:32].
+                    case Mnemonic.Unpckhps when instruction.Op0Kind == OpKind.Register
+                                               && instruction.Op1Kind == OpKind.Register:
+                        if (TryPlanPackedSlice(native, predecessors, index, instruction.Op0Register, 8, 4, index,
+                                infoFactory, out var unpacked))
+                            _packedExtracts[index] = unpacked;
+                        break;
+                }
+            }
+        }
+
+        /// <summary>
+        /// A 64-bit store of a register that provably holds two packed <see cref="float"/> lanes:
+        /// Win64 returns and passes a <c>Vector2</c> this way, and the compiler interleaves two
+        /// scalar differences into one <c>unpcklps</c> before storing them. The two lanes are
+        /// captured before the packer overwrites them and the store becomes two scalar stores.
+        ///
+        /// Only a proven packer is split: an <c>movsd</c> pair is indistinguishable from an 8-byte
+        /// <see cref="double"/> or <see cref="long"/> copy, so those are left whole.
+        /// </summary>
+        private void PlanPackedPairStores(List<Instruction> native, List<int>[] predecessors,
+            InstructionInfoFactory infoFactory)
+        {
+            for (var index = 0; index < native.Count; index++)
+            {
+                var store = native[index];
+                if (store.Mnemonic is not (Mnemonic.Movsd or Mnemonic.Movq)
+                    || store.Op0Kind != OpKind.Memory || store.Op1Kind != OpKind.Register
+                    || !store.Op1Register.IsVectorRegister())
+                    continue;
+
+                if (!TryFindPackedPair(native, predecessors, index, store.Op1Register, infoFactory,
+                        out var packer, out var low, out var high))
+                    continue;
+
+                var lowRegister = new ISIL.Register(null, $"PAIR_LO_{index}_{store.Op1Register}");
+                var highRegister = new ISIL.Register(null, $"PAIR_HI_{index}_{store.Op1Register}");
+                if (!_packedCaptures.TryGetValue(packer, out var captures))
+                    _packedCaptures[packer] = captures = [];
+                captures.Add((lowRegister, low));
+                captures.Add((highRegister, high));
+                _packedPairStores[index] = (lowRegister, highRegister);
+            }
+        }
+
+        // Every path that reaches the store must arrive at one and the same packer, so the two
+        // captured lanes describe the value on all of them.
+        private bool TryFindPackedPair(List<Instruction> native, List<int>[] predecessors, int index, Register value,
+            InstructionInfoFactory infoFactory, out int packer, out ISIL.IOperand low, out ISIL.IOperand high)
+        {
+            packer = -1;
+            low = high = Imm(0L);
+            var pending = new Stack<(int Index, Register Value)>();
+            var visited = new HashSet<(int Index, Register Value)>();
+            pending.Push((index, value));
+            while (pending.TryPop(out var state))
+            {
+                if (!visited.Add(state))
+                    continue;
+                if (state.Index == 0 || predecessors[state.Index].Count == 0)
+                    return false;
+
+                foreach (var predecessor in predecessors[state.Index])
+                {
+                    var candidate = native[predecessor];
+                    var register = state.Value;
+                    if (candidate.FlowControl is FlowControl.Call or FlowControl.IndirectCall
+                        && !(register is >= Register.XMM6 and <= Register.XMM15 && context?.AppContext.Binary is LibCpp2IL.PE.PE))
+                        return false;
+                    if (!WritesVectorRegister(candidate, register, infoFactory))
+                    {
+                        pending.Push((predecessor, register));
+                        continue;
+                    }
+
+                    if (candidate.Op0Kind != OpKind.Register || candidate.Op0Register != register)
+                        return false;
+
+                    // A wide register copy carries the packed pair along with it.
+                    if (candidate.Op1Kind == OpKind.Register
+                        && candidate.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu)
+                    {
+                        pending.Push((predecessor, candidate.Op1Register));
+                        continue;
+                    }
+
+                    if (packer >= 0 && packer != predecessor)
+                        return false;
+
+                    if (candidate.Mnemonic == Mnemonic.Unpcklps && candidate.Op1Kind == OpKind.Register)
+                    {
+                        packer = predecessor;
+                        low = ConvertOperand(candidate, 0);
+                        high = ConvertOperand(candidate, 1);
+                        continue;
+                    }
+
+                    // shufps xmm, xmm, 0 duplicates the low lane into both.
+                    if (candidate.Mnemonic == Mnemonic.Shufps && candidate.Op1Kind == OpKind.Register
+                        && (candidate.Immediate8 & 3) == 0 && ((candidate.Immediate8 >> 2) & 3) == 0)
+                    {
+                        packer = predecessor;
+                        low = high = ConvertOperand(candidate, 0);
+                        continue;
+                    }
+
+                    return false;
+                }
+            }
+
+            return packer >= 0;
+        }
+
+        private ISIL.IOperand PackedMemorySlice(Instruction instruction, int offset)
+            => OffsetOperand(instruction, 1, offset);
+
+        private ISIL.IOperand OffsetOperand(Instruction instruction, int operandIndex, int offset)
+        {
+            var memory = ConvertOperand(instruction, operandIndex);
             return memory is ISIL.StackOffset stack
                 ? new ISIL.StackOffset(stack.Offset + offset)
                 : OffsetMemory((ISIL.MemoryOperand)memory, offset);
@@ -90,6 +277,11 @@ public partial class X86InstructionSet
             memory.Addend += offset;
             return memory;
         }
+
+        // The lifter names a frame access as a stack offset, which the stack analyzer later maps to
+        // the struct slot the address of is taken.
+        private static bool IsStackRelative(Instruction instruction) =>
+            instruction.MemoryBase is Register.RSP or Register.RBP or Register.ESP or Register.EBP;
 
         private List<int>[] PackedPredecessors(List<Instruction> native)
         {
@@ -170,6 +362,25 @@ public partial class X86InstructionSet
                     }
 
                     var wideMove = candidate.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu;
+                    // UNPCKLPS reg, src keeps the destination's low lane and takes the high lane
+                    // from the source's low lane. Both lanes are inputs to the interleave.
+                    if (bytes == 4 && candidate.Mnemonic == Mnemonic.Unpcklps
+                        && candidate.Op0Kind == OpKind.Register && candidate.Op0Register == value
+                        && candidate.Op1Kind == OpKind.Register)
+                    {
+                        if (offset == 0)
+                        {
+                            pending.Push((predecessor, value));
+                            continue;
+                        }
+                        if (offset == 4)
+                        {
+                            definitions[(predecessor, value)] = ConvertOperand(candidate, 1);
+                            continue;
+                        }
+                        return false;
+                    }
+
                     if (candidate.Op0Kind != OpKind.Register || candidate.Op0Register != value)
                         return false;
                     if ((wideMove || candidate.Mnemonic is Mnemonic.Movq or Mnemonic.Movsd or Mnemonic.Movss or Mnemonic.Movd)
