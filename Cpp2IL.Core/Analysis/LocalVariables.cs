@@ -858,12 +858,16 @@ public static class LocalVariables
         TypeAnalysisContext? agreedType = null;
         var hasUntypedLocal = false;
         var allAgree = true;
+        var integerConstants = false;
 
         for (var i = 1; i < phi.Operands.Count; i++)
         {
             switch (phi.Operands[i])
             {
                 case Immediate { Value: 0 }:
+                    break;
+                case Immediate { Value: >= int.MinValue and <= int.MaxValue }:
+                    integerConstants = true;
                     break;
                 case LocalVariable { Type: { } inputType }:
                     if (agreedType == null)
@@ -888,8 +892,11 @@ public static class LocalVariables
             }
         }
 
+        // A join of integer constants that no arm types is still an integer - the value a ternary picked
+        // between two literals. Allowing the default keeps it out of the object-typed local fallback.
         if (agreedType == null)
-            return false;
+            return integerConstants && !hasUntypedLocal
+                && SetTypeIfUnknown(destination, method.AppContext.SystemTypes.SystemInt32Type);
 
         if (hasUntypedLocal && (!allAgree || IsRuntimeHandleType(agreedType)
                                || agreedType is ByRefTypeAnalysisContext or PointerTypeAnalysisContext))

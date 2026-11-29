@@ -32,6 +32,8 @@ public static partial class IlGenerator
         // conversion both for the consumer's signature and for the verifier.
         if (IntegerWidthConversion(loadedType, expectedType) is { } conversion)
             instructions.Add(conversion);
+        else if (IntegerToFloatConversion(loadedType, expectedType) is { } floatConversion)
+            instructions.Add(floatConversion);
     }
 
     private static TypeAnalysisContext? LoadOperandValue(IOperand operand, MethodDefinition method,
@@ -239,6 +241,21 @@ public static partial class IlGenerator
             return expectedType!.FullName == "System.UInt32" ? CilOpCodes.Conv_U4 : CilOpCodes.Conv_I4;
 
         return null;
+    }
+
+    // A float-typed consumer of an integer value needs the numeric conversion: the lifter produces the
+    // constant or the register as an integer, and the CIL cannot read it as a float without one.
+    private static CilOpCode? IntegerToFloatConversion(TypeAnalysisContext? loadedType, TypeAnalysisContext? expectedType)
+    {
+        if (IntegerShape(loadedType, allowNative: true) is null)
+            return null;
+
+        return expectedType?.FullName switch
+        {
+            "System.Single" => CilOpCodes.Conv_R4,
+            "System.Double" => CilOpCodes.Conv_R8,
+            _ => null,
+        };
     }
 
     // The width and signedness a value of this type has once it is a plain integer on the stack, or null
