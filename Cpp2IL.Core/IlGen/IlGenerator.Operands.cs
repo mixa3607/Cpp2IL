@@ -50,7 +50,7 @@ public static partial class IlGenerator
 
         // A null reference reaches us as an integer zero, which would otherwise be emitted as a literal 0
         // and read back as a cast from a number.
-        if (expectedType is { IsValueType: false } && IsZeroConstant(operand))
+        if (IsReferenceLike(expectedType) && IsZeroConstant(operand))
         {
             instructions.Add(CilOpCodes.Ldnull);
             return null;
@@ -170,7 +170,7 @@ public static partial class IlGenerator
             default:
                 instructions.Add(CilOpCodes.Ldstr, Diagnostic("Unknown operand: " + operand));
                 instructions.Add(CilOpCodes.Call, writeLine);
-                instructions.Add(CilOpCodes.Ldnull);
+                PushPlaceholder(expectedType, instructions);
                 return null;
         }
     }
@@ -226,6 +226,16 @@ public static partial class IlGenerator
     private static bool IsSameType(TypeAnalysisContext? candidate, TypeAnalysisContext expected) =>
         candidate != null && candidate.FullName == expected.FullName;
 
+    // Whether a value of this type reaches the stack as a reference. A native int has no definition to
+    // report its kind, so it is excluded by name alongside the shapes that are pointers on the stack,
+    // and a runtime handle is named by a class but is a native int on the stack.
+    private static bool IsReferenceLike(TypeAnalysisContext? type) =>
+        type is { IsValueType: false, FullName: not ("System.IntPtr" or "System.UIntPtr") }
+        && type is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext or GenericParameterTypeAnalysisContext
+            or RuntimeClassTypeAnalysisContext or RuntimeTypeAnalysisContext or RuntimeMethodInfoAnalysisContext
+            or RuntimeFieldInfoAnalysisContext or StaticFieldStorageTypeAnalysisContext
+            or RgctxTableTypeAnalysisContext or MethodRgctxTableTypeAnalysisContext);
+
     // The evaluation stack only knows 32-bit and 64-bit integers, so a value loaded at one width and
     // consumed at the other needs an explicit conversion to match the consumer's signature.
     private static CilOpCode? IntegerWidthConversion(TypeAnalysisContext? loadedType, TypeAnalysisContext? expectedType)
@@ -247,9 +257,7 @@ public static partial class IlGenerator
     // type of its own for the generic conversion above to key on.
     private static CilInstruction? ConstantBoxConversion(IOperand operand, MethodDefinition method, TypeAnalysisContext? expectedType)
     {
-        if (expectedType is not { IsValueType: false }
-            || expectedType is ByRefTypeAnalysisContext or PointerTypeAnalysisContext
-            or GenericParameterTypeAnalysisContext)
+        if (!IsReferenceLike(expectedType))
             return null;
 
         var factory = method.DeclaringModule!.CorLibTypeFactory;
@@ -288,14 +296,12 @@ public static partial class IlGenerator
         if (loadedType == null || expectedType == null || ReferenceEquals(loadedType, expectedType))
             return null;
 
-        var loadedIsValue = loadedType.IsValueType;
-        var expectedIsValue = expectedType.IsValueType;
+        // A native int is a value on the stack but carries no definition to ask, so compare the
+        // shapes explicitly rather than going through IsValueType alone.
+        var loadedIsValue = !IsReferenceLike(loadedType) && loadedType is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext);
+        var expectedIsValue = !IsReferenceLike(expectedType) && expectedType is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext);
 
         if (loadedIsValue == expectedIsValue)
-            return null;
-
-        if (loadedType is ByRefTypeAnalysisContext or PointerTypeAnalysisContext
-            || expectedType is ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
             return null;
 
         // An open generic has no layout to box, and the caller's instantiation decides the form.
@@ -360,7 +366,7 @@ public static partial class IlGenerator
     // expects, or the method stops verifying.
     private static void PushPlaceholder(TypeAnalysisContext? expectedType, CilInstructionCollection instructions)
     {
-        if (expectedType is { IsValueType: false })
+        if (IsReferenceLike(expectedType))
         {
             instructions.Add(CilOpCodes.Ldnull);
             return;
@@ -381,7 +387,7 @@ public static partial class IlGenerator
     {
         //TODO Remove this, we should be handling arguments correctly in ISIL resolution, this is a hack to emit balanced stacks.
         //TODO At the *very* least we should emit a console.writeline saying that we did this.
-        if (!type.IsValueType)
+        if (IsReferenceLike(type) || type is GenericParameterTypeAnalysisContext)
         {
             instructions.Add(CilOpCodes.Ldnull);
             return;
