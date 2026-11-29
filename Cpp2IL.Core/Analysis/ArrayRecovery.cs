@@ -136,15 +136,22 @@ public static partial class ArrayRecovery
                     // A byte-offset induction variable, as in `[array + cursor]` with
                     // cursor initially 0x20 and advanced by the element size. The cursor is
                     // element aligned, so any remainder is a field inside the element.
-                    if (address.Root is { } cursor && address.Multiplier == 1 && elementSize > 1)
+                    if (address.Root is LocalVariable cursor && address.Multiplier == 1 && elementSize > 1)
                     {
                         var cursorField = ((offset % elementSize) + elementSize) % elementSize;
+                        var bias = offset - cursorField;
                         writes ??= cfg.Instructions.Where(insn => insn.Destination is LocalVariable)
                             .GroupBy(insn => (LocalVariable)insn.Destination!)
                             .ToDictionary(group => group.Key, group => group.ToArray());
-                        if (ByteCursorLocals(cursor, elementSize, offset - cursorField, writes) is { } cursors)
+                        if (ByteCursorLocals(cursor, elementSize, bias, writes, out var selector) is { } cursors)
                         {
-                            var cursorAccess = new ByteOffsetAccess(address.Array, cursor, offset - cursorField, elementSize);
+                            // A selector (every arm of a switch stores its own aligned byte
+                            // offset) is an element index in disguise, so the arm constants
+                            // themselves become the indices and no division is needed.
+                            var selected = selector && IsOnlySelectorUse(cfg, cursor, bias, pointerSize)
+                                ? SelectIndices(address.Array, cursor, elementSize, bias, writes)
+                                : null;
+                            var cursorAccess = selected ?? (ArrayAccess)new ByteOffsetAccess(address.Array, cursor, bias, elementSize);
                             if (primitiveSize > 0 || IsWholeStructAccess(instruction, i, elementType, cursorField))
                                 SetAccess(method, instruction, i, cursorAccess, IsOnlyDefinition(instruction, definitions));
                             else if (!SetStructField(method, block, instruction, i, cursorAccess, elementType, cursorField))
@@ -152,7 +159,9 @@ public static partial class ArrayRecovery
 
                             foreach (var local in cursors)
                             {
-                                local.Type ??= method.AppContext.SystemTypes.SystemInt64Type;
+                                local.Type ??= selected != null
+                                    ? method.AppContext.SystemTypes.SystemInt32Type
+                                    : method.AppContext.SystemTypes.SystemInt64Type;
                                 foreach (var write in writes[local].Where(write => write.OpCode == OpCode.Add))
                                     write.ResultTypeHint = local.Type;
                             }
@@ -161,7 +170,10 @@ public static partial class ArrayRecovery
                         continue;
                     }
 
-                    if (offset < 0 || address.Root != null && address.Multiplier != elementSize)
+                    // A scaled induction index may also be biased below the data offset (a one-based
+                    // counter), which then stays element aligned.
+                    if (address.Root == null ? offset < 0
+                        : address.Multiplier != elementSize || offset < 0 && offset % elementSize != 0)
                         continue;
 
                     var fieldOffset = offset % elementSize;
@@ -172,7 +184,8 @@ public static partial class ArrayRecovery
                     var access = new ArrayAccess(address.Array, address.Root is { } index
                         ? IndexOperand(method, block, instruction, index, elementOffset)
                         : new Immediate(elementOffset));
-                    if (primitiveSize > 0 || IsWholeStructAccess(instruction, i, elementType, fieldOffset))
+                    if (primitiveSize > 0 || IsWholeStructAccess(instruction, i, elementType, fieldOffset)
+                        || IsWholeElementLoad(instruction, i, fieldOffset, definitions))
                     {
                         if (fieldOffset == 0)
                         {
@@ -190,6 +203,33 @@ public static partial class ArrayRecovery
         return changed;
     }
 
+    // A selector's offsets are read through one pattern only: `[array + cursor]`, with every
+    // definition an aligned constant. Rewriting those constants into element indices turns the
+    // whole switch into an indexed element read.
+    private static bool IsOnlySelectorUse(ISILControlFlowGraph cfg, LocalVariable cursor, long bias, int pointerSize)
+    {
+        foreach (var instruction in cfg.Instructions)
+            for (var i = 0; i < instruction.Operands.Count; i++)
+                if (instruction.Operands[i] is MemoryOperand { Base: LocalVariable use } useMemory
+                    && ReferenceEquals(use, cursor)
+                    && (useMemory.Index != null || useMemory.Scale != 0 || useMemory.Addend - ElementsOffset(pointerSize) != bias))
+                    return false;
+        return true;
+    }
+
+    private static ArrayAccess? SelectIndices(LocalVariable array, LocalVariable cursor, long elementSize, long bias,
+        Dictionary<LocalVariable, Instruction[]> writes)
+    {
+        if (!writes.TryGetValue(cursor, out var definitions)
+            || definitions.Any(definition => definition is not { OpCode: OpCode.Move, Operands: [_, Immediate start] }
+                || (start.Value + bias) % elementSize != 0))
+            return null;
+
+        foreach (var definition in definitions)
+            definition.SetOperand(1, new Immediate((((Immediate)definition.Operands[1]).Value + bias) / elementSize));
+        return new ArrayAccess(array, cursor);
+    }
+
     private static bool SetStructField(MethodAnalysisContext method, Block block, Instruction instruction, int operandIndex,
         ArrayAccess access, TypeAnalysisContext elementType, long offset)
     {
@@ -199,13 +239,32 @@ public static partial class ArrayRecovery
         var pointer = NewLocal(method, "elementAddress", new ByRefTypeAnalysisContext(elementType));
         block.Instructions.Insert(block.Instructions.IndexOf(instruction),
             new Instruction(-1, OpCode.Move, pointer, new AddressOf(access)));
-        instruction.SetOperand(operandIndex, new FieldReference(chain, pointer, (int)offset));
+        var field = new FieldReference(chain, pointer, (int)offset);
+        if (instruction.OpCode is OpCode.Move or (>= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual))
+        {
+            instruction.SetOperand(operandIndex, field);
+            return true;
+        }
+
+        // The field feeds an arithmetic op or an argument, so it has to be a value of the
+        // field's own type; the operand cannot hold a field reference in its place.
+        var value = NewLocal(method, "elementField", chain[^1].FieldType);
+        block.Instructions.Insert(block.Instructions.IndexOf(instruction), new Instruction(-1, OpCode.Move, value, field));
+        instruction.SetOperand(operandIndex, value);
         return true;
     }
 
     private static bool IsWholeStructAccess(Instruction instruction, int operandIndex, TypeAnalysisContext elementType, long offset)
         => offset == 0 && instruction.OpCode == OpCode.Move
             && OperandType(instruction.Operands[1 - operandIndex])?.FullName == elementType.FullName;
+
+    // A struct element is also read whole into a temporary that nothing else types: the load
+    // starts at the element and is its only definition, so the value is the element itself.
+    private static bool IsWholeElementLoad(Instruction instruction, int operandIndex, long offset,
+        Dictionary<LocalVariable, Instruction?> definitions)
+        => offset == 0 && instruction.OpCode == OpCode.Move
+            && instruction.Operands[1 - operandIndex] is LocalVariable { Type: null } loaded
+            && definitions.TryGetValue(loaded, out var definition) && definition == instruction;
 
     private static IReadOnlyList<FieldAnalysisContext>? StructElementField(Instruction instruction, int operandIndex,
         TypeAnalysisContext elementType, long offset)
@@ -222,12 +281,61 @@ public static partial class ArrayRecovery
         }
 
         if (instruction.OpCode != OpCode.Move)
-            return null;
+        {
+            // An arithmetic op or an argument only reads the field itself when nothing about the
+            // instruction asks for more, or a differently typed, value than the field holds.
+            return MetadataResolver.FindFieldChainForAccess(elementType, offset, null) is { } chain
+                && IsFieldReadCompatible(instruction, chain[^1].FieldType, elementType.AppContext.Binary.PointerSizeBytes)
+                ? chain
+                : null;
+        }
         var otherType = OperandType(instruction.Operands[1 - operandIndex]);
+        if (instruction.Operands[1 - operandIndex] is Immediate && offset == 0)
+        {
+            // A constant can only initialise the first field, never a whole struct element.
+            return MetadataResolver.FindFieldChainForAccess(elementType, 0, null) is { } firstField
+                && IsIntegralOrReference(firstField[^1].FieldType)
+                ? firstField
+                : null;
+        }
         return otherType?.FullName != elementType.FullName
             && (offset != 0 || otherType != null)
             ? MetadataResolver.FindFieldChainForAccess(elementType, offset, otherType)
             : null;
+    }
+
+    private static bool IsFieldReadCompatible(Instruction instruction, TypeAnalysisContext fieldType, int pointerSize)
+    {
+        var width = ScalarSize(fieldType, pointerSize);
+        if (width <= 0)
+            return false;
+
+        if (instruction.OpCode is OpCode.ShiftLeft or OpCode.ShiftRight && instruction.Operands.Count == 3
+            && instruction.Operands[2] is Immediate { Value: var shift } && shift >= width * 8)
+            return false;
+
+        if (instruction.Destination is not LocalVariable { Type: { } destination })
+            return true;
+        return ScalarSize(destination, pointerSize) == width && IsIntegralOrReference(destination);
+    }
+
+    private static bool IsIntegralOrReference(TypeAnalysisContext type) => !type.IsValueType || type.FullName is
+        "System.Boolean" or "System.Byte" or "System.SByte" or "System.Int16" or "System.UInt16" or "System.Char"
+        or "System.Int32" or "System.UInt32" or "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr";
+
+    private static int ScalarSize(TypeAnalysisContext type, int pointerSize)
+    {
+        if (!type.IsValueType)
+            return pointerSize;
+        return type.FullName switch
+        {
+            "System.Boolean" or "System.Byte" or "System.SByte" => 1,
+            "System.Int16" or "System.UInt16" or "System.Char" => 2,
+            "System.Int32" or "System.UInt32" or "System.Single" => 4,
+            "System.Int64" or "System.UInt64" or "System.Double" => 8,
+            "System.IntPtr" or "System.UIntPtr" => pointerSize,
+            _ => 0
+        };
     }
 
     private static TypeAnalysisContext? OperandType(IOperand operand) => operand switch
@@ -257,6 +365,8 @@ public static partial class ArrayRecovery
         {
             if (result.Type == null || (onlyDefinition && result.Type.FullName == "System.Object" && !array.ElementType.IsValueType
                                         && !method.ParameterLocals.Contains(result)))
+                result.Type = array.ElementType;
+            else if (onlyDefinition && MetadataResolver.IsStrictSubtype(array.ElementType, result.Type))
                 result.Type = array.ElementType;
         }
     }

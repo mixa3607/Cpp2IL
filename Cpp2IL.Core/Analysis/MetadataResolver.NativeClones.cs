@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
@@ -233,8 +234,8 @@ public static partial class MetadataResolver
 
             // `if (klass->cctor_finished == 0) il2cpp_runtime_class_init(klass)`
             if (instruction is { Mnemonic: NativeMnemonic.Cmp, Op0Kind: NativeOperandKind.Memory,
-                    MemoryDisplacement64: 0xE0, MemoryIndex: NativeRegister.None, Op1Kind: NativeOperandKind.Immediate8, Immediate8: 0 }
-                && loadTypeInfo is { } guarded && instruction.MemoryBase == guarded.Op0Register)
+                    MemoryDisplacement64: 0xE0, MemoryIndex: NativeRegister.None } guard
+                && IsZeroImmediate(guard) && loadTypeInfo is { } guarded && guard.MemoryBase == guarded.Op0Register)
                 continue;
 
             if (instruction.Op0Kind == NativeOperandKind.Memory && instruction.MemoryBase != NativeRegister.RSP
@@ -250,15 +251,32 @@ public static partial class MetadataResolver
         var field = ownerType.Fields.FirstOrDefault(candidate => candidate.IsStatic
             && (candidate.Attributes & System.Reflection.FieldAttributes.Literal) == 0
             && candidate.BackingData?.FieldOffset == 0);
-        if (field == null || !field.Name.StartsWith('<')
-            || !field.Name.EndsWith(">k__BackingField", System.StringComparison.Ordinal))
+        if (field?.Name is not { } fieldName || AutoPropertyName(fieldName) is not { } propertyName)
             return null;
 
-        var propertyName = field.Name[1..^">k__BackingField".Length];
         return ownerType.Methods.FirstOrDefault(candidate => candidate is { IsStatic: true, IsVoid: true, Parameters.Count: 1 }
             && candidate.Name == $"set_{propertyName}"
             && IsSameType(candidate.Parameters[0].ParameterType, field.FieldType));
     }
+
+    // A generated accessor's backing field keeps its source name, which may already have had the
+    // angle brackets that cannot appear in a sanitized name rewritten as underscores.
+    private static string? AutoPropertyName(string fieldName)
+    {
+        const string generated = ">k__BackingField";
+        if (fieldName.Length > generated.Length + 1 && fieldName[0] == '<'
+            && fieldName.EndsWith(generated, System.StringComparison.Ordinal))
+            return fieldName[1..^generated.Length];
+
+        const string sanitized = "__BackingField";
+        return fieldName.Length > sanitized.Length && fieldName[0] != '<'
+                                                && fieldName.EndsWith(sanitized, System.StringComparison.Ordinal)
+            ? fieldName[..^sanitized.Length]
+            : null;
+    }
+
+    private static bool IsZeroImmediate(NativeInstruction instruction) =>
+        instruction.Op1Kind.IsImmediate() && instruction.GetImmediateSafe(1) == 0;
 
     private static bool IsMetadataInit(ApplicationAnalysisContext app, ulong address)
     {

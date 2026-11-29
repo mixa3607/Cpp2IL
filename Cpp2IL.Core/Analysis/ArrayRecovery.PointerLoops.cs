@@ -134,7 +134,7 @@ public static partial class ArrayRecovery
     // A counter reads the element the cursor is on, so a biased cursor or a field inside an
     // element needs its own step from the counter the loop already maintains.
     private static IOperand IndexOperand(MethodAnalysisContext method, Block block, Instruction access,
-        LocalVariable counter, long offset)
+        IOperand counter, long offset)
     {
         if (offset == 0)
             return counter;
@@ -186,10 +186,11 @@ public static partial class ArrayRecovery
     }
 
     private static HashSet<LocalVariable>? ByteCursorLocals(LocalVariable cursor, long stride, long bias,
-        Dictionary<LocalVariable, Instruction[]> writes)
+        Dictionary<LocalVariable, Instruction[]> writes, out bool selector)
     {
         var initialized = false;
         var stepped = false;
+        selector = true;
         var visited = new HashSet<LocalVariable>();
         var pending = new Queue<LocalVariable>([cursor]);
         while (pending.TryDequeue(out var local))
@@ -209,11 +210,13 @@ public static partial class ArrayRecovery
                         initialized = true;
                         break;
                     case { OpCode: OpCode.Move, Operands: [_, LocalVariable source] }:
+                        selector = false;
                         pending.Enqueue(source);
                         break;
                     case { OpCode: OpCode.Add, Operands: [_, LocalVariable previous, Immediate step] }
                         when step.Value > 0 && step.Value % stride == 0:
                         stepped = true;
+                        selector = false;
                         pending.Enqueue(previous);
                         break;
                     default:
@@ -222,7 +225,7 @@ public static partial class ArrayRecovery
             }
         }
 
-        return initialized && stepped ? visited : null;
+        return initialized && (stepped || selector && writes[cursor].Length > 1) ? visited : null;
     }
 
     // Group initializers after an array allocation together so ILSpy decompiles them better
@@ -248,9 +251,9 @@ public static partial class ArrayRecovery
         return offset >= 0 && offset % elementSize == 0 ? new Immediate(offset / elementSize) : null;
     }
 
-    // address = Array + Multiplier * Root + Offset, with at most one of each local.
+    // address = Array + Multiplier * Root + Offset, with at most one of each source.
 
-    private readonly record struct Affine(LocalVariable? Root, long Multiplier, long Offset, LocalVariable? Array = null);
+    private readonly record struct Affine(IOperand? Root, long Multiplier, long Offset, LocalVariable? Array = null);
 
     private static Affine? Evaluate(IOperand operand, Dictionary<LocalVariable, Instruction?> definitions, int depth)
     {
@@ -261,6 +264,11 @@ public static partial class ArrayRecovery
         {
             case Immediate { Value: var value }:
                 return new Affine(null, 0, value);
+
+            // A field read only fed straight into the address arithmetic stays a field: it is
+            // re-read where the access happens, which is the same point the native code used.
+            case FieldReference field:
+                return new Affine(field, 1, 0);
 
             case LocalVariable { Type: SzArrayTypeAnalysisContext } array:
                 return new Affine(null, 0, 0, array);
@@ -275,9 +283,11 @@ public static partial class ArrayRecovery
                     { OpCode: OpCode.Move, Operands: [_, MemoryOperand] } => new Affine(local, 1, 0),
                     { OpCode: OpCode.Move, Operands: [_, var source] } => Evaluate(source, definitions, depth + 1),
                     { OpCode: OpCode.Add, Operands: [_, var left, var right] } => Sum(Evaluate(left, definitions, depth + 1), Evaluate(right, definitions, depth + 1)),
-                    { OpCode: OpCode.Subtract, Operands: [_, var left, Immediate right] } => Sum(Evaluate(left, definitions, depth + 1), new Affine(null, 0, -right.Value)),
+                    { OpCode: OpCode.Subtract, Operands: [_, var left, var right] } => Sum(Evaluate(left, definitions, depth + 1),
+                        ScaleBy(Evaluate(right, definitions, depth + 1), -1)),
                     { OpCode: OpCode.ShiftLeft, Operands: [_, var left, Immediate { Value: >= 0 and < 32 } shift] } => ScaleBy(Evaluate(left, definitions, depth + 1), 1L << (int)shift.Value),
                     { OpCode: OpCode.Multiply, Operands: [_, var left, Immediate factor] } => ScaleBy(Evaluate(left, definitions, depth + 1), factor.Value),
+                    { OpCode: OpCode.Multiply, Operands: [_, Immediate factor, var right] } => ScaleBy(Evaluate(right, definitions, depth + 1), factor.Value),
                     _ => new Affine(local, 1, 0)
                 }) ?? new Affine(local, 1, 0);
             }
