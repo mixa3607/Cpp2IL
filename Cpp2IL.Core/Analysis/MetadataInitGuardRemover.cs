@@ -385,8 +385,21 @@ public static class MetadataInitGuardRemover
         zero = nonzero = null!;
         if (guard.Successors is not [var first, var second] || guard.Instructions.Count == 0
             || guard.Instructions[^1] is not { OpCode: OpCode.ConditionalJump, Operands: [Block taken, LocalVariable condition] }
-            || taken != first && taken != second
-            || !defs.TryGetValue(condition, out var test) || test.OpCode is not (OpCode.CheckEqual or OpCode.CheckNotEqual)
+            || taken != first && taken != second)
+            return false;
+
+        // A `jne` on a folded comparison reaches the branch as the negation of the test, so the
+        // taken arm is the one where the tested value is not zero.
+        var negated = false;
+        for (var depth = 0; depth < 4
+             && defs.TryGetValue(condition, out var negation)
+             && negation is { OpCode: OpCode.Not, Operands: [_, LocalVariable negatedTest] }; depth++)
+        {
+            negated = !negated;
+            condition = negatedTest;
+        }
+
+        if (!defs.TryGetValue(condition, out var test) || test.OpCode is not (OpCode.CheckEqual or OpCode.CheckNotEqual)
             || test.Operands is not [_, var left, var right])
             return false;
 
@@ -403,7 +416,7 @@ public static class MetadataInitGuardRemover
             return false;
 
         var other = taken == first ? second : first;
-        (zero, nonzero) = test.OpCode == OpCode.CheckEqual ? (taken, other) : (other, taken);
+        (zero, nonzero) = (test.OpCode == OpCode.CheckEqual) != negated ? (taken, other) : (other, taken);
         operand = value;
         return true;
     }
@@ -517,6 +530,13 @@ public static class MetadataInitGuardRemover
                 case MemoryOperand { IsConstant: true } flag when result == null || result.Value.Equals(flag):
                     result = flag;
                     break;
+                // `cmp flag, 0` folds into a zero-flag computation over the value itself, so the
+                // guard tests `flag & flag == 0`; that is the same test as `flag == 0`.
+                case LocalVariable local when defs.TryGetValue(local, out var selfOp)
+                    && selfOp.OpCode is OpCode.And or OpCode.Or
+                    && selfOp.Operands is [_, var left, var right] && Equals(left, right):
+                    inputs.Push(left);
+                    break;
                 case LocalVariable local when defs.TryGetValue(local, out var phi) && phi.OpCode == OpCode.Phi:
                     if (!visited.Add(local))
                         return null;
@@ -611,7 +631,11 @@ public static class MetadataInitGuardRemover
         }
 
         var collected = region;
-        return (metadataFlag != null ? sawMetadataInit && sawFlagStore : sawClassInit)
+        // A `.data` flag can guard either a metadata initializer or a class initializer; both are
+        // one-time initialisers, and the flag store the region performs is the proof it only runs
+        // once. Without a flag, only the class-init form is recognised.
+        var recognised = sawClassInit || metadataFlag != null && sawMetadataInit;
+        return recognised && (metadataFlag == null || sawFlagStore)
                && collected.All(block => block.Predecessors.All(predecessor => predecessor == guard || collected.Contains(predecessor)));
     }
 

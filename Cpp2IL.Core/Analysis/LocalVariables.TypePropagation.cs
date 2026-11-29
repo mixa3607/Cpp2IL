@@ -355,6 +355,14 @@ public static partial class LocalVariables
             && source is MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { IsValueType: false } referent } } })
             return SetTypeIfUnknown(derefDest, referent);
 
+        // Move local, [storage]: a read that covers the whole value yields that value, whether the
+        // address came from a managed pointer or from a local that already holds a struct.
+        if (destination is LocalVariable { Type: null } wholeDest
+            && source is MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable { Type: { } stored } }
+            && WholeValueRead(method, move, stored)
+            && SetTypeIfUnknown(wholeDest, WholeValueType(stored)))
+            return true;
+
         // Move local, [obj]: offset 0 of a reference-typed value is its klass pointer.
         if (destination is LocalVariable { Type: null } klassDest
             && source is MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable { Type: { } baseType } }
@@ -367,6 +375,26 @@ public static partial class LocalVariables
         bool TypeResult(LocalVariable local, TypeAnalysisContext? type) => canRefine
             ? RefineToMoreSpecificClass(method, local, type)
             : SetTypeIfUnknown(local, type);
+    }
+
+    // The value a whole-struct native access yields: the referent of a managed pointer, or the
+    // struct a value-typed local holds.
+    private static TypeAnalysisContext WholeValueType(TypeAnalysisContext stored) =>
+        stored is ByRefTypeAnalysisContext { ElementType: { } referent } ? referent : stored;
+
+    private static bool WholeValueRead(MethodAnalysisContext method, Instruction move, TypeAnalysisContext stored)
+    {
+        var value = WholeValueType(stored);
+        if (!value.IsValueType)
+            return false;
+
+        if (value.Type.IsIl2CppPrimitive() || value.IsEnumType)
+            return true;
+
+        // A 16-byte SIMD load of a 16-byte struct is the whole value; a 4-byte scalar load of the
+        // same address is only its leading field.
+        var size = GenericInstanceFieldLayout.ValueTypeSize(value, method.AppContext.Binary.PointerSizeBytes);
+        return size > 0 && MetadataResolver.NativeAccessWidth(method, move) == size;
     }
 
     private static bool RecoverColorLiteral(MethodAnalysisContext method, LocalVariable result,

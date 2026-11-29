@@ -7,6 +7,7 @@ using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
 using LibCpp2IL.BinaryStructures;
+using LibCpp2IL.PE;
 
 namespace Cpp2IL.Core.Analysis;
 
@@ -67,9 +68,52 @@ public static partial class MetadataResolver
                     _ => localType
                 };
 
-                if (localType is ByRefTypeAnalysisContext && memory.Addend == 0
-                    && (owner.Type.IsIl2CppPrimitive() || owner.IsEnumType || IsWholeValueAccess(instruction, i, owner, method)))
+                if (memory.Addend == 0 && (owner.Type.IsIl2CppPrimitive() || owner.IsEnumType))
                     continue;
+
+                // Operand zero of a Move is written; every other memory operand, including the
+                // value a method returns, is read.
+                var isStore = i == 0 && instruction.OpCode == OpCode.Move;
+
+                // The value a method returns is the whole value of the storage it is read from, not
+                // that storage's offset-zero field, so name the local that holds it.
+                if (memory.Addend == 0 && instruction.OpCode == OpCode.Return && owner.IsValueType
+                    && owner.FullName == method.ReturnType.FullName)
+                {
+                    instruction.SetOperand(i, local);
+                    changed = true;
+                    continue;
+                }
+
+                // A load wants the whole value: a byref whose referent is the destination's type.
+                if (memory.Addend == 0 && !isStore && IsWholeValueAccess(instruction, i, owner))
+                    continue;
+
+                // A store through a byref leaves the operand alone: the generator turns it into
+                // stobj. A store through a value-typed local is handled below, as the local itself.
+                if (memory.Addend == 0 && isStore && localType is ByRefTypeAnalysisContext
+                    && IsWholeValueAccess(instruction, i, owner))
+                    continue;
+
+                // A load wider than the struct's leading field reads more of the value than that
+                // field: `movsd xmm0, qword ptr [rdx]` on a Vector3 is .x and .y, and a 16-byte
+                // SIMD load of a whole struct is all of it. Naming the field would drop the rest.
+                if (memory.Addend == 0 && !isStore && localType.IsValueType
+                    && ReadsMoreThanLeadingField(method, instruction, owner))
+                    continue;
+
+                // Storing a whole struct into the storage of a local writes the whole value, not its
+                // first field: resolving it to that field would keep only 4 of the 16 bytes the
+                // native store wrote.
+                if (memory.Addend == 0 && isStore && WritesWholeValue(method, instruction, owner))
+                {
+                    if (localType is not ByRefTypeAnalysisContext)
+                    {
+                        instruction.SetOperand(i, local);
+                        changed = true;
+                    }
+                    continue;
+                }
 
                 if (FindFieldChain(owner, isStatic, memory.Addend, includeNested) is not { } chain)
                 {
@@ -385,8 +429,37 @@ public static partial class MetadataResolver
         return true;
     }
 
+    // A store whose native access covers the whole struct writes the local that holds the value,
+    // which is the same storage - never just the struct's first field.
+    private static bool WritesWholeValue(MethodAnalysisContext method, Instruction instruction,
+        TypeAnalysisContext owner)
+    {
+        if (instruction.OpCode != OpCode.Move || instruction.Operands.Count != 2 || !owner.IsValueType)
+            return false;
+
+        var width = NativeAccessWidth(method, instruction);
+        return width > 0 && width == GenericInstanceFieldLayout.ValueTypeSize(owner, method.AppContext.Binary.PointerSizeBytes);
+    }
+
+    // A struct's storage is read as a whole when the native access covers all of it, or at least
+    // more than its leading field - which is what a plain Move from that address cannot say.
+    private static bool ReadsMoreThanLeadingField(MethodAnalysisContext method, Instruction instruction,
+        TypeAnalysisContext owner)
+    {
+        var width = NativeAccessWidth(method, instruction);
+        if (width <= 0)
+            return false;
+
+        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        if (width == GenericInstanceFieldLayout.ValueTypeSize(owner, pointerSize))
+            return true;
+
+        return FindExactField(owner, false, 0) is { } leading
+            && width > GenericInstanceFieldLayout.ValueTypeSize(leading.FieldType, pointerSize);
+    }
+
     private static bool IsWholeValueAccess(Instruction instruction, int operandIndex,
-        TypeAnalysisContext element, MethodAnalysisContext method) =>
+        TypeAnalysisContext element) =>
         instruction.OpCode switch
         {
             OpCode.Move => instruction.Operands[1 - operandIndex] switch
@@ -395,16 +468,17 @@ public static partial class MetadataResolver
                 FieldReference field => field.Field.FieldType.FullName == element.FullName,
                 _ => false
             },
-            OpCode.Return => method.ReturnType.FullName == element.FullName,
             _ => false
         };
 
     internal static IReadOnlyList<FieldAnalysisContext>? FindFieldChain(TypeAnalysisContext owner,
-        bool isStatic, long targetOffset, bool includeNested = true)
+        bool isStatic, long targetOffset, bool includeNested = true, int depth = 0)
     {
         if (FindExactField(owner, isStatic, targetOffset) is { } exact)
             return [exact];
-        if (!includeNested || (owner.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.ExplicitLayout)
+        // A field chain is a handful of nested value types deep; anything longer is a cycle in a
+        // generic instantiation's layout, and following it would recurse until the stack dies.
+        if (!includeNested || depth >= 8 || (owner.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.ExplicitLayout)
             return null;
 
         var pointerSize = owner.AppContext.Binary.PointerSizeBytes;
@@ -433,7 +507,7 @@ public static partial class MetadataResolver
         if (match == null || (match.FieldType.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.ExplicitLayout)
             return null;
 
-        return FindFieldChain(match.FieldType, false, innerOffset) is { } children
+        return FindFieldChain(match.FieldType, false, innerOffset, depth: depth + 1) is { } children
             ? [match, ..children]
             : null;
     }
@@ -601,6 +675,10 @@ public static partial class MetadataResolver
     }
 
     private static (long Size, long Alignment) FieldSizeAndAlignment(TypeAnalysisContext fieldType, int pointerSize)
+        => FieldSizeAndAlignment(fieldType, pointerSize, []);
+
+    private static (long Size, long Alignment) FieldSizeAndAlignment(TypeAnalysisContext fieldType, int pointerSize,
+        HashSet<TypeAnalysisContext> visiting)
     {
         if (fieldType is GenericParameterTypeAnalysisContext or PointerTypeAnalysisContext
                 or SzArrayTypeAnalysisContext or ByRefTypeAnalysisContext
@@ -609,7 +687,7 @@ public static partial class MetadataResolver
 
         if (fieldType.IsEnumType
             && fieldType.Fields.FirstOrDefault(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0) is { } underlying)
-            return FieldSizeAndAlignment(underlying.FieldType, pointerSize);
+            return FieldSizeAndAlignment(underlying.FieldType, pointerSize, visiting);
 
         switch (fieldType.FullName)
         {
@@ -629,12 +707,161 @@ public static partial class MetadataResolver
         if (size <= 0)
             return (0, 0);
 
-        // A struct aligns to its most-aligned field, which the padded size divides.
-        var alignment = 1L;
-        while (alignment < 8 && size % (alignment * 2) == 0)
-            alignment *= 2;
-        return (size, alignment);
+        return (size, StructAlignment(fieldType, pointerSize, visiting));
     }
+
+    // A struct aligns to its most-aligned instance field - Vector3 to 4, not to its 12-byte size
+    // rounded down - and an explicit packing size caps that. Laying fields out by their padded size
+    // instead shifts everything after a Vector2, Color or Quaternion by four or eight bytes.
+    private static long StructAlignment(TypeAnalysisContext type, int pointerSize, HashSet<TypeAnalysisContext> visiting)
+    {
+        var definition = (type as GenericInstanceTypeAnalysisContext)?.GenericType ?? type;
+        var arguments = (type as GenericInstanceTypeAnalysisContext)?.GenericArguments ?? [];
+        if (!visiting.Add(definition))
+            return 1;
+
+        try
+        {
+            var alignment = 1L;
+            foreach (var field in definition.Fields)
+            {
+                if (field.IsStatic || (field.Attributes & FieldAttributes.Literal) != 0)
+                    continue;
+
+                var fieldType = arguments.Count == 0
+                    ? field.FieldType
+                    : GenericInstantiation.Instantiate(field.FieldType, arguments, []);
+                alignment = Math.Max(alignment, FieldSizeAndAlignment(fieldType, pointerSize, visiting).Alignment);
+            }
+
+            return definition.Definition is { PackingSizeIsDefault: false, PackingSize: > 0 } packed
+                ? Math.Min(alignment, packed.PackingSize)
+                : alignment;
+        }
+        finally
+        {
+            visiting.Remove(definition);
+        }
+    }
+
+    private const string NativeAccessWidthsKey = "MetadataResolver.NativeAccessWidths";
+
+    /// <summary>
+    /// The width in bytes of the memory access the native instruction behind an ISIL instruction
+    /// performs, or 0 when it cannot be established. The lifter records a 4-, 8- and 16-byte load
+    /// from one address as the same plain <see cref="OpCode.Move"/>, so only the native instruction
+    /// says how much of a struct was actually read or written.
+    /// </summary>
+    internal static int NativeAccessWidth(MethodAnalysisContext method, Instruction instruction)
+    {
+        if (method.GetExtraData<Dictionary<int, int>>(NativeAccessWidthsKey) is not { } widths)
+        {
+            widths = BuildNativeAccessWidths(method);
+            method.PutExtraData(NativeAccessWidthsKey, widths);
+        }
+
+        return widths.TryGetValue(instruction.Index, out var width) ? width : 0;
+    }
+
+    private readonly record struct MemoryAccess(string? Base, string? Index, int Scale, long Addend);
+
+    private static Dictionary<int, int> BuildNativeAccessWidths(MethodAnalysisContext method)
+    {
+        var widths = new Dictionary<int, int>();
+        if (method.AppContext.Binary is not PE { is32Bit: false } || method.UnderlyingPointer == 0
+            || method.RawBytes.Length == 0)
+            return widths;
+
+        // The stack analyzer rewrites the lifted frame slots into named locals before any analysis
+        // pass runs, so the native displacements only survive in a fresh lift of the same body.
+        var isil = method.AppContext.InstructionSet.GetIsilFromMethod(method);
+
+        var native = new List<(MemoryAccess Access, int Width)>();
+        foreach (var instruction in X86Utils.Iterate(method))
+        {
+            if (instruction.Mnemonic == Iced.Intel.Mnemonic.Lea || instruction.IsIPRelativeMemoryOperand)
+                continue;
+
+            if (DescribeNativeAccess(instruction) is not { } access)
+                continue;
+
+            var width = Iced.Intel.MemorySizeExtensions.GetSize(instruction.MemorySize);
+            if (width > 0)
+                native.Add((access, width));
+        }
+
+        // Both lists are in instruction order, so the access an ISIL instruction was lifted from is
+        // at or after the one the previous access came from. A miss leaves the cursor alone: the
+        // lifter synthesises accesses (switch captures, packed slices) the native code lacks.
+        var next = 0;
+        foreach (var instruction in isil)
+        {
+            if (DescribeIsilAccess(instruction) is not { } access)
+                continue;
+
+            for (var candidate = next; candidate < native.Count && candidate < next + 8; candidate++)
+            {
+                if (native[candidate].Access != access)
+                    continue;
+
+                widths[instruction.Index] = native[candidate].Width;
+                next = candidate + 1;
+                break;
+            }
+        }
+
+        return widths;
+    }
+
+    private static MemoryAccess? DescribeNativeAccess(Iced.Intel.Instruction instruction)
+    {
+        if (instruction.MemoryBase == Iced.Intel.Register.None
+            && instruction.MemoryIndex == Iced.Intel.Register.None)
+            return null;
+
+        var baseName = instruction.MemoryBase == Iced.Intel.Register.None
+            ? null
+            : X86Utils.GetRegisterName(instruction.MemoryBase);
+        var indexName = instruction.MemoryIndex == Iced.Intel.Register.None
+            ? null
+            : X86Utils.GetRegisterName(instruction.MemoryIndex);
+
+        // Mirrors the lifter's operand conversion, which keeps an absolute address intact but reads
+        // a base+displacement access as a signed 32-bit displacement.
+        var addend = baseName == null && indexName == null
+            ? unchecked((long)instruction.MemoryDisplacement64)
+            : unchecked((int)instruction.MemoryDisplacement32);
+        return new MemoryAccess(baseName, indexName, indexName == null ? 0 : instruction.MemoryIndexScale, addend);
+    }
+
+    private static MemoryAccess? DescribeIsilAccess(Instruction instruction)
+    {
+        foreach (var operand in instruction.Operands)
+        {
+            switch (operand)
+            {
+                case StackOffset slot:
+                    return new MemoryAccess("rsp", null, 0, slot.Offset);
+                case MemoryOperand { Base: { } baseOperand } memory:
+                    var baseName = RegisterNameOf(baseOperand);
+                    var indexName = memory.Index == null ? null : RegisterNameOf(memory.Index);
+                    if (baseName == null || memory.Index != null && indexName == null)
+                        return null;
+                    return new MemoryAccess(baseName, indexName, memory.Scale, memory.Addend);
+                case MemoryOperand:
+                    return null;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? RegisterNameOf(IOperand operand) => operand switch
+    {
+        Cpp2IL.Core.ISIL.Register register => register.Name,
+        LocalVariable local => local.Register.Name,
+        _ => null
+    };
 
     private static IEnumerable<FieldAnalysisContext> DeclaredFields(TypeAnalysisContext owner, bool isStatic)
         => ((owner as GenericInstanceTypeAnalysisContext)?.GenericType ?? owner).Fields

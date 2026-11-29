@@ -16,10 +16,10 @@ public static partial class StackStructRecovery
     // independently named chunks that have no visible reads.
     internal static void CaptureStackCopies(MethodAnalysisContext method)
     {
-        Dictionary<Instruction, (bool ModeAt32, bool ModeAt40)>? copies = null;
+        Dictionary<Instruction, (bool ModeAt24, bool ModeAt32, bool ModeAt40)>? copies = null;
         foreach (var block in method.ControlFlowGraph!.Blocks)
         {
-            for (var i = 0; i + 4 < block.Instructions.Count; i++)
+            for (var i = 0; i + 3 < block.Instructions.Count; i++)
             {
                 if (block.Instructions[i] is not { OpCode: OpCode.Move, Operands: [LocalVariable first, LocalVariable source] }
                     || !first.Register.Name.StartsWith("xmm", System.StringComparison.Ordinal)
@@ -28,16 +28,27 @@ public static partial class StackStructRecovery
                     || firstValue != first || StackOffsetOf(destination) is not { } destinationOffset
                     || block.Instructions[i + 2] is not { OpCode: OpCode.Move, Operands: [LocalVariable middle, LocalVariable second] }
                     || StackOffsetOf(middle) != destinationOffset + 16
-                    || !second.Register.Name.StartsWith("xmm", System.StringComparison.Ordinal)
-                    || block.Instructions[i + 3] is not { OpCode: OpCode.Move, Operands: [LocalVariable last, LocalVariable tail] }
-                    || StackOffsetOf(tail) != sourceOffset + 32
-                    || !last.Register.Name.StartsWith("xmm", System.StringComparison.Ordinal)
-                    || block.Instructions[i + 4] is not { OpCode: OpCode.Move, Operands: [LocalVariable end, var lastValue] }
-                    || lastValue != last || StackOffsetOf(end) != destinationOffset + 32)
+                    || !second.Register.Name.StartsWith("xmm", System.StringComparison.Ordinal))
                     continue;
 
-                (copies ??= []).Add(block.Instructions[i + 1],
-                    (HasEnumeratorMode(block, i, sourceOffset + 32), HasEnumeratorMode(block, i, sourceOffset + 40)));
+                // A Dictionary<K,V>.Enumerator whose KeyValuePair is 8 bytes is 32 bytes: its two
+                // SIMD lanes plus the mode dword at +24. A 24-byte List<T>.Enumerator is only one.
+                if (i + 4 < block.Instructions.Count
+                    && block.Instructions[i + 3] is { OpCode: OpCode.Move, Operands: [LocalVariable last, LocalVariable tail] }
+                    && StackOffsetOf(tail) == sourceOffset + 32
+                    && last.Register.Name.StartsWith("xmm", System.StringComparison.Ordinal)
+                    && block.Instructions[i + 4] is { OpCode: OpCode.Move, Operands: [LocalVariable end, var lastValue] }
+                    && lastValue == last && StackOffsetOf(end) == destinationOffset + 32)
+                {
+                    (copies ??= []).Add(block.Instructions[i + 1],
+                        (false, HasEnumeratorMode(block, i, sourceOffset + 32), HasEnumeratorMode(block, i, sourceOffset + 40)));
+                    continue;
+                }
+
+                if (block.Instructions[i + 3] is { OpCode: OpCode.Move, Operands: [LocalVariable tailDestination, var middleValue] }
+                    && middleValue == second && StackOffsetOf(tailDestination) == destinationOffset + 16)
+                    (copies ??= []).Add(block.Instructions[i + 1],
+                        (HasEnumeratorMode(block, i, sourceOffset + 24), false, false));
             }
         }
 
@@ -346,8 +357,8 @@ public static partial class StackStructRecovery
     internal static bool RecoverInlinedEnumeratorCopies(MethodAnalysisContext method)
     {
         var cfg = method.ControlFlowGraph!;
-        var copies = method.GetExtraData<Dictionary<Instruction, (bool ModeAt32, bool ModeAt40)>>(StackCopiesKey);
-        var receivers = MoveNextReceivers(cfg);
+        var copies = method.GetExtraData<Dictionary<Instruction, (bool ModeAt24, bool ModeAt32, bool ModeAt40)>>(StackCopiesKey);
+        var receivers = MoveNextReceivers(cfg, out var moveNextCalls);
         if (receivers.Count == 0)
         {
             copies?.Clear();
@@ -380,15 +391,38 @@ public static partial class StackStructRecovery
                 if (sourceType is not GenericInstanceTypeAnalysisContext
                     {
                         GenericType.FullName: "System.Collections.Generic.List`1" or "System.Collections.Generic.Dictionary`2"
-                    } collection || collection.FullName != enumerator.DeclaringType?.FullName
-                    || collection.GenericType.FullName == "System.Collections.Generic.Dictionary`2"
-                        && !IsKeyValuePairEnumerator(enumerator, copies?.GetValueOrDefault(copy) ?? default, block, i, slot)
+                    } collection
                     || collection.GenericType.Methods.FirstOrDefault(candidate =>
                         candidate is { Name: "GetEnumerator", IsStatic: false, Parameters.Count: 0 }) is not { } definition)
                     continue;
 
                 var getEnumerator = new ConcreteGenericMethodAnalysisContext(definition, collection.GenericArguments, []);
-                if (getEnumerator.ReturnType.FullName != enumerator.FullName)
+
+                // A collection whose element types are only known through a shared generic body is
+                // staged into an enumerator of that shared instantiation, but the loop iterates the
+                // caller's concrete one. Name it, so its fields keep the collection's own types.
+                if (!ReferenceEquals(getEnumerator.ReturnType, enumerator)
+                    && getEnumerator.ReturnType is GenericInstanceTypeAnalysisContext concrete
+                    && concrete.GenericType.Name == "Enumerator")
+                {
+                    slot.Type = concrete;
+                    if (concrete.GenericType.Methods.FirstOrDefault(candidate =>
+                            candidate is { Name: "MoveNext", IsStatic: false, Parameters.Count: 0 }) is { } moveNext
+                        && moveNextCalls.TryGetValue(slot, out var calls))
+                        foreach (var call in calls)
+                            call.SetOperand(0, new ConcreteGenericMethodAnalysisContext(moveNext, concrete.GenericArguments, []));
+                    changed = true;
+                }
+                else if (collection.FullName != enumerator.DeclaringType?.FullName)
+                {
+                    continue;
+                }
+
+                if (collection.GenericType.FullName == "System.Collections.Generic.Dictionary`2"
+                    && !IsKeyValuePairEnumerator((GenericInstanceTypeAnalysisContext)slot.Type!, copies?.GetValueOrDefault(copy) ?? default, block, i, slot))
+                    continue;
+
+                if (getEnumerator.ReturnType.FullName != slot.Type!.FullName)
                     continue;
 
                 copy.OpCode = OpCode.Call;
@@ -423,7 +457,8 @@ public static partial class StackStructRecovery
             GenericType.FullName: "System.Collections.Generic.List`1" or "System.Collections.Generic.Dictionary`2"
         };
 
-    private static HashSet<LocalVariable> MoveNextReceivers(ISILControlFlowGraph cfg)
+    private static HashSet<LocalVariable> MoveNextReceivers(ISILControlFlowGraph cfg,
+        out Dictionary<LocalVariable, List<Instruction>> moveNextCalls)
     {
         // The address is formed in its own instruction on Win64 and passed on as a register.
         var addresses = new Dictionary<LocalVariable, LocalVariable>();
@@ -440,21 +475,45 @@ public static partial class StackStructRecovery
             addresses.Remove(carrier);
 
         var receivers = new HashSet<LocalVariable>();
+        moveNextCalls = new Dictionary<LocalVariable, List<Instruction>>();
         foreach (var instruction in cfg.Instructions)
         {
             if (instruction is not { OpCode: OpCode.Call, Operands: [MethodAnalysisContext { Name: "MoveNext" }, _, var receiver, ..] })
                 continue;
-            switch (receiver)
+            var slot = receiver switch
             {
-                case AddressOf { Target: LocalVariable addressed }:
-                    receivers.Add(addressed);
-                    break;
-                case LocalVariable carrier when addresses.TryGetValue(carrier, out var slot):
-                    receivers.Add(slot);
-                    break;
-            }
+                AddressOf { Target: LocalVariable addressed } => addressed,
+                LocalVariable carrier when addresses.TryGetValue(carrier, out var addressed) => addressed,
+                _ => null
+            };
+            if (slot == null)
+                continue;
+
+            receivers.Add(slot);
+            (moveNextCalls.TryGetValue(slot, out var calls) ? calls : moveNextCalls[slot] = []).Add(instruction);
         }
         return receivers;
+    }
+
+    // A shared-generic enumerator body iterates Dictionary<object, object>.Enumerator while the
+    // receiver slot carries the caller's own instantiation. The loop's MoveNext has to name that
+    // instantiation too, so `_current` keeps the collection's element types.
+    internal static bool SpecializeMoveNextTargets(MethodAnalysisContext method)
+    {
+        var changed = false;
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction is not { OpCode: OpCode.Call, Operands: [MethodAnalysisContext { Name: "MoveNext" } target, _, var receiver, ..] }
+                || receiver is not AddressOf { Target: LocalVariable { Type: GenericInstanceTypeAnalysisContext { GenericType.Name: "Enumerator" } concrete } }
+                || target.DeclaringType?.FullName == concrete.FullName
+                || concrete.GenericType.Methods.FirstOrDefault(candidate =>
+                    candidate is { Name: "MoveNext", IsStatic: false, Parameters.Count: 0 }) is not { } definition)
+                continue;
+
+            instruction.SetOperand(0, new ConcreteGenericMethodAnalysisContext(definition, concrete.GenericArguments, []));
+            changed = true;
+        }
+        return changed;
     }
 
     // A staged List<T> or Dictionary<K,V> copy keeps an Int32 _index and _version next to the
@@ -481,7 +540,7 @@ public static partial class StackStructRecovery
         || type.GenericType is { Name: "Enumerator", DeclaringType.FullName: "System.Collections.Generic.List`1" or "System.Collections.Generic.Dictionary`2" };
 
     private static bool IsKeyValuePairEnumerator(GenericInstanceTypeAnalysisContext enumerator,
-        (bool ModeAt32, bool ModeAt40) copy, Block block, int copyIndex, LocalVariable slot)
+        (bool ModeAt24, bool ModeAt32, bool ModeAt40) copy, Block block, int copyIndex, LocalVariable slot)
     {
         // Dictionary's IDictionaryEnumerator variant sets this field to 1 and
         // cannot be replaced with the public GetEnumerator (KeyValuePair mode).
@@ -491,6 +550,8 @@ public static partial class StackStructRecovery
             return false;
         return mode.Offset switch
         {
+            // An 8-byte KeyValuePair makes the enumerator 32 bytes with the mode at +24.
+            24 => copy.ModeAt24 || HasImmediateWrite(block, copyIndex, slotOffset + 24),
             32 => copy.ModeAt32 || HasImmediateWrite(block, copyIndex, slotOffset + 32),
             40 => copy.ModeAt40 || HasImmediateWrite(block, copyIndex, slotOffset + 40),
             _ => false

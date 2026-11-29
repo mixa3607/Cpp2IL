@@ -231,7 +231,9 @@ public static class InvokerRecovery
 
         // The struct the callee wrote replaces the address the native return echoed. Only fold the
         // reads if the echoed pointer is used for nothing else.
-        var reads = new List<(Instruction Instruction, int Index, int Addend)>();
+        var returnSize = GenericInstanceFieldLayout.ValueTypeSize(resolved.ReturnType,
+            method.AppContext.Binary.PointerSizeBytes);
+        var reads = new List<(Instruction Instruction, int Index, int Addend, bool Whole)>();
         foreach (var instruction in cfg.Instructions)
         {
             for (var index = 0; index < instruction.Operands.Count; index++)
@@ -242,9 +244,14 @@ public static class InvokerRecovery
                 switch (instruction.Operands[index])
                 {
                     case ISIL.MemoryOperand { Base: LocalVariable baseLocal, Index: null } memory when baseLocal == echoed:
-                        if (MetadataResolver.FindFieldChain(resolved.ReturnType, false, memory.Addend) is not { } chain)
+                        // A read that covers the whole returned struct is the struct, not its
+                        // leading field: the 16-byte SIMD load of a KeyValuePair is what the
+                        // packed-slice extraction slices, and naming .key would destroy its type.
+                        var whole = memory.Addend == 0 && returnSize > 0
+                            && MetadataResolver.NativeAccessWidth(method, instruction) == returnSize;
+                        if (!whole && MetadataResolver.FindFieldChain(resolved.ReturnType, false, memory.Addend) is not { })
                             return false;
-                        reads.Add((instruction, index, (int)memory.Addend));
+                        reads.Add((instruction, index, (int)memory.Addend, whole));
                         break;
                     case LocalVariable used when used == echoed:
                         return false;
@@ -262,9 +269,10 @@ public static class InvokerRecovery
         method.Locals.Add(buffer);
 
         call.Destination = buffer;
-        foreach (var (instruction, index, addend) in reads)
-            instruction.SetOperand(index, new FieldReference(
-                MetadataResolver.FindFieldChain(resolved.ReturnType, false, addend)!, buffer, addend));
+        foreach (var (instruction, index, addend, whole) in reads)
+            instruction.SetOperand(index, whole
+                ? buffer
+                : new FieldReference(MetadataResolver.FindFieldChain(resolved.ReturnType, false, addend)!, buffer, addend));
 
         return RewriteWrapper(call, resolved, cc, prefixSlots: 2, isVirtual: true);
     }
@@ -332,7 +340,9 @@ public static class InvokerRecovery
             || call.Operands[argBase] is not LocalVariable slot
             || cfg.FindBlockByInstruction(call) is not { Predecessors.Count: >= 2 } merge
             // Hoisting the call requires that nothing in the merge block defines what it reads.
-            || merge.Instructions.TakeWhile(i => i.OpCode is not (OpCode.Phi or OpCode.Nop))
+            // The merge block opens with the phi nodes and any nops left by earlier lowering, so
+            // skip those instead of requiring the call to be the very first instruction.
+            || merge.Instructions.SkipWhile(i => i.OpCode is OpCode.Phi or OpCode.Nop)
                 .FirstOrDefault() != call)
             return false;
 

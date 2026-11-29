@@ -6,6 +6,7 @@ using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
+using LibCpp2IL.BinaryStructures;
 using LibCpp2IL.PE;
 
 namespace Cpp2IL.Core.Analysis;
@@ -60,6 +61,9 @@ public static partial class StackStructRecovery
         RecoverHiddenReturnBuffers(method);
         RecoverInlinedEnumeratorCopies(method);
         TypeEnumeratorLanes(method);
+        // Later resolution may re-name a shared-generic MoveNext; the receiver slot keeps the
+        // caller's concrete instantiation, so make the call agree with it one last time.
+        SpecializeMoveNextTargets(method);
         var definitions = new Dictionary<LocalVariable, (Block Block, int Index, Instruction Instruction)?>();
         foreach (var block in cfg.Blocks)
         {
@@ -164,6 +168,13 @@ public static partial class StackStructRecovery
         _ => []
     };
 
+    private static TypeAnalysisContext? OperandType(IOperand operand) => operand switch
+    {
+        LocalVariable { Type: { } type } => type,
+        FieldReference field => field.Field.FieldType,
+        _ => null
+    };
+
     // A callee that is handed the address of a struct writes every byte of it: an `out` or
     // `ref` parameter, or a collection enumerator's MoveNext receiver. SSA only knows the
     // register and stack writers it can name, so the pre-call initialisation of the slot is
@@ -249,6 +260,29 @@ public static partial class StackStructRecovery
                     && GenericInstanceFieldLayout.ValueTypeSize(returned.Type, pointerSize) is { } returnSize
                     && returnSize > 0)
                     producers.Add(new SlotProducer(returned, startOffset, returnSize, block, instruction, false));
+
+            // The compiler stages a value type into another frame slot and reads its lanes through
+            // the copy: Win64 spills an 8-byte Vector2 argument into the shadow space, and a larger
+            // struct is copied with a 16-byte SIMD move that still leaves its tail lanes here.
+            foreach (var instruction in block.Instructions)
+            {
+                if (instruction is not { OpCode: OpCode.Move, Destination: LocalVariable copy } move
+                    || StackOffsetOf(copy) is not { } copyOffset)
+                    continue;
+
+                var staged = copy.Type ?? OperandType(move.Operands[1]);
+                if (staged == null || !staged.IsValueType || staged.IsEnumType || staged.Type.IsIl2CppPrimitive())
+                    continue;
+
+                var structSize = GenericInstanceFieldLayout.ValueTypeSize(staged, pointerSize);
+                if (structSize < 8)
+                    continue;
+
+                copy.Type ??= staged;
+                var width = MetadataResolver.NativeAccessWidth(method, instruction);
+                var covered = width > 0 && width < structSize ? (long)width : structSize;
+                producers.Add(new SlotProducer(copy, copyOffset, covered, block, instruction, false));
+            }
         }
 
         return producers;
@@ -413,6 +447,18 @@ public static partial class StackStructRecovery
                             continue;
 
                         var relativeOffset = readOffset - offset;
+
+                        // A read that covers the whole slot names the struct itself, not its leading
+                        // field: a 16-byte SIMD load of a Quaternion or Color slot is the whole
+                        // value, and resolving it to .x would drop the other three lanes.
+                        if (relativeOffset == 0 && raw != slot
+                            && MetadataResolver.NativeAccessWidth(method, instruction) == size)
+                        {
+                            instruction.SetOperand(j, slot);
+                            changed = true;
+                            continue;
+                        }
+
                         // The head lane of a slot reused for a struct of another type is no
                         // longer described by the type the old occupant gave the reader.
                         var headOfFreshStruct = fresh && readOffset == offset;
