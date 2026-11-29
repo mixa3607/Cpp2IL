@@ -15,4 +15,7 @@ launchsettings.json
 
 artifacts/
 
+cpp2il_out/
+cpp2il_measure_out/
+
 .DS_Store
