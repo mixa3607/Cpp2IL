@@ -869,6 +869,17 @@ public static class LocalVariables
                 case Immediate { Value: >= int.MinValue and <= int.MaxValue }:
                     integerConstants = true;
                     break;
+                case FloatLiteral or DoubleLiteral:
+                    var literalType = phi.Operands[i] is FloatLiteral
+                        ? method.AppContext.SystemTypes.SystemSingleType
+                        : method.AppContext.SystemTypes.SystemDoubleType;
+
+                    if (agreedType == null)
+                        agreedType = literalType;
+                    else if (agreedType.FullName != literalType.FullName)
+                        return false; // a join of Single and Double has no common type
+
+                    break;
                 case LocalVariable { Type: { } inputType }:
                     if (agreedType == null)
                         agreedType = inputType;

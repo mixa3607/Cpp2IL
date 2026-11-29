@@ -36,8 +36,6 @@ public static partial class IlGenerator
             instructions.Add(constantConversion);
         else if (IntegerWidthConversion(loadedType, expectedType) is { } conversion)
             instructions.Add(conversion);
-        else if (IntegerToFloatConversion(loadedType, expectedType) is { } floatConversion)
-            instructions.Add(floatConversion);
     }
 
     private static TypeAnalysisContext? LoadOperandValue(IOperand operand, MethodDefinition method,
@@ -58,6 +56,15 @@ public static partial class IlGenerator
 
         switch (operand)
         {
+            // Zero's bit pattern is the same as an integer and as a floating point value, so a zero
+            // constant reaching a float consumer is emitted in the consumer's own form.
+            case Immediate { Value: 0 } when expectedType?.FullName == "System.Single":
+                instructions.Add(CilOpCodes.Ldc_R4, 0f);
+                return null;
+            case Immediate { Value: 0 } when expectedType?.FullName == "System.Double":
+                instructions.Add(CilOpCodes.Ldc_R8, 0d);
+                return null;
+
             case Immediate immediate when expectedType?.FullName is "System.Int64" or "System.UInt64":
                 instructions.Add(CilOpCodes.Ldc_I8, immediate.Value);
                 return null;
@@ -253,11 +260,12 @@ public static partial class IlGenerator
         return null;
     }
 
-    // A constant stored straight into a reference-typed slot is a boxed value; the operand carries no
-    // type of its own for the generic conversion above to key on.
+    // A constant stored straight into a slot that can hold a boxed value; the operand carries no type of
+    // its own for the generic conversion above to key on.
     private static CilInstruction? ConstantBoxConversion(IOperand operand, MethodDefinition method, TypeAnalysisContext? expectedType)
     {
-        if (!IsReferenceLike(expectedType))
+        // A constant is never an enum, so System.Enum cannot hold it.
+        if (!CanHoldBoxedValue(expectedType, valueIsEnum: false))
             return null;
 
         var factory = method.DeclaringModule!.CorLibTypeFactory;
@@ -273,24 +281,23 @@ public static partial class IlGenerator
         };
     }
 
-    // A float-typed consumer of an integer value needs the numeric conversion: the lifter produces the
-    // constant or the register as an integer, and the CIL cannot read it as a float without one.
-    private static CilOpCode? IntegerToFloatConversion(TypeAnalysisContext? loadedType, TypeAnalysisContext? expectedType)
-    {
-        if (IntegerShape(loadedType, allowNative: true) is null)
-            return null;
+    // `box` produces a reference the destination has to be able to hold: System.Object and
+    // System.ValueType always can, System.Enum only holds a boxed enum, and an interface holds the boxed
+    // value because the value implements it. An unrelated class such as UnityEngine.Transform cannot.
+    private static bool CanHoldBoxedValue(TypeAnalysisContext? type, bool valueIsEnum) =>
+        type != null
+        && (type.FullName is "System.Object" or "System.ValueType"
+            || type.FullName == "System.Enum" && valueIsEnum
+            || type.IsInterface);
 
-        return expectedType?.FullName switch
-        {
-            "System.Single" => CilOpCodes.Conv_R4,
-            "System.Double" => CilOpCodes.Conv_R8,
-            _ => null,
-        };
-    }
+    // `unbox.any` reads a value back out of a genuine box carrier.
+    private static bool IsBoxCarrier(TypeAnalysisContext? type) =>
+        type != null && (type.FullName is "System.Object" or "System.ValueType" or "System.Enum" || type.IsInterface);
 
-    // The IL stack does not convert between a value and a reference by itself, so a value flowing into
-    // an object slot is boxed and an object consumed as a value is unboxed. Both sides are recovered
-    // types: the disagreement is what the original `box`/`unbox.any` left behind.
+    // The IL stack does not convert between a value and a reference by itself, so a value flowing into a
+    // box-holding slot is boxed and a boxed value consumed as a value is unboxed. Both sides are recovered
+    // types: the disagreement is what the original `box`/`unbox.any` left behind. A disagreement that is
+    // not a box at all stays a visible mismatch instead of becoming a conversion the runtime rejects.
     private static CilInstruction? ValueReferenceConversion(TypeAnalysisContext? loadedType, TypeAnalysisContext? expectedType)
     {
         if (loadedType == null || expectedType == null || ReferenceEquals(loadedType, expectedType))
@@ -308,11 +315,18 @@ public static partial class IlGenerator
         if (loadedType is GenericParameterTypeAnalysisContext || expectedType is GenericParameterTypeAnalysisContext)
             return null;
 
-        var signature = (loadedIsValue ? loadedType : expectedType).ToTypeSignature().ToTypeDefOrRef();
+        if (loadedIsValue)
+        {
+            if (!CanHoldBoxedValue(expectedType, loadedType.IsEnumType))
+                return null;
 
-        return loadedIsValue
-            ? new CilInstruction(CilOpCodes.Box, signature)
-            : new CilInstruction(CilOpCodes.Unbox_Any, signature);
+            return new CilInstruction(CilOpCodes.Box, loadedType.ToTypeSignature().ToTypeDefOrRef());
+        }
+
+        if (!IsBoxCarrier(loadedType))
+            return null;
+
+        return new CilInstruction(CilOpCodes.Unbox_Any, expectedType.ToTypeSignature().ToTypeDefOrRef());
     }
 
     // The width and signedness a value of this type has once it is a plain integer on the stack, or null

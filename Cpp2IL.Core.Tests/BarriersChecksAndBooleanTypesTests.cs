@@ -94,6 +94,26 @@ public class BarriersChecksAndBooleanTypesTests
             ControlFlowGraph = new ISILControlFlowGraph([]),
         };
 
+    // A float-literal join is a float, not an integer: the zero arm shares its bits with 0.0f, so typing
+    // the join from the integer fallback would report it to the generator as a System.Int32.
+    [Test]
+    public void JoinOfAFloatLiteralAndZeroKeepsTheFloatType()
+    {
+        var single = _app.SystemTypes.SystemSingleType;
+        var literal = Local("rcx", single);
+        var phi = new Instruction(1, OpCode.Phi, Local("rax"), literal, new Immediate(0));
+        var method = Caller();
+
+        var block = new Block { Instructions = [phi, new Instruction(2, OpCode.Return)] };
+        block.CalculateBlockType();
+        method.ControlFlowGraph!.Blocks.Add(block);
+        Connect(method.ControlFlowGraph.EntryBlock, block);
+
+        LocalVariables.PropagateTypesSweep(method);
+
+        Assert.That(((LocalVariable)phi.Destination!).Type, Is.SameAs(single));
+    }
+
     private static LocalVariable Local(string register, TypeAnalysisContext? type = null) => new(register, new Register(null, register), type);
 
     private static void Connect(Block from, Block to)
