@@ -194,7 +194,16 @@ public partial class X86InstructionSet
             if (target == null)
                 return false;
 
-            Add(instruction.IP, ISIL.OpCode.NumericConvert, ConvertOperand(instruction, 0), target, ConvertOperand(instruction, 1));
+            // A scalar conversion reads a scalar of its source width: a rodata constant is
+            // therefore a literal, not a memory load of an unresolved address.
+            var source = instruction.Mnemonic switch
+            {
+                Mnemonic.Cvtss2sd or Mnemonic.Cvttss2si => ConvertScalarFloatOperand(instruction, 1, true, context),
+                Mnemonic.Cvtsd2ss or Mnemonic.Cvttsd2si => ConvertScalarFloatOperand(instruction, 1, false, context),
+                _ => ConvertOperand(instruction, 1),
+            };
+
+            Add(instruction.IP, ISIL.OpCode.NumericConvert, ConvertOperand(instruction, 0), target, source);
             return true;
         }
     }

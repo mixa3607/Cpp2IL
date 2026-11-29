@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
 using Iced.Intel;
@@ -9,6 +11,10 @@ public partial class X86InstructionSet
 {
     private sealed partial class InstructionLifter
     {
+        // Packed masks an XMM register provably holds at each native instruction, by rodata
+        // address. Computed on demand; see PackedMaskFacts.
+        private Dictionary<ulong, (Register Register, long Address)[]>? _packedMaskFacts;
+
         private bool TryLiftSimd(Instruction instruction)
         {
             switch (instruction.Mnemonic)
@@ -176,28 +182,44 @@ public partial class X86InstructionSet
                         break;
                     }
 
-                case Mnemonic.Maxss: // dest < src ? src : dest
-                case Mnemonic.Minss: // dest > src ? src : dest
+                case Mnemonic.Maxss: // src1 < src2 ? src2 : src1
+                case Mnemonic.Minss: // src1 > src2 ? src2 : src1
+                case Mnemonic.Maxsd:
+                case Mnemonic.Minsd:
+                case Mnemonic.Vmaxss:
+                case Mnemonic.Vminss:
+                case Mnemonic.Vmaxsd:
+                case Mnemonic.Vminsd:
                     {
+                        var isSingle = instruction.Mnemonic
+                            is Mnemonic.Maxss or Mnemonic.Minss or Mnemonic.Vmaxss or Mnemonic.Vminss;
+                        var isMax = instruction.Mnemonic
+                            is Mnemonic.Maxss or Mnemonic.Maxsd or Mnemonic.Vmaxss or Mnemonic.Vmaxsd;
+
+                        if (instruction.OpCount is < 2 or > 3)
+                            return false;
+
                         var dest = ConvertOperand(instruction, 0);
-                        var src = ConvertOperand(instruction, 1);
-                        AddCompareInstruction(instruction.IP, dest, src); // compare dest & src
-                        if (instruction.Mnemonic == Mnemonic.Maxss)
+                        // An operand is a scalar of the instruction's width, so a rodata constant is
+                        // a literal rather than an unresolved memory load. The two-operand form
+                        // reads its first input from the destination; the VEX form names both.
+                        var src1 = instruction.OpCount == 3 ? ConvertScalarFloatOperand(instruction, 1, isSingle, context) : dest;
+                        var src2 = ConvertScalarFloatOperand(instruction, instruction.OpCount - 1, isSingle, context);
+                        if (instruction.OpCount == 3)
+                            Add(instruction.IP, ISIL.OpCode.Move, dest, src1);
+
+                        AddCompareInstruction(instruction.IP, src1, src2); // compare src1 & src2
+                        var temp = new ISIL.Register(null, "TEMP");
+                        Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, new ISIL.Register(null, "SF"), new ISIL.Register(null, "OF")); // TEMP = SF == OF
+                        if (!isMax)
                         {
-                            var temp = new ISIL.Register(null, "TEMP");
-                            Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, new ISIL.Register(null, "SF"), new ISIL.Register(null, "OF")); // TEMP = SF == OF
-                            Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), temp); // enter if dest < src
-                        }
-                        else
-                        {
-                            var temp = new ISIL.Register(null, "TEMP");
-                            Add(instruction.IP, ISIL.OpCode.CheckEqual, temp, new ISIL.Register(null, "SF"), new ISIL.Register(null, "OF")); // TEMP = SF == OF
                             Add(instruction.IP, ISIL.OpCode.Not, temp, temp); // TEMP = !TEMP
                             Add(instruction.IP, ISIL.OpCode.Or, temp, temp, new ISIL.Register(null, "ZF")); // TEMP = TEMP || ZF
-                            Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), temp); // enter if dest > src
                         }
 
-                        MarkScalarResult(Add(instruction.IP, ISIL.OpCode.Move, dest, src), true); // dest = src
+                        Add(instruction.IP, ISIL.OpCode.ConditionalJump, Imm(instruction.IP + 1), temp); // skip the move when src1 already wins
+
+                        MarkScalarResult(Add(instruction.IP, ISIL.OpCode.Move, dest, src2), isSingle); // dest = src2
                         Add(instruction.IP + 1, ISIL.OpCode.Nop); // exit for IF
                         break;
                     }
@@ -243,8 +265,7 @@ public partial class X86InstructionSet
                 return;
             }
 
-            if (source is ISIL.MemoryOperand { IsConstant: true } mask
-                && TryReadReadOnlyConstant(mask.Addend, out var bytes))
+            if (TryGetPackedMask(instruction, source, out var bytes))
             {
                 var single = instruction.Mnemonic is Mnemonic.Xorps or Mnemonic.Andps;
                 if (operation == ISIL.OpCode.Xor && IsSignFlipMask(bytes, single))
@@ -261,6 +282,185 @@ public partial class X86InstructionSet
 
             Add(instruction.IP, operation, dest, dest, source);
         }
+
+        /// <summary>
+        /// The 16 bytes of a packed abs/sign-flip mask the logical operation applies, whether the
+        /// mask is the instruction's own memory operand or a register that provably holds the same
+        /// literal. MSVC hoists the load of a mask that is used more than once, so the register
+        /// form has to be recognised too.
+        /// </summary>
+        private bool TryGetPackedMask(Instruction instruction, ISIL.IOperand source, out ReadOnlySpan<byte> bytes)
+        {
+            if (source is ISIL.MemoryOperand { IsConstant: true } memory && TryReadReadOnlyConstant(memory.Addend, out bytes))
+                return true;
+
+            bytes = default;
+            if (instruction.Op1Kind != OpKind.Register || instruction.Op1Register > Register.XMM15
+                || PackedMaskFacts() is not { } facts
+                || !facts.TryGetValue(instruction.IP, out var held))
+                return false;
+
+            foreach (var (register, address) in held)
+                if (register == instruction.Op1Register)
+                    return TryReadReadOnlyConstant(address, out bytes);
+
+            return false;
+        }
+
+        /// <summary>
+        /// The packed masks each XMM register provably holds at every native instruction, over all
+        /// paths that reach it. A join keeps a register's mask only when every incoming path agrees,
+        /// so a mask loaded on one arm of a branch is never attributed to the other.
+        ///
+        /// Computed on demand and only for methods that load such a literal at all, and cached: the
+        /// whole method is decoding work, while the query itself happens once per andps/xorps.
+        /// </summary>
+        private Dictionary<ulong, (Register Register, long Address)[]> PackedMaskFacts()
+        {
+            if (_packedMaskFacts != null)
+                return _packedMaskFacts;
+
+            _packedMaskFacts = [];
+            if (context == null)
+                return _packedMaskFacts;
+
+            var native = X86Utils.Iterate(context).ToList();
+            if (!native.Any(LoadsPackedMask))
+                return _packedMaskFacts;
+
+            var indexByIp = new Dictionary<ulong, int>(native.Count);
+            var successors = new List<int>[native.Count];
+            for (var index = 0; index < native.Count; index++)
+            {
+                indexByIp[native[index].IP] = index;
+                successors[index] = [];
+            }
+
+            for (var index = 0; index < native.Count; index++)
+            {
+                var instruction = native[index];
+                if (instruction.FlowControl is FlowControl.Next or FlowControl.Call or FlowControl.IndirectCall or FlowControl.ConditionalBranch
+                    && index + 1 < native.Count)
+                    successors[index].Add(index + 1);
+                if (instruction.FlowControl is FlowControl.ConditionalBranch or FlowControl.UnconditionalBranch
+                    && indexByIp.TryGetValue(instruction.NearBranchTarget, out var target))
+                    successors[index].Add(target);
+            }
+
+            // A null state is "not yet known from any path" - the identity of the meet - so the
+            // first path that reaches an instruction supplies its facts. The entry is seeded with
+            // the empty set, which is why nothing is assumed about an unreachable instruction.
+            var states = new (Register, long)[native.Count][];
+            var infoFactory = new InstructionInfoFactory();
+            var pending = new Queue<int>();
+            var queued = new bool[native.Count];
+            states[0] = [];
+            pending.Enqueue(0);
+            queued[0] = true;
+
+            while (pending.Count > 0)
+            {
+                var index = pending.Dequeue();
+                queued[index] = false;
+
+                var output = Transfer(native[index], states[index], infoFactory);
+                foreach (var next in successors[index])
+                {
+                    var merged = Meet(states[next], output);
+                    if (states[next] is { } current && current.SequenceEqual(merged))
+                        continue;
+
+                    states[next] = merged;
+                    if (!queued[next])
+                    {
+                        queued[next] = true;
+                        pending.Enqueue(next);
+                    }
+                }
+            }
+
+            for (var index = 0; index < native.Count; index++)
+                if (states[index] is { Length: > 0 } facts)
+                    _packedMaskFacts[native[index].IP] = facts;
+
+            return _packedMaskFacts;
+        }
+
+        private bool LoadsPackedMask(Instruction instruction)
+            => instruction.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu
+               && instruction.Op0Kind == OpKind.Register && ReadsConstant(instruction)
+               && TryReadReadOnlyConstant(unchecked((long)ConstantAddress(instruction)), out var bytes)
+               && IsPackedMask(bytes);
+
+        private (Register Register, long Address)[]? Transfer(Instruction instruction,
+            (Register Register, long Address)[]? state, InstructionInfoFactory infoFactory)
+        {
+            if (state == null)
+                return null;
+
+            var facts = state.ToList();
+
+            // A call may destroy the vector registers a callee is allowed to clobber.
+            // Win64 keeps xmm6-xmm15; every other calling convention keeps none of them.
+            if (instruction.FlowControl is FlowControl.Call or FlowControl.IndirectCall)
+            {
+                var kept = context?.AppContext.Binary is LibCpp2IL.PE.PE ? Register.XMM5 : Register.None;
+                facts.RemoveAll(fact => fact.Register > kept);
+            }
+
+            // Whatever the instruction writes no longer holds the literal it may have held before.
+            foreach (var used in infoFactory.GetInfo(instruction).GetUsedRegisters())
+                if (used.Access is OpAccess.Write or OpAccess.CondWrite or OpAccess.ReadWrite or OpAccess.ReadCondWrite)
+                    facts.RemoveAll(fact => fact.Register.GetFullRegister() == used.Register.GetFullRegister());
+
+            if (instruction.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu
+                && instruction.Op0Kind == OpKind.Register)
+            {
+                if (ReadsConstant(instruction)
+                    && TryReadReadOnlyConstant(unchecked((long)ConstantAddress(instruction)), out var bytes)
+                    && IsPackedMask(bytes))
+                    facts.Add((instruction.Op0Register, unchecked((long)ConstantAddress(instruction))));
+                else if (instruction.Op1Kind == OpKind.Register
+                         && CopiedMask(facts, instruction.Op1Register) is { } copied)
+                    facts.Add((instruction.Op0Register, copied));
+            }
+
+            return [.. facts];
+
+            static long? CopiedMask(List<(Register Register, long Address)> facts, Register register)
+            {
+                foreach (var fact in facts)
+                    if (fact.Register == register)
+                        return fact.Address;
+                return null;
+            }
+        }
+
+        private static (Register Register, long Address)[] Meet((Register Register, long Address)[]? current,
+            (Register Register, long Address)[]? incoming)
+        {
+            if (current == null)
+                return incoming ?? [];
+            if (incoming == null)
+                return current;
+
+            return [.. current.Where(fact => incoming.Contains(fact))];
+        }
+
+        // The literal a load's memory operand names, whether it is rip-relative or absolute.
+        private static ulong ConstantAddress(Instruction instruction)
+            => instruction.IsIPRelativeMemoryOperand ? instruction.IPRelativeMemoryAddress : instruction.MemoryDisplacement64;
+
+        // A memory operand that addresses one fixed location: rip-relative, or an absolute
+        // displacement. A base or index register makes the address a computed one.
+        private static bool ReadsConstant(Instruction instruction)
+            => instruction.Op1Kind == OpKind.Memory
+               && (instruction.IsIPRelativeMemoryOperand
+                   || instruction is { MemoryBase: Register.None, MemoryIndex: Register.None });
+
+        private static bool IsPackedMask(ReadOnlySpan<byte> bytes)
+            => IsAbsoluteValueMask(bytes, true) || IsSignFlipMask(bytes, true)
+               || IsAbsoluteValueMask(bytes, false) || IsSignFlipMask(bytes, false);
 
         // A scalar SSE arithmetic instruction always produces the scalar form of its width, whatever
         // its inputs were typed as: an operand is often one lane read out of a struct at offset 0, so

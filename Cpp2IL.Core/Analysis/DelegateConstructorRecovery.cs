@@ -338,14 +338,17 @@ internal static class DelegateConstructorRecovery
                 RootField: { IsStatic: true, Name: "<>9", DeclaringType: { Name: "<>c" } closure } field } reference] }
             || (field.Attributes & FieldAttributes.InitOnly) == 0 || field.FieldType != closure
             || closure.Methods.FirstOrDefault(m => m is { Name: ".cctor", IsStatic: true }) is not { } initializer
-            || initializer.RawBytes.Length == 0)
+            || initializer.UnderlyingPointer == 0)
             return false;
 
         // The generated type initializer allocates the closure and publishes it before its GC
         // barrier. Check the allocator and the exact static slot rather than assuming a name is non-null.
+        // Types are analyzed in parallel, so the initializer's body may not have been read into
+        // RawBytes yet: disassemble it straight from the binary, which never changes.
         var app = closure.AppContext;
         var functions = app.GetOrCreateKeyFunctionAddresses();
-        var body = X86Utils.Iterate(initializer).TakeWhile(i => i.Mnemonic != Mnemonic.Ret).ToArray();
+        var body = NativeHelperRecovery.ReadInstructions(app, initializer.UnderlyingPointer, 0x80)
+            .TakeWhile(i => i.Mnemonic != Mnemonic.Ret).ToArray();
         if (body is not
             [
                 { Code: Code.Sub_rm64_imm8, Op0Register: NativeRegister.RSP },

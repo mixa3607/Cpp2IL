@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
@@ -13,8 +14,10 @@ namespace Cpp2IL.Core.Analysis;
 // Infers the remaining types from how values flow, to a fixpoint, while the method is still in SSA.
 public static partial class LocalVariables
 {
-    private const long WhiteColorLiteralAddress = 0x182A95030;
-    private const long BlackColorLiteralAddress = 0x182A94E60;
+    // Each static UnityEngine.Color property is a 16-byte literal in a read-only section, and the
+    // image reuses those literals wherever a method names that colour. The addresses are not fixed
+    // constants of the game build: they are discovered from the getters' own bodies.
+    private static readonly ConditionalWeakTable<ApplicationAnalysisContext, IReadOnlyDictionary<long, MethodAnalysisContext>> ColorGetters = new();
 
     /// <summary>
     /// Resolves field accesses and propagates types together, to a fixpoint, while the method is
@@ -328,9 +331,10 @@ public static partial class LocalVariables
         if (destination is LocalVariable lengthDest && source is ArrayLength)
             return SetTypeIfUnknown(lengthDest, method.AppContext.SystemTypes.SystemInt32Type);
 
-        if (destination is LocalVariable { Type: { FullName: "UnityEngine.Color" } color } colorResult
-            && source is MemoryOperand { IsConstant: true, Addend: WhiteColorLiteralAddress or BlackColorLiteralAddress } literal
-            && RecoverColorLiteral(method, color, colorResult, literal.Addend, move))
+        if (destination is LocalVariable { Type: { FullName: "UnityEngine.Color" } } colorResult
+            && source is MemoryOperand { IsConstant: true } literal
+            && ColorGetters.GetValue(method.AppContext, DiscoverColorGetters).TryGetValue(literal.Addend, out var getter)
+            && RecoverColorLiteral(method, colorResult, getter, literal.Addend, move))
             return true;
 
         // Move field, local: a field store types the stored value with the field's type.
@@ -365,21 +369,14 @@ public static partial class LocalVariables
             : SetTypeIfUnknown(local, type);
     }
 
-    private static bool RecoverColorLiteral(MethodAnalysisContext method, TypeAnalysisContext color, LocalVariable result,
-        long address, Instruction move)
+    private static bool RecoverColorLiteral(MethodAnalysisContext method, LocalVariable result,
+        MethodAnalysisContext getter, long address, Instruction move)
     {
         if (!NativeHelperRecovery.IsWin64(method.AppContext))
             return false;
 
         // The image shares these 16-byte read-only literals with the managed Color getters.
         // Do not interpret a scalar read or a SIMD mask as a Color.
-        var getterName = address == WhiteColorLiteralAddress ? "get_white" : "get_black";
-        var getter = color.Methods.FirstOrDefault(candidate =>
-            candidate.Name == getterName && candidate.IsStatic && candidate.Parameters.Count == 0);
-        if (getter == null || !NativeHelperRecovery.ReadInstructions(method.AppContext, getter.UnderlyingPointer, 0x20)
-                .Any(i => i.IsIPRelativeMemoryOperand && i.IPRelativeMemoryAddress == (ulong)address))
-            return false;
-
         var reads = X86Utils.Iterate(method)
             .Where(i => i.IsIPRelativeMemoryOperand && i.IPRelativeMemoryAddress == (ulong)address)
             .ToArray();
@@ -390,6 +387,41 @@ public static partial class LocalVariables
         move.OpCode = OpCode.Call;
         move.SetOperands(getter, result);
         return true;
+    }
+
+    // UnityEngine.Color's static properties are the authority on which read-only literal holds which
+    // colour: each getter loads its 16 bytes and returns them. Reading the getters instead of hard
+    // coding addresses keeps the mapping exact for any build of the image.
+    private static IReadOnlyDictionary<long, MethodAnalysisContext> DiscoverColorGetters(ApplicationAnalysisContext app)
+    {
+        var getters = new Dictionary<long, MethodAnalysisContext>();
+        var colorType = app.Assemblies.Select(assembly => assembly.GetTypeByFullName("UnityEngine.Color"))
+            .FirstOrDefault(type => type != null);
+        if (colorType == null || !NativeHelperRecovery.IsWin64(app))
+            return getters;
+
+        foreach (var getter in colorType.Methods)
+        {
+            if (!getter.IsStatic || getter.Parameters.Count != 0
+                || !getter.Name.StartsWith("get_", System.StringComparison.Ordinal)
+                || getter.ReturnType.FullName != "UnityEngine.Color" || getter.UnderlyingPointer == 0)
+                continue;
+
+            foreach (var instruction in NativeHelperRecovery.ReadInstructions(app, getter.UnderlyingPointer, 0x30))
+            {
+                if (instruction.Mnemonic == Iced.Intel.Mnemonic.Ret)
+                    break;
+
+                if (instruction.IsIPRelativeMemoryOperand && instruction.Op1Kind == NativeOperandKind.Memory
+                    && instruction.Code is NativeCode.Movdqa_xmm_xmmm128 or NativeCode.Movaps_xmm_xmmm128)
+                {
+                    getters[(long)instruction.IPRelativeMemoryAddress] = getter;
+                    break;
+                }
+            }
+        }
+
+        return getters;
     }
 
     // A phi can refine only to a class that covers every incoming non-null value.
