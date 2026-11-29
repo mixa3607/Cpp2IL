@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using Cpp2IL.Core.Analysis;
+using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 
@@ -133,6 +135,108 @@ public class SimdLanePackingAndIcallStructsTests
         Assert.That(instructions.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
         Assert.That(RegisterNames(instructions).Any(name => name.Contains("XMM_TEMP", StringComparison.Ordinal)), Is.False);
     }
+
+    // A lane of the element before the one the index names: `[array + i*16 - 12]` is
+    // `array[i - 1].y`, so the field offset has to come from a floor division of the negative
+    // displacement rather than from C#'s truncating remainder.
+    [Test]
+    public void NegativeFieldOffsetNamesThePrecedingElement()
+    {
+        var element = FindType("UnityEngine.Vector4");
+        var array = Local("array", new SzArrayTypeAnalysisContext(element));
+        var index = Local("index", _app.SystemTypes.SystemInt32Type);
+        var quadrupled = Local("quadrupled", _app.SystemTypes.SystemInt32Type);
+        var value = Local("value", _app.SystemTypes.SystemSingleType);
+        var load = new Instruction(2, OpCode.Move, value,
+            new MemoryOperand(array, quadrupled, DataOffset - ElementSize + 4, 4));
+        var method = ElementAddressMethod(load, array, index, quadrupled, value);
+
+        ArrayRecovery.Run(method);
+
+        var reference = (FieldReference)load.Operands[1];
+        Assert.That(reference.Field.Name, Is.EqualTo("y"));
+        Assert.That(reference.Field.Offset, Is.EqualTo(4));
+
+        var access = (ArrayAccess)((AddressOf)method.ControlFlowGraph!.Instructions
+            .Single(instruction => instruction.Destination == reference.Local).Operands[1]).Target;
+        Assert.That(access.Array, Is.SameAs(array));
+
+        var stepped = method.ControlFlowGraph!.Instructions
+            .Single(instruction => instruction is { OpCode: OpCode.Add, Operands: [_, _, Immediate { Value: -1 }] });
+        Assert.That(stepped.Operands[1], Is.SameAs(index));
+    }
+
+    // A float lane of a struct element feeding arithmetic: the destination is a Single, so the field
+    // at that offset is the value the operation works on.
+    [Test]
+    public void FloatingLaneOfAStructElementFeedsArithmetic()
+    {
+        var element = FindType("UnityEngine.Vector4");
+        var array = Local("array", new SzArrayTypeAnalysisContext(element));
+        var index = Local("index", _app.SystemTypes.SystemInt32Type);
+        var quadrupled = Local("quadrupled", _app.SystemTypes.SystemInt32Type);
+        var difference = Local("difference", _app.SystemTypes.SystemSingleType);
+        var subtract = new Instruction(2, OpCode.Subtract, difference,
+            new MemoryOperand(array, quadrupled, DataOffset + 4, 4), new MemoryOperand(array, quadrupled, DataOffset, 4));
+        var method = ElementAddressMethod(subtract, array, index, quadrupled, difference);
+
+        ArrayRecovery.Run(method);
+
+        var fields = method.ControlFlowGraph!.Instructions
+            .Where(instruction => instruction is { OpCode: OpCode.Move, Operands: [_, FieldReference] })
+            .Select(instruction => ((FieldReference)instruction.Operands[1]).Field.Offset)
+            .ToArray();
+        Assert.That(fields, Is.EquivalentTo(new[] { 0, 4 }));
+        Assert.That(((LocalVariable)subtract.Operands[1]).Type!.FullName, Is.EqualTo("System.Single"));
+    }
+
+    // An untyped load that starts at the element and is its only definition is the whole element,
+    // not its leading field.
+    [Test]
+    public void UntypedWholeElementLoadStaysTheElement()
+    {
+        var element = FindType("UnityEngine.Vector4");
+        var array = Local("array", new SzArrayTypeAnalysisContext(element));
+        var index = Local("index", _app.SystemTypes.SystemInt32Type);
+        var quadrupled = Local("quadrupled", _app.SystemTypes.SystemInt32Type);
+        var value = Local("value");
+        var load = new Instruction(2, OpCode.Move, value, new MemoryOperand(array, quadrupled, DataOffset, 4));
+        var method = ElementAddressMethod(load, array, index, quadrupled, value);
+
+        ArrayRecovery.Run(method);
+
+        Assert.That(load.Operands[1], Is.InstanceOf<ArrayAccess>());
+        Assert.That(value.Type!.FullName, Is.EqualTo("UnityEngine.Vector4"));
+    }
+
+    // `array + i * 16` as a linear address form: the index is quadrupled and the memory operand
+    // scales it by four, which is what a struct element stride looks like after lifting.
+    private InjectedMethodAnalysisContext ElementAddressMethod(Instruction access, LocalVariable array,
+        LocalVariable index, LocalVariable quadrupled, LocalVariable value)
+        => Method(_app.SystemTypes.SystemVoidType,
+        [
+            new(0, OpCode.Multiply, quadrupled, index, new Immediate(4)),
+            access,
+            new(3, OpCode.Return),
+        ], array, index, quadrupled, value);
+
+    private int DataOffset => 4 * _app.Binary.PointerSizeBytes;
+
+    private const int ElementSize = 16;
+
+    private TypeAnalysisContext FindType(string name)
+        => _app.Assemblies.Select(assembly => assembly.GetTypeByFullName(name)).First(type => type != null)!;
+
+    private static LocalVariable Local(string name, TypeAnalysisContext? type = null) => new(name, new Register(null, name), type);
+
+    private InjectedMethodAnalysisContext Method(TypeAnalysisContext returnType, List<Instruction> instructions,
+        params LocalVariable[] locals)
+        => new(_app.SystemTypes.SystemObjectType, "Test", returnType,
+            MethodAttributes.Public | MethodAttributes.Static, [])
+        {
+            ControlFlowGraph = new ISILControlFlowGraph(instructions),
+            Locals = [.. locals]
+        };
 
     private List<Instruction> Lift(string bytes) => _app.InstructionSet.GetIsilFromMethod(NativeMethod(bytes));
 

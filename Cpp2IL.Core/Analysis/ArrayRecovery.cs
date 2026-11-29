@@ -172,12 +172,13 @@ public static partial class ArrayRecovery
 
                     // A scaled induction index may also be biased below the data offset (a one-based
                     // counter), which then stays element aligned.
-                    if (address.Root == null ? offset < 0
-                        : address.Multiplier != elementSize || offset < 0 && offset % elementSize != 0)
+                    if (address.Root == null ? offset < 0 : address.Multiplier != elementSize)
                         continue;
 
-                    var fieldOffset = offset % elementSize;
-                    var elementOffset = offset / elementSize;
+                    // Floor division, so a lane below the data offset still names the element it
+                    // belongs to: `array[i - 1].y` is offset -8 with a 12-byte stride.
+                    var fieldOffset = ((offset % elementSize) + elementSize) % elementSize;
+                    var elementOffset = (offset - fieldOffset) / elementSize;
 
                     // A fixed element offset on top of an induction index still names an element:
                     // `[array + 0x28 + i * 8]` is `array[i + 1]`.
@@ -185,7 +186,7 @@ public static partial class ArrayRecovery
                         ? IndexOperand(method, block, instruction, index, elementOffset)
                         : new Immediate(elementOffset));
                     if (primitiveSize > 0 || IsWholeStructAccess(instruction, i, elementType, fieldOffset)
-                        || IsWholeElementLoad(instruction, i, fieldOffset, definitions))
+                        || IsWholeElementLoad(method, instruction, i, elementType, fieldOffset, definitions))
                     {
                         if (fieldOffset == 0)
                         {
@@ -233,7 +234,7 @@ public static partial class ArrayRecovery
     private static bool SetStructField(MethodAnalysisContext method, Block block, Instruction instruction, int operandIndex,
         ArrayAccess access, TypeAnalysisContext elementType, long offset)
     {
-        if (StructElementField(instruction, operandIndex, elementType, offset) is not { } chain)
+        if (StructElementField(method, instruction, operandIndex, elementType, offset) is not { } chain)
             return false;
 
         var pointer = NewLocal(method, "elementAddress", new ByRefTypeAnalysisContext(elementType));
@@ -243,6 +244,11 @@ public static partial class ArrayRecovery
         if (instruction.OpCode is OpCode.Move or (>= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual))
         {
             instruction.SetOperand(operandIndex, field);
+
+            // The destination of a narrow load is the field itself, so type it here instead of
+            // leaving a raw lane value untyped for everything downstream.
+            if (instruction.OpCode == OpCode.Move && instruction.Operands[0] is LocalVariable { Type: null } read)
+                read.Type = chain[^1].FieldType;
             return true;
         }
 
@@ -259,15 +265,31 @@ public static partial class ArrayRecovery
             && OperandType(instruction.Operands[1 - operandIndex])?.FullName == elementType.FullName;
 
     // A struct element is also read whole into a temporary that nothing else types: the load
-    // starts at the element and is its only definition, so the value is the element itself.
-    private static bool IsWholeElementLoad(Instruction instruction, int operandIndex, long offset,
-        Dictionary<LocalVariable, Instruction?> definitions)
-        => offset == 0 && instruction.OpCode == OpCode.Move
-            && instruction.Operands[1 - operandIndex] is LocalVariable { Type: null } loaded
-            && definitions.TryGetValue(loaded, out var definition) && definition == instruction;
+    // starts at the element and is its only definition, so the value is the element itself. A load
+    // narrower than the element only reads one of its fields, however untyped it is.
+    private static bool IsWholeElementLoad(MethodAnalysisContext method, Instruction instruction, int operandIndex,
+        TypeAnalysisContext elementType, long offset, Dictionary<LocalVariable, Instruction?> definitions)
+    {
+        if (offset != 0 || instruction.OpCode != OpCode.Move
+            || instruction.Operands[1 - operandIndex] is not LocalVariable { Type: null } loaded
+            || !definitions.TryGetValue(loaded, out var definition) || definition != instruction)
+            return false;
 
-    private static IReadOnlyList<FieldAnalysisContext>? StructElementField(Instruction instruction, int operandIndex,
-        TypeAnalysisContext elementType, long offset)
+        var width = MetadataResolver.NativeAccessWidth(method, instruction);
+        return width <= 0 || width >= MetadataElementSize(elementType, method.AppContext.Binary.PointerSizeBytes);
+    }
+
+    // Whether the access behind an instruction covers less than a whole element, which makes even
+    // offset zero name a field of the element rather than the element itself.
+    private static bool IsNarrowElementAccess(MethodAnalysisContext method, Instruction instruction,
+        TypeAnalysisContext elementType)
+    {
+        var width = MetadataResolver.NativeAccessWidth(method, instruction);
+        return width > 0 && width < MetadataElementSize(elementType, method.AppContext.Binary.PointerSizeBytes);
+    }
+
+    private static IReadOnlyList<FieldAnalysisContext>? StructElementField(MethodAnalysisContext method,
+        Instruction instruction, int operandIndex, TypeAnalysisContext elementType, long offset)
     {
         if (operandIndex is 1 or 2 && instruction.OpCode is >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual)
         {
@@ -298,8 +320,11 @@ public static partial class ArrayRecovery
                 ? firstField
                 : null;
         }
+
+        // An access narrower than the element only touches the field at its offset, so even offset
+        // zero names a field when the value carries no type of its own.
         return otherType?.FullName != elementType.FullName
-            && (offset != 0 || otherType != null)
+            && (offset != 0 || otherType != null || IsNarrowElementAccess(method, instruction, elementType))
             ? MetadataResolver.FindFieldChainForAccess(elementType, offset, otherType)
             : null;
     }
@@ -316,7 +341,10 @@ public static partial class ArrayRecovery
 
         if (instruction.Destination is not LocalVariable { Type: { } destination })
             return true;
-        return ScalarSize(destination, pointerSize) == width && IsIntegralOrReference(destination);
+
+        // A scalar floating-point destination reads the field it is: a `subss` on a Vector3 lane.
+        return ScalarSize(destination, pointerSize) == width
+            && (IsIntegralOrReference(destination) || destination.FullName == fieldType.FullName);
     }
 
     private static bool IsIntegralOrReference(TypeAnalysisContext type) => !type.IsValueType || type.FullName is

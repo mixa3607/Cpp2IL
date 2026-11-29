@@ -85,7 +85,7 @@ public static class WriteBarrierRecovery
             return;
 
         Excise(cfg, candidates);
-        DeadCodeEliminator.Run(cfg);
+        DeadCodeEliminator.EliminateDeadRegisters(cfg);
     }
 
     private static void Excise(ISILControlFlowGraph cfg, List<Candidate> candidates)

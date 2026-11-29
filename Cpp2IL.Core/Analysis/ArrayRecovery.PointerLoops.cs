@@ -72,7 +72,7 @@ public static partial class ArrayRecovery
                 if (primitiveSize > 0
                     ? fieldOffset != 0
                     : !IsWholeStructAccess(instruction, index, elementType, fieldOffset)
-                      && StructElementField(instruction, index, elementType, fieldOffset) == null)
+                      && StructElementField(method, instruction, index, elementType, fieldOffset) == null)
                 {
                     valid = false;
                     break;

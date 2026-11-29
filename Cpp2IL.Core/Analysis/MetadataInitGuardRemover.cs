@@ -77,7 +77,7 @@ public static class MetadataInitGuardRemover
         }
 
         if (removedAny)
-            DeadCodeEliminator.Run(cfg);
+            DeadCodeEliminator.EliminateDeadRegisters(cfg);
     }
 
     private static bool TryRemoveRgctxGuard(ISILControlFlowGraph cfg, Block guard, long rgctxOffset,
@@ -153,7 +153,7 @@ public static class MetadataInitGuardRemover
         removedAny |= RemoveBareClassInitCalls(cfg);
 
         if (removedAny)
-            DeadCodeEliminator.Run(cfg);
+            DeadCodeEliminator.EliminateDeadRegisters(cfg);
     }
 
     private static bool TryRemoveTailCctorGuard(ISILControlFlowGraph cfg, Block guard, long cctorFinishedOffset)

@@ -168,20 +168,15 @@ public static partial class MetadataResolver
     private static IReadOnlyList<FieldAnalysisContext> NarrowScalarStore(MethodAnalysisContext method,
         Instruction instruction, bool isStore, IReadOnlyList<FieldAnalysisContext> chain)
     {
-        if (!isStore || chain.Count == 0 || instruction is not { OpCode: OpCode.Move, Operands: [_, var stored] })
-            return chain;
-
-        var fieldType = chain[^1].FieldType;
-        if (!fieldType.IsValueType || fieldType.IsEnumType || fieldType.Type.IsIl2CppPrimitive())
-            return chain;
-
-        var storedType = stored switch
+        TypeAnalysisContext? storedType = instruction.Operands.Count > 1 ? instruction.Operands[1] switch
         {
-            LocalVariable { Type: { } localType } => localType,
+            LocalVariable local => local.Type,
             FieldReference reference => reference.Field.FieldType,
             _ => null,
-        };
-        if (storedType?.FullName is not ("System.Single" or "System.Double"))
+        } : null;
+        var fieldType = chain[^1].FieldType;
+        if (!isStore || instruction.OpCode != OpCode.Move || storedType?.FullName is not ("System.Single" or "System.Double")
+            || !fieldType.IsValueType || fieldType.IsEnumType || fieldType.Type.IsIl2CppPrimitive())
             return chain;
 
         var size = GenericInstanceFieldLayout.ValueTypeSize(fieldType, method.AppContext.Binary.PointerSizeBytes);
@@ -800,17 +795,22 @@ public static partial class MetadataResolver
 
     // One half of a pair of float lanes the lifter split an 8-byte store into. The value is named
     // after the store and lane it came from, so the split survives SSA renaming the register.
-    private static bool IsPackedPairLane(IOperand operand) =>
-        (operand switch
-        {
-            Register register => register.Name,
-            LocalVariable local => local.Register.Name,
-            _ => null,
-        }) is { } name
-        && (name.StartsWith("PAIR_LO_", System.StringComparison.Ordinal)
-            || name.StartsWith("PAIR_HI_", System.StringComparison.Ordinal));
+    private static bool IsPackedPairLane(IOperand operand) => (operand switch
+    {
+        Register register => register.Name,
+        LocalVariable local => local.Register.Name,
+        _ => null,
+    }) is { } name && name.StartsWith("PAIR_", System.StringComparison.Ordinal);
 
-    private readonly record struct MemoryAccess(string? Base, string? Index, int Scale, long Addend);
+    // `[reg + reg]` names the same location whichever register an access pattern reads as the base,
+    // and the array analysis rewrites the operand that way, so a unit-stride pair compares both ways.
+    private readonly record struct MemoryAccess(string? Base, string? Index, int Scale, long Addend)
+    {
+        public bool SameLocation(MemoryAccess other) =>
+            Addend == other.Addend
+            && (Scale == other.Scale && Base == other.Base && Index == other.Index
+                || Scale <= 1 && other.Scale <= 1 && Base == other.Index && Index == other.Base);
+    }
 
     private static Dictionary<int, int> BuildNativeAccessWidths(MethodAnalysisContext method)
     {
@@ -848,7 +848,7 @@ public static partial class MetadataResolver
 
             for (var candidate = next; candidate < native.Count && candidate < next + 8; candidate++)
             {
-                if (native[candidate].Access != access)
+                if (!native[candidate].Access.SameLocation(access))
                     continue;
 
                 widths[instruction.Index] = native[candidate].Width;
