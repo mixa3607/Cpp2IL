@@ -548,8 +548,8 @@ internal static class DelegateConstructorRecovery
         if (instruction.OpCode is OpCode.Jump or OpCode.ConditionalJump)
             return true;
         if (instruction.Destination is not LocalVariable
-            || instruction.OpCode is not (OpCode.Move or OpCode.Phi or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not
-                or >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual))
+            || !(instruction.OpCode is OpCode.Move or OpCode.Phi or OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.BitwiseNot
+                 || instruction.OpCode.IsComparison()))
             return false;
 
         foreach (var operand in instruction.Sources)

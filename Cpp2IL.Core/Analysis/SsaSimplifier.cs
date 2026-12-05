@@ -14,6 +14,19 @@ public static class SsaSimplifier
 
     public static void Run(ISILControlFlowGraph cfg, List<LocalVariable> parameterLocals)
     {
+        // A stack sub-slot whose address overlaps an earlier addressed stack slot (e.g., the `.z`
+        // lane at [rsp+28h] of a Vector3 whose address &stack_20 was handed to an unresolved
+        // indirect icall like Transform.get_position_Injected) can be overwritten behind SSA's
+        // back. Forwarding its pre-call zero-init across the call would clobber `.z` to 0f before
+        // InternalCallGuardRemover and StackStructRecovery get to recover it.
+        var addressedStackOffsets = new HashSet<long>();
+        foreach (var block in cfg.Blocks)
+            foreach (var instruction in block.Instructions)
+                foreach (var operand in instruction.Operands)
+                    if (operand is AddressOf { Target: LocalVariable addressed }
+                        && StackStructRecovery.StackOffsetOf(addressed) is { } addressedOffset)
+                        addressedStackOffsets.Add(addressedOffset);
+
         // dest -> value for every forwardable copy/constant. SSA's single-assignment property means a
         // local is defined at most once, so there is never a conflicting entry for the same key.
         var forwarded = new Dictionary<LocalVariable, IOperand>();
@@ -23,6 +36,8 @@ public static class SsaSimplifier
                 if (instruction.OpCode == OpCode.Move
                     && instruction.Operands[0] is LocalVariable dest
                     && !parameterLocals.Contains(dest)
+                    && !(StackStructRecovery.StackOffsetOf(dest) is { } destOffset
+                         && HasLowerOffset(addressedStackOffsets, destOffset))
                     && IsForwardable(instruction.Operands[1]))
                     forwarded[dest] = instruction.Operands[1];
 
@@ -115,6 +130,12 @@ public static class SsaSimplifier
                     length.Array = lengthReplacement;
                     break;
 
+                case AddressOf { Target: FieldReference { Local: { } addressedFieldLocal } addressedField }
+                    when resolved.TryGetValue(addressedFieldLocal, out var addressedFieldValue)
+                         && addressedFieldValue is LocalVariable addressedFieldReplacement:
+                    addressedField.Local = addressedFieldReplacement;
+                    break;
+
                 // An addressed local is a storage location. Forwarding its value would redirect
                 // writes through a ref/out argument to a different location.
                 case AddressOf { Target: LocalVariable }:
@@ -129,6 +150,10 @@ public static class SsaSimplifier
             access.Array = arrayReplacement;
         if (access.Index is LocalVariable index && resolved.TryGetValue(index, out var indexReplacement))
             access.Index = indexReplacement;
+        else if (access.Index is FieldReference { Local: { } indexFieldLocal } indexField
+                 && resolved.TryGetValue(indexFieldLocal, out var indexFieldValue)
+                 && indexFieldValue is LocalVariable indexFieldReplacement)
+            indexField.Local = indexFieldReplacement;
     }
 
     // Every local read by some instruction. The single write position (a plain local destination) is
@@ -140,48 +165,27 @@ public static class SsaSimplifier
         foreach (var block in cfg.Blocks)
             foreach (var instruction in block.Instructions)
             {
-                var destination = instruction.Destination;
+                var destination = instruction.Destination as LocalVariable;
 
                 foreach (var operand in instruction.Operands)
                 {
-                    switch (operand)
-                    {
-                        case LocalVariable local when !ReferenceEquals(local, destination):
-                            reads.Add(local);
-                            break;
-                        case MemoryOperand memory:
-                            if (memory.Base is LocalVariable baseLocal)
-                                reads.Add(baseLocal);
-                            if (memory.Index is LocalVariable indexLocal)
-                                reads.Add(indexLocal);
-                            break;
-                        case FieldReference field when field.Local is { } fieldLocal:
-                            reads.Add(fieldLocal);
-                            break;
-                        case AddressOf { Target: LocalVariable addressed }:
-                            reads.Add(addressed);
-                            break;
-                        case ArrayAccess access:
-                            AddArrayAccessReads(access, reads);
-                            break;
-                        case AddressOf { Target: ArrayAccess addressedElement }:
-                            AddArrayAccessReads(addressedElement, reads);
-                            break;
-                        case ArrayLength length:
-                            reads.Add(length.Array);
-                            break;
-                    }
+                    if (ReferenceEquals(operand, destination))
+                        continue;
+
+                    foreach (var local in Instruction.EnumerateLocals(operand, includeStaticFieldReceivers: true))
+                        reads.Add(local);
                 }
             }
 
         return reads;
     }
 
-    private static void AddArrayAccessReads(ArrayAccess access, HashSet<LocalVariable> reads)
+    private static bool HasLowerOffset(HashSet<long> offsets, long target)
     {
-        reads.Add(access.Array);
-        if (access.Index is LocalVariable index)
-            reads.Add(index);
+        foreach (var offset in offsets)
+            if (offset < target)
+                return true;
+        return false;
     }
 
     // Storage reads are excluded so a load is never re-executed or moved past a write.

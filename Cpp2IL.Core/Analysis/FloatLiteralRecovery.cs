@@ -34,7 +34,7 @@ public static class FloatLiteralRecovery
                 TryConvert(instruction, 2, modType);
             }
             else if (instruction.OpCode is OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide
-                     or >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual)
+                     || instruction.OpCode.IsComparison())
                 ConvertPromotedOperand(instruction);
         }
     }

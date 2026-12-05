@@ -11,7 +11,7 @@ namespace Cpp2IL.Core.Extensions;
 
 public static class MiscExtensions
 {
-    public static ISIL.Register MakeIndependent(this Register reg) => new ISIL.Register(null, reg.ToString().ToLower());
+    public static ISIL.Register MakeIndependent(this Register reg) => new ISIL.Register(null, Utils.X86Utils.GetRegisterName(reg));
 
     public static ulong GetImmediateSafe(this Instruction instruction, int op) => instruction.GetOpKind(op).IsImmediate() ? instruction.GetImmediate(op) : 0;
 

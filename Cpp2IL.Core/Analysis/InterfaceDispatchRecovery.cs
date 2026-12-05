@@ -363,10 +363,13 @@ public static class InterfaceDispatchRecovery
                 var harmless = instruction.OpCode switch
                 {
                     OpCode.Nop or OpCode.Jump or OpCode.ConditionalJump or OpCode.Phi => true,
-                    OpCode.Move or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
-                        or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.And or OpCode.Or or OpCode.Xor
-                        or OpCode.Not or OpCode.Negate
-                        or (>= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual)
+                    OpCode.Move or OpCode.Add or OpCode.Subtract or OpCode.Multiply
+                        or OpCode.Divide or OpCode.DivideUnsigned or OpCode.Modulo or OpCode.ModuloUnsigned
+                        or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
+                        or OpCode.And or OpCode.Or or OpCode.Xor
+                        or OpCode.Not or OpCode.BitwiseNot or OpCode.Negate
+                        => instruction.Destination is LocalVariable,
+                    _ when instruction.OpCode.IsComparison()
                         => instruction.Destination is LocalVariable,
                     _ => false,
                 };
@@ -499,40 +502,8 @@ public static class InterfaceDispatchRecovery
             if (ReferenceEquals(instruction.Operands[i], instruction.Destination))
                 continue;
 
-            switch (instruction.Operands[i])
-            {
-                case LocalVariable local:
-                    yield return local;
-                    break;
-                case AddressOf { Target: LocalVariable addressed }:
-                    yield return addressed;
-                    break;
-                case MemoryOperand memory:
-                    if (memory.Base is LocalVariable baseLocal)
-                        yield return baseLocal;
-                    if (memory.Index is LocalVariable indexLocal)
-                        yield return indexLocal;
-                    break;
-                case FieldReference { Field.IsStatic: false, Local: { } fieldReceiver }:
-                    yield return fieldReceiver;
-                    break;
-                case ArrayLength length:
-                    yield return length.Array;
-                    break;
-                case ArrayAccess array:
-                    yield return array.Array;
-                    if (array.Index is LocalVariable index)
-                        yield return index;
-                    break;
-                case AddressOf { Target: FieldReference { Field.IsStatic: false, Local: { } addressedField } }:
-                    yield return addressedField;
-                    break;
-                case AddressOf { Target: ArrayAccess addressedArray }:
-                    yield return addressedArray.Array;
-                    if (addressedArray.Index is LocalVariable addressedIndex)
-                        yield return addressedIndex;
-                    break;
-            }
+            foreach (var local in Instruction.EnumerateLocals(instruction.Operands[i], includeStaticFieldReceivers: false))
+                yield return local;
         }
     }
 }

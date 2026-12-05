@@ -183,15 +183,8 @@ internal static class NativeHelperRecovery
         }
     }
 
-    private static bool References(IOperand operand, LocalVariable local) => operand switch
-    {
-        MemoryOperand memory => ReferenceEquals(memory.Base, local) || ReferenceEquals(memory.Index, local),
-        FieldReference field => ReferenceEquals(field.Local, local),
-        AddressOf addressed => References(addressed.Target, local),
-        ArrayAccess element => ReferenceEquals(element.Array, local) || ReferenceEquals(element.Index, local),
-        ArrayLength length => ReferenceEquals(length.Array, local),
-        _ => ReferenceEquals(operand, local),
-    };
+    private static bool References(IOperand operand, LocalVariable local) =>
+        Instruction.EnumerateLocals(operand, includeStaticFieldReceivers: true).Any(used => ReferenceEquals(used, local));
 
     internal static void RecoverVectorAngles(MethodAnalysisContext method)
     {

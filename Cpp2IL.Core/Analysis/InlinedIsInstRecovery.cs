@@ -280,7 +280,8 @@ public static class InlinedIsInstRecovery
             negated = true;
         }
 
-        if (condDef.OpCode is not (OpCode.CheckLess or OpCode.CheckGreaterOrEqual or OpCode.CheckLessOrEqual or OpCode.CheckGreater)
+        if (condDef.OpCode is not (OpCode.CheckLess or OpCode.CheckGreaterOrEqual or OpCode.CheckLessOrEqual or OpCode.CheckGreater
+                or OpCode.CheckLessUnsigned or OpCode.CheckGreaterOrEqualUnsigned or OpCode.CheckLessOrEqualUnsigned or OpCode.CheckGreaterUnsigned)
             || condDef.Operands.Count < 3)
             return false;
 
@@ -303,10 +304,10 @@ public static class InlinedIsInstRecovery
         // Normalize condition meaning when true: does condDef being true mean objDepth >= targetDepth?
         var condMeansObjGeTarget = (condDef.OpCode, objIsLeft) switch
         {
-            (OpCode.CheckGreaterOrEqual, true) => true,
-            (OpCode.CheckLessOrEqual, false) => true,
-            (OpCode.CheckLess, true) => false,
-            (OpCode.CheckGreater, false) => false,
+            (OpCode.CheckGreaterOrEqual or OpCode.CheckGreaterOrEqualUnsigned, true) => true,
+            (OpCode.CheckLessOrEqual or OpCode.CheckLessOrEqualUnsigned, false) => true,
+            (OpCode.CheckLess or OpCode.CheckLessUnsigned, true) => false,
+            (OpCode.CheckGreater or OpCode.CheckGreaterUnsigned, false) => false,
             _ => (bool?)null,
         };
         if (condMeansObjGeTarget is not { } meansGe)
@@ -418,7 +419,8 @@ public static class InlinedIsInstRecovery
         hierarchyBlock.Instructions.All(instruction => instruction.OpCode switch
         {
             OpCode.Nop or OpCode.Jump or OpCode.ConditionalJump => true,
-            OpCode.Move or (>= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual) => instruction.Destination is LocalVariable,
+            OpCode.Move => instruction.Destination is LocalVariable,
+            _ when instruction.OpCode.IsComparison() => instruction.Destination is LocalVariable,
             _ => false,
         });
 

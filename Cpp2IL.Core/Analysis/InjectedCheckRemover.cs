@@ -66,7 +66,7 @@ public static class InjectedCheckRemover
     {
         var thrownType = GetInjectedThrowType(cfg, target, defs);
         if (thrownType == "System.IndexOutOfRangeException")
-            return definition.OpCode is >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual;
+            return definition.OpCode.IsComparison();
 
         if (definition.Operands is not [_, var left, var right]
             || definition.OpCode != (taken ? OpCode.CheckEqual : OpCode.CheckNotEqual))
@@ -239,7 +239,7 @@ public static class InjectedCheckRemover
                 // with the store is one of those comparisons and cannot be observed on its own.
                 if (instruction.OpCode is OpCode.Nop or OpCode.Phi or OpCode.Jump or OpCode.ConditionalJump
                     || instruction is { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable or Immediate] }
-                    || instruction.OpCode is >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual && instruction.Destination is LocalVariable)
+                    || instruction.OpCode.IsComparison() && instruction.Destination is LocalVariable)
                     continue;
 
                 return false;

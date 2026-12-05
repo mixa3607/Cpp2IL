@@ -129,33 +129,7 @@ public static class EqualityBranchInverter
     private static IEnumerable<LocalVariable> LocalsReferencedBy(Instruction instruction)
     {
         foreach (var operand in instruction.Operands)
-        {
-            switch (operand)
-            {
-                case LocalVariable local:
-                    yield return local;
-                    break;
-                case MemoryOperand memory:
-                    if (memory.Base is LocalVariable memoryBase)
-                        yield return memoryBase;
-                    if (memory.Index is LocalVariable memoryIndex)
-                        yield return memoryIndex;
-                    break;
-                case FieldReference field:
-                    yield return field.Local;
-                    break;
-                case ArrayAccess array:
-                    yield return array.Array;
-                    if (array.Index is LocalVariable arrayIndex)
-                        yield return arrayIndex;
-                    break;
-                case ArrayLength length:
-                    yield return length.Array;
-                    break;
-                case AddressOf { Target: LocalVariable addressed }:
-                    yield return addressed;
-                    break;
-            }
-        }
+            foreach (var local in Instruction.EnumerateLocals(operand, includeStaticFieldReceivers: true))
+                yield return local;
     }
 }

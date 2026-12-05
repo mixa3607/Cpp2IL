@@ -210,11 +210,15 @@ public class X86LifterTests
                 OpCode.CheckEqual => left == right ? 1 : 0,
                 OpCode.CheckNotEqual => left != right ? 1 : 0,
                 OpCode.CheckLess => left < right ? 1 : 0,
+                OpCode.CheckLessUnsigned => (ulong)(long)left < (ulong)(long)right ? 1 : 0,
                 OpCode.Subtract => left - right,
                 OpCode.And => (int)left & (int)right,
                 OpCode.Or => (int)left | (int)right,
                 OpCode.Xor => (int)left ^ (int)right,
+                OpCode.Not => left == 0 ? 1 : 0,
+                OpCode.BitwiseNot => ~(int)left,
                 OpCode.ShiftRight => (int)left >> (int)right,
+                OpCode.ShiftRightUnsigned => (int)((uint)(int)left >> (int)right),
                 _ => throw new ArgumentException($"Unexpected opcode: {instruction.OpCode}")
             };
         }

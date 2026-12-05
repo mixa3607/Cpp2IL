@@ -9,6 +9,15 @@ namespace Cpp2IL.Core.Analysis;
 // operation's result or operands must be, given the types already known about them.
 public static partial class LocalVariables
 {
+    // Unary negation preserves the float width of its operand (`-x` on Single/Double is Single/Double).
+    private static bool PropagateUnaryFloat(Instruction instruction, MethodAnalysisContext method)
+    {
+        if (instruction.Operands is not [LocalVariable { Type: null } destination, var operand])
+            return false;
+
+        return FloatOperandType(operand, method) is { } floatType && SetTypeIfUnknown(destination, floatType);
+    }
+
     // Arithmetic on a float operand is float arithmetic, so the result is that float type.
     private static bool PropagateArithmetic(Instruction instruction, MethodAnalysisContext method)
     {
@@ -65,8 +74,7 @@ public static partial class LocalVariables
 
         switch (instruction)
         {
-            case { OpCode: OpCode.Not, Operands: [LocalVariable { Type: null } negated, var operand] }
-                when IsBooleanValue(operand, boolean):
+            case { OpCode: OpCode.Not, Operands: [LocalVariable { Type: null } negated, _] }:
                 return SetTypeIfUnknown(negated, boolean);
 
             case { OpCode: OpCode.And or OpCode.Or or OpCode.Xor, Operands: [LocalVariable { Type: null } destination, var left, var right] }:
@@ -129,7 +137,7 @@ public static partial class LocalVariables
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
-            if (instruction.OpCode is not (OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.Multiply))
+            if (instruction.OpCode is not (OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned or OpCode.Multiply))
                 continue;
 
             if (instruction.Operands is not [LocalVariable { Type: null } destination, var left, var right]

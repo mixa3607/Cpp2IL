@@ -325,7 +325,7 @@ public partial class X86InstructionSet
             var temp4 = new ISIL.Register(null, "TEMP4");
             var temp5 = new ISIL.Register(null, "TEMP5");
 
-            Add(ip, ISIL.OpCode.CheckLess, new ISIL.Register(null, "CF"), op0, op1); // CF = op1 < op2
+            Add(ip, ISIL.OpCode.CheckLessUnsigned, new ISIL.Register(null, "CF"), op0, op1); // CF = op0 <_u op1
             Add(ip, ISIL.OpCode.Subtract, temp1, op0, op1); // temp1 = op1 - op2
             Add(ip, ISIL.OpCode.Xor, temp2, op0, op1); // temp2 = op1 ^ op2
             Add(ip, ISIL.OpCode.Xor, temp3, op0, temp1); // temp3 = op1 ^ temp1

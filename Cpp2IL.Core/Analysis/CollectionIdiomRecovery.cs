@@ -81,7 +81,7 @@ public static class CollectionIdiomRecovery
             }
         }
 
-        return use is { OpCode: OpCode.ShiftRight, Operands: [LocalVariable sign, var source, Immediate { Value: 31 }] }
+        return use is { OpCode: OpCode.ShiftRight or OpCode.ShiftRightUnsigned, Operands: [LocalVariable sign, var source, Immediate { Value: 31 }] }
             && ReferenceEquals(source, index) && uses.TryGetValue(sign, out var signUses)
             && signUses.All(test => CollectBitTests(sign, test, booleanType, tests));
     }

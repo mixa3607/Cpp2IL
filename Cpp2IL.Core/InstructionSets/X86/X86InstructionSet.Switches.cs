@@ -114,14 +114,14 @@ public partial class X86InstructionSet
             if (!hasImageBase)
                 continue;
 
-            // Walk back from movIdx - 1 tracking idxReg back to `cmp cmpReg, maxCase; ja defaultTarget`
+            // Walk back from movIdx - 1 tracking idxReg back to `cmp cmpReg, maxCase; ja/jae defaultTarget`
             var trackedIdx = idxReg;
             var jaIdx = -1;
             var cmpPreIdx = -1;
             for (var k = movIdx - 1; k >= Math.Max(1, movIdx - 12); k--)
             {
                 var cur = x86Insns[k];
-                if (cur.Mnemonic == Mnemonic.Ja && cur.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
+                if (cur.Mnemonic is Mnemonic.Ja or Mnemonic.Jae && cur.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
                 {
                     jaIdx = k;
                     cmpPreIdx = k - 1;
@@ -179,7 +179,11 @@ public partial class X86InstructionSet
             if (CanonicalReg64(cmpInsn.Op0Register) != trackedIdx)
                 continue;
 
-            var maxCase = cmpInsn.GetImmediate(1);
+            var cmpLimit = cmpInsn.GetImmediate(1);
+            var isExclusiveBound = x86Insns[jaIdx].Mnemonic == Mnemonic.Jae;
+            if (isExclusiveBound && cmpLimit == 0)
+                continue;
+            var maxCase = isExclusiveBound ? cmpLimit - 1 : cmpLimit;
             if (maxCase == 0 || maxCase > 2048)
                 continue;
 

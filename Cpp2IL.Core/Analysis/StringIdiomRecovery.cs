@@ -471,7 +471,7 @@ public static class StringIdiomRecovery
     {
         limit = 0;
         if (carry is not LocalVariable { Register.Name: "CF" }
-            || Definition(carry, defs) is not { OpCode: OpCode.CheckLess, Operands: [_, var a, Immediate bound] }
+            || Definition(carry, defs) is not { OpCode: OpCode.CheckLess or OpCode.CheckLessUnsigned, Operands: [_, var a, Immediate bound] }
             || !ReferenceEquals(a, hash) || bound.Value is < int.MinValue or > uint.MaxValue
             || Definition(zero, defs) is not { OpCode: OpCode.CheckEqual, Operands: [_, var difference, Immediate { Value: 0 }] }
             || Definition(difference, defs) is not { OpCode: OpCode.Subtract, Operands: [_, var source, Immediate subtraction] }
@@ -486,7 +486,7 @@ public static class StringIdiomRecovery
     {
         index = length = null!;
         if (!TryBranch(block, out var condition, out yes, out no)
-            || Definition(condition, defs) is not { OpCode: OpCode.CheckGreaterOrEqual, Operands: [_, var i, var n] })
+            || Definition(condition, defs) is not { OpCode: OpCode.CheckGreaterOrEqual or OpCode.CheckGreaterOrEqualUnsigned, Operands: [_, var i, var n] })
             return false;
         (index, length) = (i, n);
         return true;

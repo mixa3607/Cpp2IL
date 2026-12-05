@@ -35,6 +35,8 @@ public partial class X86InstructionSet
                     Add(instruction.IP, ISIL.OpCode.ShiftLeft, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
                     break;
                 case Mnemonic.Shr: // unsigned shift
+                    Add(instruction.IP, ISIL.OpCode.ShiftRightUnsigned, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                    break;
                 case Mnemonic.Sar: // signed shift
                     Add(instruction.IP, ISIL.OpCode.ShiftRight, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
                     break;
@@ -59,7 +61,7 @@ public partial class X86InstructionSet
                         var dest = ConvertOperand(instruction, 0);
                         var bit = ConvertOperand(instruction, 1);
                         var temp = new ISIL.Register(null, "TEMP");
-                        Add(instruction.IP, ISIL.OpCode.ShiftRight, temp, dest, bit);
+                        Add(instruction.IP, ISIL.OpCode.ShiftRightUnsigned, temp, dest, bit);
                         Add(instruction.IP, ISIL.OpCode.And, new ISIL.Register(null, "CF"), temp, Imm(1));
                         if (instruction.Mnemonic == Mnemonic.Bt)
                             break;
@@ -67,7 +69,7 @@ public partial class X86InstructionSet
                         Add(instruction.IP, ISIL.OpCode.ShiftLeft, temp, Imm(1), bit);
                         if (instruction.Mnemonic == Mnemonic.Btr)
                         {
-                            Add(instruction.IP, ISIL.OpCode.Not, temp, temp);
+                            Add(instruction.IP, ISIL.OpCode.BitwiseNot, temp, temp);
                             Add(instruction.IP, ISIL.OpCode.And, dest, dest, temp);
                         }
                         else
@@ -77,7 +79,7 @@ public partial class X86InstructionSet
                         break;
                     }
                 case Mnemonic.Not:
-                    Add(instruction.IP, ISIL.OpCode.Not, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0));
+                    Add(instruction.IP, ISIL.OpCode.BitwiseNot, ConvertOperand(instruction, 0), ConvertOperand(instruction, 0));
                     break;
                 case Mnemonic.Neg: // dest := -dest
                     {
@@ -103,6 +105,8 @@ public partial class X86InstructionSet
                 case Mnemonic.Imul:
                     if (instruction.OpCount == 1)
                     {
+                        var isUnsigned = instruction.Mnemonic == Mnemonic.Mul;
+                        var shiftRightOp = isUnsigned ? ISIL.OpCode.ShiftRightUnsigned : ISIL.OpCode.ShiftRight;
                         int opSize = instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetSize() : instruction.MemorySize.GetSize();
                         switch (opSize) // TODO: I don't know how to work with dual registers here, I left hints though
                         {
@@ -114,15 +118,41 @@ public partial class X86InstructionSet
                                 var temp = new ISIL.Register(null, "TEMP");
                                 Add(instruction.IP, ISIL.OpCode.Multiply, temp, Register.AX.MakeIndependent(), ConvertOperand(instruction, 0));
                                 Add(instruction.IP, ISIL.OpCode.Move, Register.AX.MakeIndependent(), temp);
-                                Add(instruction.IP, ISIL.OpCode.ShiftRight, Register.DX.MakeIndependent(), temp, Imm(16));
+                                Add(instruction.IP, shiftRightOp, Register.DX.MakeIndependent(), temp, Imm(16));
                                 return true;
                             }
                             case 4: // Op0 * EAX -> EDX:EAX
                             {
+                                var eax = Register.EAX.MakeIndependent();
+                                var edx = Register.EDX.MakeIndependent();
+                                var op0 = ConvertOperand(instruction, 0);
                                 var temp = new ISIL.Register(null, "TEMP");
-                                Add(instruction.IP, ISIL.OpCode.Multiply, temp, Register.EAX.MakeIndependent(), ConvertOperand(instruction, 0));
-                                Add(instruction.IP, ISIL.OpCode.Move, Register.EAX.MakeIndependent(), temp);
-                                Add(instruction.IP, ISIL.OpCode.ShiftRight, Register.EDX.MakeIndependent(), temp, Imm(32));
+                                if (context?.AppContext.SystemTypes is { } types)
+                                {
+                                    var narrowType = isUnsigned ? types.SystemUInt32Type : types.SystemInt32Type;
+                                    var wideType = isUnsigned ? types.SystemUInt64Type : types.SystemInt64Type;
+                                    var narrowLeft = new ISIL.Register(null, "TEMP_MUL_L32");
+                                    var narrowRight = new ISIL.Register(null, "TEMP_MUL_R32");
+                                    var wideLeft = new ISIL.Register(null, "TEMP_MUL_L");
+                                    var wideRight = new ISIL.Register(null, "TEMP_MUL_R");
+                                    var high = new ISIL.Register(null, "TEMP_MUL_HI");
+                                    Add(instruction.IP, ISIL.OpCode.NumericConvert, narrowLeft, narrowType, eax);
+                                    Add(instruction.IP, ISIL.OpCode.NumericConvert, narrowRight, narrowType, op0);
+                                    Add(instruction.IP, ISIL.OpCode.NumericConvert, wideLeft, wideType, narrowLeft);
+                                    Add(instruction.IP, ISIL.OpCode.NumericConvert, wideRight, wideType, narrowRight);
+                                    var product = Add(instruction.IP, ISIL.OpCode.Multiply, temp, wideLeft, wideRight);
+                                    product.ResultTypeHint = wideType;
+                                    Add(instruction.IP, ISIL.OpCode.NumericConvert, eax, narrowType, temp);
+                                    var shifted = Add(instruction.IP, shiftRightOp, high, temp, Imm(32));
+                                    shifted.ResultTypeHint = wideType;
+                                    Add(instruction.IP, ISIL.OpCode.NumericConvert, edx, narrowType, high);
+                                }
+                                else
+                                {
+                                    Add(instruction.IP, ISIL.OpCode.Multiply, temp, eax, op0);
+                                    Add(instruction.IP, ISIL.OpCode.Move, eax, temp);
+                                    Add(instruction.IP, shiftRightOp, edx, temp, Imm(32));
+                                }
                                 return true;
                             }
                             case 8: // Op0 * RAX -> RDX:RAX
@@ -143,6 +173,7 @@ public partial class X86InstructionSet
                 case Mnemonic.Idiv:
                 case Mnemonic.Div:
                     {
+                        var isUnsigned = instruction.Mnemonic == Mnemonic.Div;
                         var divisorSize = instruction.Op0Kind == OpKind.Register ? instruction.Op0Register.GetSize() : instruction.MemorySize.GetSize();
 
                         // the 8-bit form puts the remainder in AH, which we can't deal with
@@ -159,8 +190,8 @@ public partial class X86InstructionSet
 
                         Add(instruction.IP, ISIL.OpCode.Move, dividend, quotient);
                         Add(instruction.IP, ISIL.OpCode.Move, divisor, ConvertOperand(instruction, 0));
-                        Add(instruction.IP, ISIL.OpCode.Divide, quotient, dividend, divisor);
-                        Add(instruction.IP, ISIL.OpCode.Modulo, remainder, dividend, divisor);
+                        Add(instruction.IP, isUnsigned ? ISIL.OpCode.DivideUnsigned : ISIL.OpCode.Divide, quotient, dividend, divisor);
+                        Add(instruction.IP, isUnsigned ? ISIL.OpCode.ModuloUnsigned : ISIL.OpCode.Modulo, remainder, dividend, divisor);
                         break;
                     }
                 case Mnemonic.Sub:

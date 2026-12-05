@@ -10,7 +10,7 @@ namespace Cpp2IL.Core.Tests;
 
 public class FlagsAndCastsRecoveryTests
 {
-    [TestCase(false, OpCode.CheckGreater)]
+    [TestCase(false, OpCode.CheckGreaterUnsigned)]
     [TestCase(true, OpCode.CheckNotEqual)]
     public void SetAboveCombinesTheOriginalCarryAndZeroFlags(bool againstZero, OpCode expected)
     {
@@ -64,7 +64,7 @@ public class FlagsAndCastsRecoveryTests
     }
 
     [TestCase(0L, OpCode.CheckEqual)]
-    [TestCase(7L, OpCode.CheckLessOrEqual)]
+    [TestCase(7L, OpCode.CheckLessOrEqualUnsigned)]
     public void BelowOrEqualBranchUsesTheOriginalCompare(long immediate, OpCode expected)
     {
         var a = Local("rcx");

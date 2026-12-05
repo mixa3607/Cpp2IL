@@ -121,9 +121,22 @@ public class ISILControlFlowGraph
 
             // Fully detach the block so no remaining block keeps a dangling reference to it.
             // (A reachable block can have an unreachable predecessor; leaving that reference
-            // behind makes later passes such as dominator computation throw.)
+            // behind makes later passes such as dominator computation throw, and leaving its
+            // phi input behind shifts every subsequent predecessor's incoming value.)
             foreach (var successor in block.Successors)
-                successor.Predecessors.Remove(block);
+            {
+                int predIndex;
+                while ((predIndex = successor.Predecessors.IndexOf(block)) >= 0)
+                {
+                    foreach (var instruction in successor.Instructions)
+                    {
+                        if (instruction.OpCode == OpCode.Phi && instruction.Operands.Count == successor.Predecessors.Count + 1)
+                            instruction.RemoveOperandAt(predIndex + 1);
+                    }
+
+                    successor.Predecessors.RemoveAt(predIndex);
+                }
+            }
             foreach (var predecessor in block.Predecessors)
                 predecessor.Successors.Remove(block);
 

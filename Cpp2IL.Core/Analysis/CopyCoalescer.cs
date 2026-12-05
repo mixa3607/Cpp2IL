@@ -12,7 +12,7 @@ public static class CopyCoalescer
 {
     public static void Run(MethodAnalysisContext method)
     {
-        Run(method.ControlFlowGraph!);
+        Run(method.ControlFlowGraph!, method.ParameterLocals);
         RetagIntegerIndexes(method);
     }
 
@@ -39,7 +39,7 @@ public static class CopyCoalescer
 
             // Both sides of a comparison have one type; an Int32 side proves the other is the
             // integer it is compared with, not the float the register held earlier.
-            if (instruction.OpCode is >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual)
+            if (instruction.OpCode.IsComparison())
                 foreach (var operand in instruction.Operands)
                     if (operand is LocalVariable compared
                         && instruction.Operands.Any(other => !ReferenceEquals(other, compared) && IsInt32(other)))
@@ -66,7 +66,9 @@ public static class CopyCoalescer
         _ => false,
     };
 
-    public static void Run(ISILControlFlowGraph cfg)
+    public static void Run(ISILControlFlowGraph cfg) => Run(cfg, null);
+
+    public static void Run(ISILControlFlowGraph cfg, IEnumerable<LocalVariable>? parameterLocals)
     {
         var copies = FindSameSlotCopies(cfg);
         var escapedSlots = FindEscapedSlotGroups(cfg);
@@ -74,6 +76,7 @@ public static class CopyCoalescer
         if (copies.Count == 0 && escapedSlots.Count == 0)
             return;
 
+        var parameters = parameterLocals != null ? new HashSet<LocalVariable>(parameterLocals) : [];
         var candidates = new HashSet<LocalVariable>();
         foreach (var (destination, source, _) in copies)
         {
@@ -84,7 +87,7 @@ public static class CopyCoalescer
             candidates.UnionWith(group);
 
         var interference = BuildInterference(cfg, candidates);
-        var groups = new DisjointSet(candidates);
+        var groups = new DisjointSet(candidates, parameters);
 
         foreach (var group in escapedSlots)
         {
@@ -96,7 +99,7 @@ public static class CopyCoalescer
                 // Two versions of an escaped slot can be live at the same time, for example the
                 // value before and after an `out` call. Merging those would make one overwrite
                 // the other, so they keep separate storage.
-                if (a == b || !CanShareStorage(a, b) || Interferes(interference, groups, a, b))
+                if (a == b || !CanShareStorage(a, b) || BothCarryParameter(groups, a, b) || Interferes(interference, groups, a, b))
                     continue;
 
                 groups.Union(a, b);
@@ -108,7 +111,7 @@ public static class CopyCoalescer
             var a = groups.Find(destination);
             var b = groups.Find(source);
 
-            if (a == b || !CanShareStorage(a, b) || Interferes(interference, groups, a, b))
+            if (a == b || !CanShareStorage(a, b) || BothCarryParameter(groups, a, b) || Interferes(interference, groups, a, b))
                 continue;
 
             groups.Union(a, b);
@@ -116,6 +119,9 @@ public static class CopyCoalescer
 
         Rewrite(cfg, groups);
     }
+
+    private static bool BothCarryParameter(DisjointSet groups, LocalVariable a, LocalVariable b) =>
+        groups.IsParameter(a) && groups.IsParameter(b);
 
     private static bool CanShareStorage(LocalVariable a, LocalVariable b)
     {
@@ -312,32 +318,11 @@ public static class CopyCoalescer
 
         foreach (var operand in instruction.Operands)
         {
-            switch (operand)
-            {
-                case LocalVariable local when !ReferenceEquals(local, defined):
-                    yield return local;
-                    break;
-                case MemoryOperand memory:
-                    if (memory.Base is LocalVariable memoryBase)
-                        yield return memoryBase;
-                    if (memory.Index is LocalVariable memoryIndex)
-                        yield return memoryIndex;
-                    break;
-                case FieldReference field:
-                    yield return field.Local;
-                    break;
-                case ArrayAccess array:
-                    yield return array.Array;
-                    if (array.Index is LocalVariable arrayIndex)
-                        yield return arrayIndex;
-                    break;
-                case ArrayLength length:
-                    yield return length.Array;
-                    break;
-                case AddressOf { Target: LocalVariable addressed }:
-                    yield return addressed;
-                    break;
-            }
+            if (ReferenceEquals(operand, defined))
+                continue;
+
+            foreach (var local in Instruction.EnumerateLocals(operand, includeStaticFieldReceivers: true))
+                yield return local;
         }
     }
 
@@ -349,33 +334,9 @@ public static class CopyCoalescer
             {
                 for (var i = 0; i < instruction.Operands.Count; i++)
                 {
-                    switch (instruction.Operands[i])
-                    {
-                        case LocalVariable local:
-                            instruction.SetOperand(i, groups.Find(local));
-                            break;
-                        case MemoryOperand memory:
-                            if (memory.Base is LocalVariable memoryBase)
-                                memory.Base = groups.Find(memoryBase);
-                            if (memory.Index is LocalVariable memoryIndex)
-                                memory.Index = groups.Find(memoryIndex);
-                            instruction.SetOperand(i, memory); // MemoryOperand is a struct, write the copy back
-                            break;
-                        case FieldReference field:
-                            field.Local = groups.Find(field.Local);
-                            break;
-                        case ArrayAccess array:
-                            array.Array = groups.Find(array.Array);
-                            if (array.Index is LocalVariable arrayIndex)
-                                array.Index = groups.Find(arrayIndex);
-                            break;
-                        case ArrayLength length:
-                            length.Array = groups.Find(length.Array);
-                            break;
-                        case AddressOf { Target: LocalVariable addressed } addressOf:
-                            addressOf.Target = groups.Find(addressed);
-                            break;
-                    }
+                    var rewritten = RewriteOperand(instruction.Operands[i], groups);
+                    if (!ReferenceEquals(rewritten, instruction.Operands[i]) || rewritten is MemoryOperand)
+                        instruction.SetOperand(i, rewritten);
                 }
             }
 
@@ -394,10 +355,43 @@ public static class CopyCoalescer
         }
     }
 
-    private class DisjointSet(IEnumerable<LocalVariable> locals)
+    private static IOperand RewriteOperand(IOperand operand, DisjointSet groups)
+    {
+        switch (operand)
+        {
+            case LocalVariable local:
+                return groups.Find(local);
+            case MemoryOperand memory:
+                if (memory.Base != null)
+                    memory.Base = RewriteOperand(memory.Base, groups);
+                if (memory.Index != null)
+                    memory.Index = RewriteOperand(memory.Index, groups);
+                return memory;
+            case FieldReference field:
+                field.Local = groups.Find(field.Local);
+                return field;
+            case ArrayAccess array:
+                array.Array = groups.Find(array.Array);
+                if (array.Index != null)
+                    array.Index = RewriteOperand(array.Index, groups);
+                return array;
+            case ArrayLength length:
+                length.Array = groups.Find(length.Array);
+                return length;
+            case AddressOf addressOf:
+                addressOf.Target = RewriteOperand(addressOf.Target, groups);
+                return addressOf;
+            default:
+                return operand;
+        }
+    }
+
+    private class DisjointSet(IEnumerable<LocalVariable> locals, HashSet<LocalVariable> parameterLocals)
     {
         private readonly Dictionary<LocalVariable, LocalVariable> _parent = locals.ToDictionary(l => l, l => l);
         private readonly Dictionary<LocalVariable, List<LocalVariable>> _members = locals.ToDictionary(l => l, l => new List<LocalVariable> { l });
+
+        public bool IsParameter(LocalVariable local) => local.IsThis || parameterLocals.Contains(local);
 
         public LocalVariable Find(LocalVariable local)
         {
@@ -415,8 +409,15 @@ public static class CopyCoalescer
 
         public void Union(LocalVariable a, LocalVariable b)
         {
-            // keep whichever already carries a type
-            var (keep, drop) = a.Type != null || b.Type == null ? (a, b) : (b, a);
+            // Always preserve parameter identity (Name / IsThis) so IlGenerator keeps emitting
+            // ldarg/starg for the parameter; otherwise keep whichever already carries a type.
+            LocalVariable keep, drop;
+            if (IsParameter(a))
+                (keep, drop) = (a, b);
+            else if (IsParameter(b))
+                (keep, drop) = (b, a);
+            else
+                (keep, drop) = a.Type != null || b.Type == null ? (a, b) : (b, a);
 
             _parent[drop] = keep;
             _members[keep].AddRange(_members[drop]);

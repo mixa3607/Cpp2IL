@@ -37,6 +37,18 @@ public partial class X86InstructionSet
                 case Mnemonic.Andpd:
                 case Mnemonic.Orps:
                 case Mnemonic.Orpd:
+                case Mnemonic.Pxor:
+                case Mnemonic.Pand:
+                case Mnemonic.Por:
+                case Mnemonic.Vxorps:
+                case Mnemonic.Vxorpd:
+                case Mnemonic.Vandps:
+                case Mnemonic.Vandpd:
+                case Mnemonic.Vorps:
+                case Mnemonic.Vorpd:
+                case Mnemonic.Vpxor:
+                case Mnemonic.Vpand:
+                case Mnemonic.Vpor:
                     LiftPackedLogic(instruction);
                     break;
                 case Mnemonic.Mulss:
@@ -77,9 +89,13 @@ public partial class X86InstructionSet
                 case Mnemonic.Subss:
                 case Mnemonic.Addsd:
                 case Mnemonic.Subsd:
+                case Mnemonic.Vaddss:
+                case Mnemonic.Vsubss:
+                case Mnemonic.Vaddsd:
+                case Mnemonic.Vsubsd:
                     {
-                        var isSingle = instruction.Mnemonic is Mnemonic.Addss or Mnemonic.Subss;
-                        var isSub = instruction.Mnemonic is Mnemonic.Subss or Mnemonic.Subsd;
+                        var isSingle = instruction.Mnemonic is Mnemonic.Addss or Mnemonic.Subss or Mnemonic.Vaddss or Mnemonic.Vsubss;
+                        var isSub = instruction.Mnemonic is Mnemonic.Subss or Mnemonic.Subsd or Mnemonic.Vsubss or Mnemonic.Vsubsd;
                         // Addss and subss are just floating point add/sub, but we don't need to handle the stack stuff
                         // But we do need to handle 2 vs 3 operand forms
                         ISIL.IOperand dest;
@@ -111,10 +127,14 @@ public partial class X86InstructionSet
                     }
                 case Mnemonic.Shufps: // Packed Interleave Shuffle of Quadruplets of Single Precision Floating-Point Values
                     {
-                        // DEST = shuffle(DEST, SRC, imm8): every lane is replaced, and only the low
-                        // one is ever consumed on its own. PlanPackedExtractions names that lane when
-                        // it can trace it, which is the only case the lifter can model; otherwise the
-                        // destination keeps the value it already held rather than a fabricated one.
+                        // DEST = shuffle(DEST, SRC, imm8): PlanPackedExtractions handles every
+                        // traceable lane extraction before we get here. When imm8's low two bits
+                        // select lane 0 of DEST (e.g., broadcast shufps xmm0, xmm0, 0), the low
+                        // scalar lane is unchanged; otherwise leaving it as a Nop silently keeps
+                        // the wrong lane, so report NotImplemented instead.
+                        if ((instruction.Immediate8 & 3) != 0)
+                            return false;
+
                         Add(instruction.IP, ISIL.OpCode.Nop);
                         break;
                     }
@@ -210,34 +230,68 @@ public partial class X86InstructionSet
         {
             var operation = instruction.Mnemonic switch
             {
-                Mnemonic.Xorps or Mnemonic.Xorpd => ISIL.OpCode.Xor,
-                Mnemonic.Andps or Mnemonic.Andpd => ISIL.OpCode.And,
+                Mnemonic.Xorps or Mnemonic.Xorpd or Mnemonic.Pxor
+                    or Mnemonic.Vxorps or Mnemonic.Vxorpd or Mnemonic.Vpxor => ISIL.OpCode.Xor,
+                Mnemonic.Andps or Mnemonic.Andpd or Mnemonic.Pand
+                    or Mnemonic.Vandps or Mnemonic.Vandpd or Mnemonic.Vpand => ISIL.OpCode.And,
                 _ => ISIL.OpCode.Or
             };
             var dest = ConvertOperand(instruction, 0);
-            var source = ConvertOperand(instruction, 1);
-            if (operation == ISIL.OpCode.Xor && Equals(dest, source))
+            var isVexThreeOp = instruction.OpCount == 3;
+            var leftIndex = isVexThreeOp ? 1 : 0;
+            var rightIndex = isVexThreeOp ? 2 : 1;
+            var left = isVexThreeOp ? ConvertOperand(instruction, 1) : dest;
+            var right = ConvertOperand(instruction, rightIndex);
+            if (operation == ISIL.OpCode.Xor && Equals(left, right))
             {
                 Add(instruction.IP, ISIL.OpCode.Move, dest, Imm(0));
                 return;
             }
 
-            if (TryGetPackedMask(instruction, source, out var bytes))
-            {
-                var single = instruction.Mnemonic is Mnemonic.Xorps or Mnemonic.Andps;
-                if (operation == ISIL.OpCode.Xor && IsSignFlipMask(bytes, single))
-                {
-                    var negate = Add(instruction.IP, ISIL.OpCode.Negate, dest, dest);
-                    negate.ResultTypeHint = FloatingType(context?.AppContext, single);
-                    return;
-                }
+            if (TryLiftPackedMaskOp(instruction, operation, dest, left, rightIndex, right)
+                || TryLiftPackedMaskOp(instruction, operation, dest, right, leftIndex, left))
+                return;
 
-                if (operation == ISIL.OpCode.And && IsAbsoluteValueMask(bytes, single)
-                    && TryEmitMathCall(instruction.IP, single ? "fabsf" : "fabs", dest, dest))
-                    return;
+            Add(instruction.IP, operation, dest, left, right);
+        }
+
+        private bool TryLiftPackedMaskOp(Instruction instruction, ISIL.OpCode operation,
+            ISIL.IOperand dest, ISIL.IOperand value, int maskOperandIndex, ISIL.IOperand maskOperand)
+        {
+            if (operation == ISIL.OpCode.Or || !TryGetPackedMask(instruction, maskOperandIndex, maskOperand, out var bytes))
+                return false;
+
+            var isGenericInt = instruction.Mnemonic is Mnemonic.Pxor or Mnemonic.Pand or Mnemonic.Vpxor or Mnemonic.Vpand;
+            var prefersSingle = instruction.Mnemonic is Mnemonic.Xorps or Mnemonic.Andps or Mnemonic.Vxorps or Mnemonic.Vandps;
+
+            bool? matchedSingle = null;
+            if (operation == ISIL.OpCode.Xor)
+            {
+                if (isGenericInt)
+                    matchedSingle = IsSignFlipMask(bytes, true) ? true : IsSignFlipMask(bytes, false) ? false : null;
+                else if (IsSignFlipMask(bytes, prefersSingle))
+                    matchedSingle = prefersSingle;
+
+                if (matchedSingle is { } single)
+                {
+                    var negate = Add(instruction.IP, ISIL.OpCode.Negate, dest, value);
+                    negate.ResultTypeHint = FloatingType(context?.AppContext, single);
+                    return true;
+                }
+            }
+            else if (operation == ISIL.OpCode.And)
+            {
+                if (isGenericInt)
+                    matchedSingle = IsAbsoluteValueMask(bytes, true) ? true : IsAbsoluteValueMask(bytes, false) ? false : null;
+                else if (IsAbsoluteValueMask(bytes, prefersSingle))
+                    matchedSingle = prefersSingle;
+
+                if (matchedSingle is { } single
+                    && TryEmitMathCall(instruction.IP, single ? "fabsf" : "fabs", dest, value))
+                    return true;
             }
 
-            Add(instruction.IP, operation, dest, dest, source);
+            return false;
         }
 
         /// <summary>
@@ -246,19 +300,23 @@ public partial class X86InstructionSet
         /// literal. MSVC hoists the load of a mask that is used more than once, so the register
         /// form has to be recognised too.
         /// </summary>
-        private bool TryGetPackedMask(Instruction instruction, ISIL.IOperand source, out ReadOnlySpan<byte> bytes)
+        private bool TryGetPackedMask(Instruction instruction, int operandIndex, ISIL.IOperand operand, out ReadOnlySpan<byte> bytes)
         {
-            if (source is ISIL.MemoryOperand { IsConstant: true } memory && TryReadReadOnlyConstant(memory.Addend, out bytes))
+            if (operand is ISIL.MemoryOperand { IsConstant: true } memory && TryReadReadOnlyConstant(memory.Addend, out bytes))
                 return true;
 
             bytes = default;
-            if (instruction.Op1Kind != OpKind.Register || instruction.Op1Register > Register.XMM15
+            if (instruction.GetOpKind(operandIndex) != OpKind.Register)
+                return false;
+
+            var opRegister = instruction.GetOpRegister(operandIndex);
+            if (opRegister < Register.XMM0 || opRegister > Register.XMM15
                 || PackedMaskFacts() is not { } facts
                 || !facts.TryGetValue(instruction.IP, out var held))
                 return false;
 
             foreach (var (register, address) in held)
-                if (register == instruction.Op1Register)
+                if (register == opRegister)
                     return TryReadReadOnlyConstant(address, out bytes);
 
             return false;
@@ -352,6 +410,7 @@ public partial class X86InstructionSet
 
         private bool LoadsPackedMask(Instruction instruction)
             => instruction.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu
+                   or Mnemonic.Vmovaps or Mnemonic.Vmovups or Mnemonic.Vmovdqa or Mnemonic.Vmovdqu
                && instruction.Op0Kind == OpKind.Register && ReadsConstant(instruction)
                && TryReadReadOnlyConstant(unchecked((long)ConstantAddress(instruction)), out var bytes)
                && IsPackedMask(bytes);
@@ -381,6 +440,7 @@ public partial class X86InstructionSet
                     facts.RemoveAll(fact => fact.Register.GetFullRegister() == used.Register.GetFullRegister());
 
             if (instruction.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu
+                    or Mnemonic.Vmovaps or Mnemonic.Vmovups or Mnemonic.Vmovdqa or Mnemonic.Vmovdqu
                 && instruction.Op0Kind == OpKind.Register)
             {
                 if (ReadsConstant(instruction)

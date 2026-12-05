@@ -101,7 +101,7 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
         for (var index = 0; index < instructions.Count; index++)
         {
             var instruction = instructions[index];
-            if (instruction.OpCode is < OpCode.CheckEqual or > OpCode.CheckLessOrEqual
+            if (!instruction.OpCode.IsComparison()
                 || !instruction.Operands.Any(operand => operand is Immediate { Value: 0 }))
                 continue;
 

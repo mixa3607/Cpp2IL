@@ -1,5 +1,7 @@
+using System;
 using System.Collections.Generic;
 using Cpp2IL.Core.Model.Contexts;
+using Cpp2IL.Core.Utils;
 using Iced.Intel;
 
 namespace Cpp2IL.Core.InstructionSets;
@@ -81,8 +83,23 @@ public partial class X86InstructionSet
             plan ??= new SwitchPlan();
             if (!plan.PreCaptures.TryGetValue(startIdx, out var list))
                 plan.PreCaptures[startIdx] = list = [];
-            list.Add((switchReg, new ISIL.Register(null, swHint.Reg)));
+            list.Add((switchReg, new ISIL.Register(null, NormalizeSwitchRegister(swHint.Reg))));
             plan.JmpCascades[jmpIdx] = (switchReg, defaultTarget, pairs);
         }
+    }
+
+    internal static string NormalizeSwitchRegister(string registerName)
+    {
+        if (string.IsNullOrWhiteSpace(registerName))
+            return registerName;
+
+        if (Enum.TryParse<Register>(registerName, ignoreCase: true, out var icedRegister) && icedRegister != Register.None)
+            return X86Utils.GetRegisterName(icedRegister);
+
+        var lower = registerName.ToLowerInvariant();
+        if (lower.Length >= 3 && lower[0] == 'r' && char.IsDigit(lower[1]) && lower[^1] is 'b' or 'w' or 'd')
+            return lower[..^1];
+
+        return X86Utils.UpscaleRegisters(lower);
     }
 }

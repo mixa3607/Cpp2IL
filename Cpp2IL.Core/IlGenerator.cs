@@ -57,8 +57,9 @@ public static partial class IlGenerator
 
         definition.CilMethodBody = body;
 
-        var locals = MapLocals(context, body, module.CorLibTypeFactory);
-        EmitBlocks(context, definition, locals, writeLine);
+        var blocks = OrderedBlocks(context.ControlFlowGraph!);
+        var locals = MapLocals(context, body, module.CorLibTypeFactory, blocks);
+        EmitBlocks(context, definition, locals, writeLine, blocks);
 
         try
         {
@@ -71,41 +72,45 @@ public static partial class IlGenerator
         }
     }
 
-    private static Dictionary<LocalVariable, CilLocalVariable> MapLocals(MethodAnalysisContext context,
-        CilMethodBody body, CorLibTypeFactory factory)
+    private static List<Block> OrderedBlocks(ISILControlFlowGraph cfg)
     {
-        // Make sure context.Locals actually has all locals (idk why it doesn't sometimes)
-        foreach (var operand in context.ControlFlowGraph!.Instructions.SelectMany(i => i.Operands))
+        var reachable = new HashSet<Block>();
+        var queue = new Queue<Block>();
+        if (reachable.Add(cfg.EntryBlock))
+            queue.Enqueue(cfg.EntryBlock);
+
+        while (queue.Count > 0)
         {
-            LocalVariable? local = null;
+            var current = queue.Dequeue();
+            foreach (var successor in current.Successors)
+                if (reachable.Add(successor))
+                    queue.Enqueue(successor);
+        }
 
-            if (operand is FieldReference field)
-                local = field.Local;
+        var blocks = cfg.Blocks
+            .Where(block => block != cfg.ExitBlock && block != cfg.EntryBlock && reachable.Contains(block))
+            .ToList();
 
-            if (operand is LocalVariable local2)
-                local = local2;
+        if (cfg.EntryBlock.Instructions.Count > 0)
+            blocks.Insert(0, cfg.EntryBlock);
+        else if (cfg.EntryBlock.Successors.FirstOrDefault() is { } entry && blocks.Remove(entry))
+            blocks.Insert(0, entry);
 
-            if (operand is MemoryOperand memory && memory.Base is LocalVariable local3)
-                local = local3;
+        return blocks;
+    }
 
-            var elementOperand = operand is AddressOf { Target: ArrayAccess elementAddress } ? elementAddress : operand;
-
-            if (elementOperand is ArrayAccess arrayAccess)
+    private static Dictionary<LocalVariable, CilLocalVariable> MapLocals(MethodAnalysisContext context,
+        CilMethodBody body, CorLibTypeFactory factory, List<Block> blocks)
+    {
+        var knownLocals = new HashSet<LocalVariable>(context.Locals);
+        // Make sure context.Locals actually has all locals referenced by emitted blocks
+        foreach (var operand in blocks.SelectMany(b => b.Instructions).SelectMany(i => i.Operands))
+        {
+            foreach (var local in Instruction.EnumerateLocals(operand, includeStaticFieldReceivers: true))
             {
-                local = arrayAccess.Array;
-
-                if (arrayAccess.Index is LocalVariable index && !context.Locals.Contains(index))
-                    context.Locals.Add(index);
+                if (knownLocals.Add(local))
+                    context.Locals.Add(local);
             }
-
-            if (operand is ArrayLength arrayLength)
-                local = arrayLength.Array;
-
-            if (operand is AddressOf { Target: LocalVariable addressed })
-                local = addressed;
-
-            if (local != null && !context.Locals.Contains(local))
-                context.Locals.Add(local);
         }
 
         // Map ISIL locals to IL
@@ -129,7 +134,7 @@ public static partial class IlGenerator
     }
 
     private static void EmitBlocks(MethodAnalysisContext context, MethodDefinition definition,
-        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine, List<Block> blocks)
     {
         var cfg = context.ControlFlowGraph!;
         var body = definition.CilMethodBody!;
@@ -137,13 +142,8 @@ public static partial class IlGenerator
         var instructionEntries = new Dictionary<Instruction, int>();
         var blockEntries = new Dictionary<Block, int>();
         var branches = new List<(CilInstruction Branch, IOperand? Target)>();
-        var blocks = cfg.Blocks.Where(block => block != cfg.ExitBlock && block != cfg.EntryBlock).ToList();
 
-        if (cfg.EntryBlock.Instructions.Count > 0)
-            blocks.Insert(0, cfg.EntryBlock);
-        else if (cfg.EntryBlock.Successors.FirstOrDefault() is { } entry && blocks.Remove(entry))
-            blocks.Insert(0, entry);
-        else
+        if (blocks.Count == 0)
             branches.Add((instructions.Add(CilOpCodes.Br, new CilInstructionLabel()), cfg.ExitBlock));
 
         foreach (var block in blocks)
@@ -154,7 +154,7 @@ public static partial class IlGenerator
             foreach (var instruction in block.Instructions)
             {
                 instructionEntries.Add(instruction, instructions.Count);
-                GenerateInstructions(instruction, context, definition, locals, writeLine);
+                GenerateInstructions(instruction, context, definition, locals, writeLine, blocks);
 
                 if (instruction.OpCode is OpCode.Jump or OpCode.ConditionalJump)
                     branches.Add((instructions[^1], instruction.Operands[0]));

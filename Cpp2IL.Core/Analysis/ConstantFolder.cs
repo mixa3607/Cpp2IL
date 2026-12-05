@@ -30,7 +30,9 @@ public static class ConstantFolder
     {
         // Unary constant folds.
         if (instruction is { OpCode: OpCode.Not, Operands: [_, Immediate n] })
-            return ToConstant(instruction, ~n.Value);
+            return ToConstant(instruction, n.Value == 0 ? 1 : 0);
+        if (instruction is { OpCode: OpCode.BitwiseNot, Operands: [_, Immediate bn] })
+            return ToConstant(instruction, ~bn.Value);
         if (instruction is { OpCode: OpCode.Negate, Operands: [_, Immediate m] })
             return ToConstant(instruction, -m.Value);
 
@@ -102,6 +104,7 @@ public static class ConstantFolder
                 case OpCode.Xor: return ToConstant(instruction, a ^ b);
                 case OpCode.ShiftLeft: return ToConstant(instruction, a << (int)(b & 0x3F));
                 case OpCode.ShiftRight: return ToConstant(instruction, a >> (int)(b & 0x3F));
+                case OpCode.ShiftRightUnsigned: return ToConstant(instruction, unchecked((long)((ulong)a >> (int)(b & 0x3F))));
                 case OpCode.Add when IsIntegerArithmetic(instruction): return ToConstant(instruction, unchecked(a + b));
                 case OpCode.Subtract when IsIntegerArithmetic(instruction): return ToConstant(instruction, unchecked(a - b));
                 case OpCode.Multiply when IsIntegerArithmetic(instruction): return ToConstant(instruction, unchecked(a * b));
@@ -143,6 +146,7 @@ public static class ConstantFolder
                 return Constant(instruction.Operands[2]) == 0 && ToMove(instruction, instruction.Operands[1]);
             case OpCode.ShiftLeft:
             case OpCode.ShiftRight:
+            case OpCode.ShiftRightUnsigned:
                 return Constant(instruction.Operands[2]) == 0 && ToMove(instruction, instruction.Operands[1]);
         }
 

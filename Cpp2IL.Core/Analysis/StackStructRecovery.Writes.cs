@@ -85,16 +85,18 @@ public static partial class StackStructRecovery
             if (writes.Count == 0)
                 continue;
 
-            changed |= CollapsePiecewiseCopy(method, type, offset, size, slot, writes);
+            var promotedWholeCopies = CollapsePiecewiseCopy(method, type, offset, size, slot, writes);
+            changed |= promotedWholeCopies.Count > 0;
 
             var laneWrites = writes
-                .Where(write => write.Instruction.OpCode == OpCode.Move && write.Instruction.Operands.Count == 2
+                .Where(write => !promotedWholeCopies.Contains(write.Instruction)
+                    && write.Instruction.OpCode == OpCode.Move && write.Instruction.Operands.Count == 2
                     && (write.Width > 0 && write.Width < size || write.WriteOffset > offset))
                 .ToList();
             if (laneWrites.Count == 0)
                 continue;
 
-            var rewritten = new List<(Block Block, int Index, Instruction Instruction, LocalVariable Destination, long WriteOffset, FieldAnalysisContext Field)>();
+            var rewritten = new List<(Block Block, int Index, Instruction Instruction, LocalVariable Destination, long WriteOffset, IReadOnlyList<FieldAnalysisContext> Chain)>();
             foreach (var write in laneWrites)
             {
                 var relativeOffset = write.WriteOffset - offset;
@@ -124,7 +126,7 @@ public static partial class StackStructRecovery
                 if (fieldSize != write.Width && !packedLeadingReference && !unknownInterior)
                     continue;
 
-                rewritten.Add((write.Block, write.Index, write.Instruction, write.Destination, write.WriteOffset, field));
+                rewritten.Add((write.Block, write.Index, write.Instruction, write.Destination, write.WriteOffset, chain));
             }
 
             if (rewritten.Count == 0)
@@ -144,9 +146,9 @@ public static partial class StackStructRecovery
 
                 var relativeOffset = (int)(write.WriteOffset - offset);
                 var value = write.Instruction.Operands[1];
-                write.Instruction.SetOperands(new FieldReference(write.Field, slot, relativeOffset), value);
+                write.Instruction.SetOperands(new FieldReference(write.Chain, slot, relativeOffset), value);
                 if (value is LocalVariable stored && stored.Type?.FullName == type.FullName)
-                    stored.Type = write.Field.FieldType;
+                    stored.Type = write.Chain[^1].FieldType;
                 RecordLaneWrite(method, write.Instruction, call);
                 changed = true;
             }
@@ -188,13 +190,17 @@ public static partial class StackStructRecovery
 
     // `movlps [slot], xmmN` plus `movss [slot+8], z` writes a Vector3 the way a whole-struct copy
     // from memory would, with the eight-byte half as one SIMD move. Put the value back as the
-    // single copy it represents, so the copied struct keeps its lanes.
-    private static bool CollapsePiecewiseCopy(MethodAnalysisContext method, TypeAnalysisContext type, long offset, long size,
+    // single copy it represents, so the copied struct keeps its lanes — but only nop the +8 write
+    // when it is provably `source`'s own offset-8 field, never when the caller wrote a distinct `.z`.
+    private static HashSet<Instruction> CollapsePiecewiseCopy(MethodAnalysisContext method, TypeAnalysisContext type, long offset, long size,
         LocalVariable slot, List<(Block Block, int Index, Instruction Instruction, LocalVariable Destination, long WriteOffset, int Width, IOperand Value)> writes)
     {
+        var promoted = new HashSet<Instruction>();
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
         if (size != 12 || GenericInstanceFieldLayout.ValueTypeSize(type, pointerSize) != 12)
-            return false;
+            return promoted;
+
+        var singleDefs = SingleDefinitions(method.ControlFlowGraph!);
 
         foreach (var head in writes)
         {
@@ -203,16 +209,63 @@ public static partial class StackStructRecovery
                 continue;
 
             var tail = writes.FirstOrDefault(write => ReferenceEquals(write.Block, head.Block)
-                && write.WriteOffset == offset + 8 && write.Width == 4
-                && (write.Value is FieldReference { Local: var fieldSource } && ReferenceEquals(fieldSource, source)
-                    || write.Value is LocalVariable tailSource && tailSource.Type?.FullName == "System.Single"));
+                && write.WriteOffset == offset + 8 && write.Width == 4);
             if (tail.Instruction == null)
                 continue;
 
-            head.Instruction.SetOperands(slot, source);
-            tail.Instruction.OpCode = OpCode.Nop;
-            tail.Instruction.SetOperands();
-            return true;
+            var tailIsSourceOffset8 = IsSourceOffset8Field(tail.Value, source, singleDefs);
+            if (tailIsSourceOffset8)
+            {
+                head.Instruction.SetOperands(slot, source);
+                tail.Instruction.OpCode = OpCode.Nop;
+                tail.Instruction.SetOperands();
+                promoted.Add(head.Instruction);
+                return promoted;
+            }
+
+            // A distinct `.z` write after the 8-byte copy (`v = source; v.z = customZ`): keep the
+            // whole-struct copy for `.x`/`.y` and preserve `tail` so it becomes `slot.z = customZ`.
+            if (tail.Index > head.Index)
+            {
+                head.Instruction.SetOperands(slot, source);
+                promoted.Add(head.Instruction);
+                return promoted;
+            }
+        }
+
+        return promoted;
+    }
+
+    private static Dictionary<LocalVariable, Instruction?> SingleDefinitions(ISILControlFlowGraph cfg)
+    {
+        var defs = new Dictionary<LocalVariable, Instruction?>();
+        foreach (var instruction in cfg.Instructions)
+        {
+            if (instruction.Destination is LocalVariable local)
+                defs[local] = defs.ContainsKey(local) ? null : instruction;
+        }
+        return defs;
+    }
+
+    private static bool IsSourceOffset8Field(IOperand operand, LocalVariable source,
+        Dictionary<LocalVariable, Instruction?> singleDefs)
+    {
+        var current = operand;
+        var visited = new HashSet<LocalVariable>();
+        for (var depth = 0; depth < 8; depth++)
+        {
+            if (current is FieldReference { Local: var fieldSource, Offset: 8 } && ReferenceEquals(fieldSource, source))
+                return true;
+
+            if (current is LocalVariable local && visited.Add(local)
+                && singleDefs.TryGetValue(local, out var def)
+                && def is { OpCode: OpCode.Move, Operands: [_, var inner] })
+            {
+                current = inner;
+                continue;
+            }
+
+            return false;
         }
 
         return false;

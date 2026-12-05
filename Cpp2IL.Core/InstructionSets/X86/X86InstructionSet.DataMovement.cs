@@ -14,12 +14,15 @@ public partial class X86InstructionSet
             switch (instruction.Mnemonic)
             {
                 case Mnemonic.Mov:
-                case Mnemonic.Movzx: // For all intents and purposes we don't care about zero-extending
-                case Mnemonic.Movsx: // move with sign-extendign
-                case Mnemonic.Movsxd: // same
+                case Mnemonic.Movsxd: // sign-extend 32->64 (used for pointer/array indexing)
                 case Mnemonic.Movd: // Mov but specifically dword
                 case Mnemonic.Movq: // Mov but specifically qword
                     Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
+                    break;
+                case Mnemonic.Movzx:
+                case Mnemonic.Movsx:
+                    if (!TryLiftRegisterExtension(instruction))
+                        Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertOperand(instruction, 1));
                     break;
                 case Mnemonic.Cvtdq2ps: // packed integer to packed single
                 case Mnemonic.Cvtps2pd: // packed single to packed double
@@ -50,12 +53,20 @@ public partial class X86InstructionSet
                     Add(instruction.IP, ISIL.OpCode.Move, ConvertOperand(instruction, 0), ConvertScalarFloatOperand(instruction, 1, instruction.Mnemonic == Mnemonic.Movss, context));
                     break;
                 case Mnemonic.Cbw: // AX := sign-extend AL
-                    Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, X86Utils.GetRegisterName(Register.AX)),
-                        new ISIL.Register(null, X86Utils.GetRegisterName(Register.AL)));
+                    if (context?.AppContext.SystemTypes is { } cbwTypes)
+                        Add(instruction.IP, ISIL.OpCode.NumericConvert, new ISIL.Register(null, X86Utils.GetRegisterName(Register.AX)),
+                            cbwTypes.SystemSByteType, new ISIL.Register(null, X86Utils.GetRegisterName(Register.AL)));
+                    else
+                        Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, X86Utils.GetRegisterName(Register.AX)),
+                            new ISIL.Register(null, X86Utils.GetRegisterName(Register.AL)));
                     break;
                 case Mnemonic.Cwde: // EAX := sign-extend AX
-                    Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, X86Utils.GetRegisterName(Register.EAX)),
-                        new ISIL.Register(null, X86Utils.GetRegisterName(Register.AX)));
+                    if (context?.AppContext.SystemTypes is { } cwdeTypes)
+                        Add(instruction.IP, ISIL.OpCode.NumericConvert, new ISIL.Register(null, X86Utils.GetRegisterName(Register.EAX)),
+                            cwdeTypes.SystemInt16Type, new ISIL.Register(null, X86Utils.GetRegisterName(Register.AX)));
+                    else
+                        Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, X86Utils.GetRegisterName(Register.EAX)),
+                            new ISIL.Register(null, X86Utils.GetRegisterName(Register.AX)));
                     break;
                 case Mnemonic.Cdqe: // RAX := sign-extend EAX
                     Add(instruction.IP, ISIL.OpCode.Move, new ISIL.Register(null, X86Utils.GetRegisterName(Register.RAX)),
@@ -204,6 +215,30 @@ public partial class X86InstructionSet
             };
 
             Add(instruction.IP, ISIL.OpCode.NumericConvert, ConvertOperand(instruction, 0), target, source);
+            return true;
+        }
+
+        // Register-to-register movzx/movsx narrows the canonicalized register to its low 8 or 16
+        // bits (e.g., `(byte)x`, `(sbyte)x`, `(ushort)x`, `(short)x`). Memory loads are left as
+        // Move so field resolution can keep bool/char/enum types intact.
+        private bool TryLiftRegisterExtension(Instruction instruction)
+        {
+            if (instruction.Op1Kind != OpKind.Register || context?.AppContext.SystemTypes is not { } types)
+                return false;
+
+            var target = (instruction.Mnemonic, instruction.Op1Register.GetSize()) switch
+            {
+                (Mnemonic.Movzx, 1) => types.SystemByteType,
+                (Mnemonic.Movzx, 2) => types.SystemUInt16Type,
+                (Mnemonic.Movsx, 1) => types.SystemSByteType,
+                (Mnemonic.Movsx, 2) => types.SystemInt16Type,
+                _ => null,
+            };
+
+            if (target == null)
+                return false;
+
+            Add(instruction.IP, ISIL.OpCode.NumericConvert, ConvertOperand(instruction, 0), target, ConvertOperand(instruction, 1));
             return true;
         }
     }

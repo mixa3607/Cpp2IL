@@ -181,10 +181,8 @@ public static class UnboxRecovery
                             || candidate.Instructions[i - 1].Destination != slot)
                             return null;
                     }
-                    else if (operand is MemoryOperand memory && (memory.Base == slot || memory.Index == slot)
-                        || operand is FieldReference field && field.Local == slot
-                        || operand is ArrayAccess array && (array.Array == slot || array.Index == slot)
-                        || operand == slot && instruction.Destination != slot)
+                    else if (!ReferenceEquals(operand, instruction.Destination)
+                        && Instruction.EnumerateLocals(operand, includeStaticFieldReceivers: true).Contains(slot))
                         return null;
                 }
             }

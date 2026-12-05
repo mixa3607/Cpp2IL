@@ -12,6 +12,22 @@ public static class BooleanFlagSimplifier
     public static void Run(MethodAnalysisContext method)
     {
         var booleanType = method.AppContext.SystemTypes.SystemBooleanType;
+        var byteType = method.AppContext.SystemTypes.SystemByteType;
+
+        // `sete al; movzx eax, al` and `call GetBool; movzx eax, al` zero-extend an already 0/1
+        // boolean into a register. Keep the result boolean instead of turning it into a byte cast.
+        foreach (var instruction in method.ControlFlowGraph!.Instructions)
+        {
+            if (instruction.OpCode == OpCode.NumericConvert
+                && instruction.Operands is [LocalVariable dest, TypeAnalysisContext target, LocalVariable { Type: { } srcType } src]
+                && target == byteType
+                && srcType == booleanType)
+            {
+                instruction.OpCode = OpCode.Move;
+                instruction.SetOperands(dest, src);
+                dest.Type = booleanType;
+            }
+        }
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {

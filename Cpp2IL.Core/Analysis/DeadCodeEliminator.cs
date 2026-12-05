@@ -92,50 +92,12 @@ public static class DeadCodeEliminator
 
         foreach (var operand in instruction.Operands)
         {
-            switch (operand)
-            {
-                case LocalVariable local when !ReferenceEquals(local, destination):
-                    yield return local;
-                    break;
-                case MemoryOperand memory:
-                    if (memory.Base is LocalVariable baseLocal)
-                        yield return baseLocal;
-                    if (memory.Index is LocalVariable indexLocal)
-                        yield return indexLocal;
-                    break;
-                // A static field access doesn't read the storage pointer it was resolved from, so that
-                // pointer (and the class load feeding it) is free to die.
-                case FieldReference { RootField.IsStatic: false, Local: { } fieldLocal }:
-                    yield return fieldLocal;
-                    break;
-                // Handing out a slot's address is a read of it as far as we can tell, whatever the callee then does with it.
-                case AddressOf { Target: LocalVariable addressed }:
-                    yield return addressed;
-                    break;
-                case AddressOf { Target: FieldReference { RootField.IsStatic: false, Local: { } fieldLocal } }:
-                    yield return fieldLocal;
-                    break;
-                case AddressOf { Target: ArrayAccess addressedElement }:
-                    foreach (var used in ArrayAccessLocals(addressedElement))
-                        yield return used;
-                    break;
-                case ArrayAccess access:
-                    foreach (var used in ArrayAccessLocals(access))
-                        yield return used;
-                    break;
-                case ArrayLength { Array: { } lengthArray }:
-                    yield return lengthArray;
-                    break;
-            }
+            if (ReferenceEquals(operand, destination))
+                continue;
+
+            foreach (var local in Instruction.EnumerateLocals(operand, includeStaticFieldReceivers: false))
+                yield return local;
         }
-    }
-
-    private static IEnumerable<LocalVariable> ArrayAccessLocals(ArrayAccess access)
-    {
-        yield return access.Array;
-
-        if (access.Index is LocalVariable index)
-            yield return index;
     }
 
     /// <summary>
@@ -146,11 +108,12 @@ public static class DeadCodeEliminator
         opCode switch
         {
             OpCode.Move or OpCode.Phi
-                or OpCode.Add or OpCode.Subtract or OpCode.Multiply or OpCode.Divide or OpCode.Modulo
-                or OpCode.ShiftLeft or OpCode.ShiftRight
+                or OpCode.Add or OpCode.Subtract or OpCode.Multiply
+                or OpCode.Divide or OpCode.DivideUnsigned or OpCode.Modulo or OpCode.ModuloUnsigned
+                or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
                 or OpCode.And or OpCode.Or or OpCode.Xor
-                or OpCode.Not or OpCode.Negate or OpCode.IsInst or OpCode.NumericConvert => true,
-            >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual => true,
+                or OpCode.Not or OpCode.BitwiseNot or OpCode.Negate or OpCode.IsInst or OpCode.NumericConvert => true,
+            _ when opCode.IsComparison() => true,
             _ => false
         };
 }

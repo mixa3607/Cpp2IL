@@ -208,16 +208,8 @@ public static class Simplifier
             return instruction.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0;
         }
 
-        private static IEnumerable<LocalVariable> ReferencedLocals(IOperand? operand) => operand switch
-        {
-            LocalVariable local => [local],
-            MemoryOperand memory => ReferencedLocals(memory.Base).Concat(ReferencedLocals(memory.Index)),
-            FieldReference field => field.RootField.IsStatic ? [] : [field.Local],
-            ArrayAccess array => ReferencedLocals(array.Index).Prepend(array.Array),
-            ArrayLength length => [length.Array],
-            AddressOf address => ReferencedLocals(address.Target),
-            _ => []
-        };
+        private static IEnumerable<LocalVariable> ReferencedLocals(IOperand? operand) =>
+            Instruction.EnumerateLocals(operand, includeStaticFieldReceivers: false);
 
         // Compound operands may be shared, so build a new operand instead of mutating it.
         private static IOperand? ReplaceOperand(IOperand operand, LocalVariable local, IOperand replacement)
@@ -233,9 +225,10 @@ public static class Simplifier
                     => new MemoryOperand(ReferenceEquals(memory.Base, local) ? source : memory.Base,
                         ReferenceEquals(memory.Index, local) ? source : memory.Index, memory.Addend, memory.Scale),
                 FieldReference field when !field.RootField.IsStatic && field.Local == local => new FieldReference(field.Chain, source, field.Offset),
-                ArrayAccess array when array.Array == local || ReferenceEquals(array.Index, local)
+                ArrayAccess array when array.GetType() == typeof(ArrayAccess)
+                    && (array.Array == local || ReplaceOperand(array.Index, local, source) != null)
                     => new ArrayAccess(array.Array == local ? source : array.Array,
-                        ReferenceEquals(array.Index, local) ? source : array.Index),
+                        ReplaceOperand(array.Index, local, source) ?? array.Index),
                 ArrayLength length when length.Array == local => new ArrayLength(source),
                 // &local refers to the storage itself; only a computed address can be rewritten.
                 AddressOf { Target: not LocalVariable } address when ReplaceOperand(address.Target, local, source) is { } target

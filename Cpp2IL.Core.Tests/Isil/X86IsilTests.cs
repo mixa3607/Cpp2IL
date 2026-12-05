@@ -51,7 +51,7 @@ public class X86IsilTests
             instructions.Add(new Instruction(index, opCode, Ops(operands)));
         
         Add(0, OpCode.Move, rax, new MemoryOperand(rcx, null, 0x48));
-        Add(1, OpCode.CheckLess, CF, rax, 0);
+        Add(1, OpCode.CheckLessUnsigned, CF, rax, 0);
         Add(2, OpCode.Subtract, TEMP1, rax, 0);
         Add(3, OpCode.Xor, TEMP2, rax, 0);
         Add(4, OpCode.Xor, TEMP3, rax, TEMP1);

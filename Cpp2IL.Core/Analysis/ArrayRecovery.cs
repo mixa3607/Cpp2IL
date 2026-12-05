@@ -241,7 +241,7 @@ public static partial class ArrayRecovery
         block.Instructions.Insert(block.Instructions.IndexOf(instruction),
             new Instruction(-1, OpCode.Move, pointer, new AddressOf(access)));
         var field = new FieldReference(chain, pointer, (int)offset);
-        if (instruction.OpCode is OpCode.Move or (>= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual))
+        if (instruction.OpCode == OpCode.Move || instruction.OpCode.IsComparison())
         {
             instruction.SetOperand(operandIndex, field);
 
@@ -291,7 +291,7 @@ public static partial class ArrayRecovery
     private static IReadOnlyList<FieldAnalysisContext>? StructElementField(MethodAnalysisContext method,
         Instruction instruction, int operandIndex, TypeAnalysisContext elementType, long offset)
     {
-        if (operandIndex is 1 or 2 && instruction.OpCode is >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual)
+        if (operandIndex is 1 or 2 && instruction.OpCode.IsComparison())
         {
             var other = instruction.Operands[3 - operandIndex];
             var comparisonType = OperandType(other);

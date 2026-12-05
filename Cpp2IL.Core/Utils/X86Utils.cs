@@ -71,14 +71,10 @@ public static class X86Utils
         var virtStartNextFunc = appContext.GetAddressOfNextFunctionStart(ptr);
         if (appContext.IdaHints?.Functions.TryGetValue(ptr, out var idaEnd) == true && idaEnd > ptr)
         {
-            var clampedEnd = virtStartNextFunc > ptr ? Math.Min(virtStartNextFunc, idaEnd) : idaEnd;
-            var raLast = binary.MapVirtualAddressToRaw(clampedEnd - 1, false);
-            if (raLast >= rawAddr)
-            {
-                var idaEndRaw = raLast + 1;
-                if ((ulong)(idaEndRaw - rawAddr) == clampedEnd - ptr)
-                    virtStartNextFunc = clampedEnd;
-            }
+            var rawBinaryForHint = binary.GetRawBinaryContent();
+            var resolvedEnd = ResolveIdaFunctionEnd(rawBinaryForHint, rawAddr, ptr, idaEnd, virtStartNextFunc, appContext);
+            if (resolvedEnd > ptr)
+                virtStartNextFunc = resolvedEnd;
         }
 
         if (virtStartNextFunc == 0 || (isCaGen && virtStartNextFunc - ptr > 50000))
@@ -130,6 +126,76 @@ public static class X86Utils
         }
 
         return new BinarySlice(binary, (int)rawAddr, span.Length);
+    }
+
+    // IDA FLIRT can split a managed getter that starts with a 2-byte hotpatch NOP (`66 90`)
+    // from its contiguous body (e.g., `mov rax, [rcx+28h]; ret` matched as a CRT helper), leaving
+    // a fall-through function chunk. Follow contiguous non-managed IDA functions while control flow
+    // falls through, and refuse to clamp a managed function to a non-terminating IDA boundary.
+    internal static ulong ResolveIdaFunctionEnd(ReadOnlySpan<byte> rawBinary, long rawAddr, ulong ptr,
+        ulong idaEnd, ulong virtStartNextFunc, ApplicationAnalysisContext appContext)
+    {
+        var binary = appContext.Binary;
+        var hints = appContext.IdaHints!;
+        var candidateEnd = virtStartNextFunc > ptr ? Math.Min(virtStartNextFunc, idaEnd) : idaEnd;
+
+        for (var hops = 0; hops < 4; hops++)
+        {
+            var raLast = binary.MapVirtualAddressToRaw(candidateEnd - 1, false);
+            if (raLast < rawAddr || (ulong)(raLast + 1 - rawAddr) != candidateEnd - ptr)
+                return 0;
+
+            if (SliceTerminatesControlFlow(rawBinary.Slice((int)rawAddr, (int)(candidateEnd - ptr)), ptr, binary.is32Bit, hints))
+                return candidateEnd;
+
+            // Control flow falls through past candidateEnd. Follow a contiguous non-managed IDA
+            // function if one starts right there, stopping before the next known managed method.
+            if ((virtStartNextFunc == 0 || candidateEnd < virtStartNextFunc)
+                && hints.Functions.TryGetValue(candidateEnd, out var nextEnd)
+                && nextEnd > candidateEnd)
+            {
+                candidateEnd = virtStartNextFunc > ptr ? Math.Min(virtStartNextFunc, nextEnd) : nextEnd;
+                continue;
+            }
+
+            // Still falls through with no continuation in IDA hints: let the managed boundary win.
+            return virtStartNextFunc > ptr ? 0 : candidateEnd;
+        }
+
+        return virtStartNextFunc > ptr ? 0 : candidateEnd;
+    }
+
+    internal static bool SliceTerminatesControlFlow(ReadOnlySpan<byte> slice, ulong startVa, bool is32Bit, IdaHints hints)
+    {
+        if (slice.Length == 0)
+            return false;
+
+        var decoded = Disassemble(slice, startVa, is32Bit);
+        if (decoded.Count == 0)
+            return false;
+
+        var branchTargets = new HashSet<ulong>();
+        foreach (var insn in decoded)
+        {
+            if (insn.OpCount > 0 && insn.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64)
+                branchTargets.Add(insn.NearBranchTarget);
+        }
+
+        var idx = decoded.Count - 1;
+        while (idx > 0
+               && (decoded[idx].Mnemonic == Mnemonic.Nop || decoded[idx].Code == Code.Int3)
+               && !branchTargets.Contains(decoded[idx].IP))
+            idx--;
+
+        var last = decoded[idx];
+        return last.FlowControl switch
+        {
+            FlowControl.Return or FlowControl.UnconditionalBranch or FlowControl.IndirectBranch or FlowControl.Exception => true,
+            FlowControl.Interrupt => last.Code != Code.Int3 || idx > 0,
+            FlowControl.Call => last.Op0Kind is OpKind.NearBranch16 or OpKind.NearBranch32 or OpKind.NearBranch64
+                                && hints.Noreturn.Contains(last.NearBranchTarget),
+            _ => false,
+        };
     }
 
     private static bool TryFindJumpTableStart(ReadOnlySpan<byte> methodBytes, ulong methodPtr, ulong nextMethodPtr, ulong imageBase, out int startIndex, out List<ulong> jumpTableElements)

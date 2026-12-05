@@ -47,14 +47,13 @@ public class SimdLanePackingAndIcallStructsTests
     }
 
     [Test]
-    public void ShufpsWithoutATraceableLaneStillLifts()
+    public void ShufpsWithoutATraceableLaneReportsNotImplemented()
     {
-        // xorps xmm3,xmm3 leaves no load to trace for shufps xmm3,xmm1,1.
+        // xorps xmm3,xmm3 leaves no load to trace for shufps xmm3,xmm1,1 (selects lane 1).
         var instructions = Lift("0f57db" + "0fc6d901" + "c3");
 
-        Assert.That(instructions.Any(i => i.OpCode == OpCode.NotImplemented), Is.False);
+        Assert.That(instructions.Any(i => i.OpCode == OpCode.NotImplemented), Is.True);
         Assert.That(RegisterNames(instructions).Any(name => name.Contains("XMM_TEMP", StringComparison.Ordinal)), Is.False);
-        Assert.That(instructions.Any(i => i.OpCode == OpCode.Nop), Is.True);
     }
 
     [Test]

@@ -108,7 +108,7 @@ def export_hints(out_path):
                 for head in idautils.Heads(f_ea, end_ea):
                     insn = ida_ua.insn_t()
                     if ida_ua.decode_insn(insn, head) and not ida_idp.is_call_insn(insn):
-                        for xref in idautils.CodeRefsFrom(head, 0):
+                        for xref in idautils.CodeRefsFrom(head, 1):
                             if xref >= end_ea:
                                 branch_targets.add(xref)
                 for target in sorted(branch_targets):

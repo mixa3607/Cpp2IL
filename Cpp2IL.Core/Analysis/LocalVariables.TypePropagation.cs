@@ -177,15 +177,22 @@ public static partial class LocalVariables
                     changed |= PropagateArithmetic(instruction, method) || PropagateBinaryIntegerArithmetic(instruction, method)
                                || PropagateBooleanMask(instruction, method);
                     break;
-                case OpCode.Divide or OpCode.Modulo:
+                case OpCode.Divide or OpCode.DivideUnsigned or OpCode.Modulo or OpCode.ModuloUnsigned:
                     changed |= PropagateArithmetic(instruction, method) || PropagateIntegerResult(instruction, method);
                     break;
-                case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.Not or OpCode.Negate
-                    or OpCode.ShiftLeft or OpCode.ShiftRight:
+                case OpCode.Not:
+                    changed |= PropagateBooleanResult(instruction, method);
+                    break;
+                case OpCode.Negate:
+                    changed |= PropagateUnaryFloat(instruction, method) || PropagateIntegerResult(instruction, method);
+                    break;
+                case OpCode.And or OpCode.Or or OpCode.Xor or OpCode.BitwiseNot
+                    or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned:
                     changed |= PropagateIntegerResult(instruction, method) || PropagateBooleanResult(instruction, method)
                                || PropagateBooleanMask(instruction, method);
                     break;
-                case OpCode.CheckLess or OpCode.CheckLessOrEqual or OpCode.CheckGreater or OpCode.CheckGreaterOrEqual:
+                case OpCode.CheckLess or OpCode.CheckLessOrEqual or OpCode.CheckGreater or OpCode.CheckGreaterOrEqual
+                    or OpCode.CheckLessUnsigned or OpCode.CheckLessOrEqualUnsigned or OpCode.CheckGreaterUnsigned or OpCode.CheckGreaterOrEqualUnsigned:
                     changed |= PropagateComparisonOperands(method, instruction, ordered: true, Definitions(), EscapedLocals());
                     break;
                 case OpCode.CheckEqual or OpCode.CheckNotEqual:

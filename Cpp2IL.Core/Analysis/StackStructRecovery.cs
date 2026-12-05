@@ -158,16 +158,8 @@ public static partial class StackStructRecovery
         buffers.Clear();
     }
 
-    private static IEnumerable<LocalVariable> OperandLocals(IOperand operand) => operand switch
-    {
-        LocalVariable local => [local],
-        AddressOf address => OperandLocals(address.Target),
-        MemoryOperand memory => new[] { memory.Base, memory.Index }.OfType<LocalVariable>(),
-        FieldReference field => [field.Local],
-        ArrayAccess access => OperandLocals(access.Index).Prepend(access.Array),
-        ArrayLength length => [length.Array],
-        _ => []
-    };
+    private static IEnumerable<LocalVariable> OperandLocals(IOperand operand) =>
+        Instruction.EnumerateLocals(operand, includeStaticFieldReceivers: true);
 
     private static TypeAnalysisContext? OperandType(IOperand operand) => operand switch
     {

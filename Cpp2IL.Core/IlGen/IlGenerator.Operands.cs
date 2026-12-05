@@ -529,6 +529,18 @@ public static partial class IlGenerator
         Dictionary<LocalVariable, CilLocalVariable> locals)
     {
         var instructions = method.CilMethodBody!.Instructions;
+        if (local.IsThis)
+        {
+            // On a value-type instance method, arg 0 is already a managed pointer to 'this'.
+            if (local.Type?.IsValueType == true)
+                instructions.Add(CilOpCodes.Ldarg_0);
+            else if (method.Parameters.ThisParameter is { } thisParameter)
+                instructions.Add(CilOpCodes.Ldarga, thisParameter);
+            else
+                instructions.Add(CilOpCodes.Ldloca, locals[local]);
+            return;
+        }
+
         var parameter = method.Parameters.FirstOrDefault(p => p.Name == local.Name);
         if (parameter != null)
             instructions.Add(CilOpCodes.Ldarga, parameter);
@@ -564,7 +576,17 @@ public static partial class IlGenerator
         switch (operand)
         {
             case LocalVariable local:
-                instructions.Add(CilOpCodes.Stloc, locals[local]);
+                if (local.IsThis && method.Parameters.ThisParameter is { } thisParam)
+                {
+                    instructions.Add(CilOpCodes.Starg, thisParam);
+                    break;
+                }
+
+                var parameter = method.Parameters.FirstOrDefault(p => p.Name == local.Name);
+                if (parameter != null)
+                    instructions.Add(CilOpCodes.Starg, parameter);
+                else
+                    instructions.Add(CilOpCodes.Stloc, locals[local]);
                 break;
 
             case FieldReference field:

@@ -16,7 +16,8 @@ namespace Cpp2IL.Core;
 public static partial class IlGenerator
 {
     private static void GenerateInstructions(Instruction instruction, MethodAnalysisContext context,
-        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
+        MethodDefinition method, Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine,
+        List<Graphs.Block> orderedBlocks)
     {
         var body = method.CilMethodBody!;
         var instructions = body.Instructions;
@@ -52,7 +53,7 @@ public static partial class IlGenerator
                 // shares its address with the value itself, so the store reaches us as a write of a
                 // single field's type into the whole slot. Put the value in the matching field instead
                 // of overwriting the slot with a scalar.
-                if (TryEmitStructFieldStore(instruction, method, locals, writeLine))
+                if (TryEmitStructFieldStore(instruction, context, method, locals, writeLine))
                     break;
 
                 // stelem needs array and index before the value, so like stfld it can't go through LoadOperand/StoreToOperand.
@@ -103,7 +104,8 @@ public static partial class IlGenerator
                     instructions.Add(CilOpCodes.Newobj, directCtor.ToMethodDescriptor());
                     StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 }
-                else if (FindConstructorCall(context, instruction) is { Operands: [MethodAnalysisContext constructor, _, ..] } constructorCall)
+                else if (TryMatchConstructorCall(context, instruction, orderedBlocks, out var constructorCall, out var canHoist, out var canSink)
+                         && constructorCall.Operands is [MethodAnalysisContext constructor, _, ..])
                 {
                     // An inlined base constructor is often the only constructor call the allocation
                     // has, but the allocation itself names the concrete class it creates. Building
@@ -113,14 +115,26 @@ public static partial class IlGenerator
                     // Operands run [ctor, newObject, arguments..., methodInfo], so take only as many as
                     // the constructor declares (i.e. drop methodInfo)
                     var constructorArgs = constructorCall.Operands.Skip(ConstructorReceiverIndex(constructorCall) + 1).Take(constructed.Parameters.Count).ToList();
-                    for (var i = 0; i < constructorArgs.Count; i++)
-                        LoadOperand(constructorArgs[i], method, locals, writeLine, constructed.Parameters[i].ParameterType);
+                    if (canHoist)
+                    {
+                        for (var i = 0; i < constructorArgs.Count; i++)
+                            LoadOperand(constructorArgs[i], method, locals, writeLine, constructed.Parameters[i].ParameterType);
 
-                    instructions.Add(CilOpCodes.Newobj, constructed.ToMethodDescriptor());
-                    StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+                        instructions.Add(CilOpCodes.Newobj, constructed.ToMethodDescriptor());
+                        StoreToOperand(instruction.Operands[0], method, locals, writeLine);
 
-                    constructorCall.OpCode = OpCode.Nop;
-                    constructorCall.SetOperands();
+                        constructorCall.OpCode = OpCode.Nop;
+                        constructorCall.SetOperands();
+                    }
+                    else if (canSink)
+                    {
+                        // Intervening instructions compute or may clobber constructor arguments.
+                        // Sink the allocation down to the constructor call site instead of hoisting
+                        // `.ctor` above its argument computations.
+                        constructorCall.OpCode = OpCode.Newobj;
+                        constructorCall.SetOperands([instruction.Operands[0], constructed, .. constructorArgs]);
+                        instructions.Add(CilOpCodes.Nop);
+                    }
                 }
                 else if (instruction.Operands.Count > 1 && AllocatedType(instruction.Operands[1]) is { } allocatedType
                          && FindParameterlessConstructor(allocatedType) is { } parameterlessCtor)
@@ -214,7 +228,16 @@ public static partial class IlGenerator
             case OpCode.NumericConvert:
                 if (instruction.Operands is [_, TypeAnalysisContext convertedType, var convertedValue])
                 {
-                    LoadOperand(convertedValue, method, locals, writeLine, convertedType);
+                    var sourceType = StoredType(convertedValue, context);
+                    var sourceExpected = sourceType is { IsValueType: true, IsEnumType: false }
+                        && !sourceType.Type.IsIl2CppPrimitive()
+                        && MetadataResolver.FindFieldChain(sourceType, false, 0) is { Count: > 0 } leadChain
+                        ? leadChain[^1].FieldType
+                        : null;
+                    LoadOperand(convertedValue, method, locals, writeLine, sourceExpected);
+                    if (convertedType.FullName is "System.Single" or "System.Double"
+                        && IsUnsignedIntegerForFloatConversion(sourceType))
+                        instructions.Add(CilOpCodes.Conv_R_Un);
                     if (ConvertedTypeOpCode(convertedType) is { } conversion)
                         instructions.Add(conversion);
                 }
@@ -357,15 +380,22 @@ public static partial class IlGenerator
             case OpCode.CheckNotEqual:
             case OpCode.CheckGreaterOrEqual:
             case OpCode.CheckLessOrEqual:
+            case OpCode.CheckGreaterUnsigned:
+            case OpCode.CheckLessUnsigned:
+            case OpCode.CheckGreaterOrEqualUnsigned:
+            case OpCode.CheckLessOrEqualUnsigned:
 
             case OpCode.Add:
             case OpCode.Subtract:
             case OpCode.Multiply:
             case OpCode.Divide:
+            case OpCode.DivideUnsigned:
             case OpCode.Modulo:
+            case OpCode.ModuloUnsigned:
 
             case OpCode.ShiftLeft:
             case OpCode.ShiftRight:
+            case OpCode.ShiftRightUnsigned:
 
             case OpCode.And:
             case OpCode.Or:
@@ -383,22 +413,32 @@ public static partial class IlGenerator
                 // A comparison is only meaningful between operands of one type, so each side tells the
                 // other what to be. This is what makes `0xFFFFFF9C` a 32-bit -100 next to an int, and
                 // what makes a struct's offset-0 field be read next to an int literal.
-                var isComparison = instruction.OpCode is >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual;
+                var isComparison = instruction.OpCode.IsComparison();
                 var leftExpected = isComparison ? ComparisonSiblingType(instruction.Operands[2], context) : null;
                 var rightExpected = isComparison ? ComparisonSiblingType(instruction.Operands[1], context) : null;
 
                 LoadOperand(instruction.Operands[1], method, locals, writeLine, floatType ?? leftExpected);
                 if (floatConversion is { } conv1)
+                {
+                    if (IsUnsignedIntegerForFloatConversion(StoredType(instruction.Operands[1], context)))
+                        instructions.Add(CilOpCodes.Conv_R_Un);
                     instructions.Add(conv1);
-                LoadOperand(instruction.Operands[2], method, locals, writeLine, floatType ?? rightExpected ?? instruction.ResultTypeHint);
+                }
+                LoadOperand(instruction.Operands[2], method, locals, writeLine, floatType ?? rightExpected ?? (isComparison ? null : instruction.ResultTypeHint));
                 if (floatConversion is { } conv2)
+                {
+                    if (IsUnsignedIntegerForFloatConversion(StoredType(instruction.Operands[2], context)))
+                        instructions.Add(CilOpCodes.Conv_R_Un);
                     instructions.Add(conv2);
+                }
 
                 switch (instruction.OpCode)
                 {
                     case OpCode.CheckEqual: instructions.Add(CilOpCodes.Ceq); break;
                     case OpCode.CheckGreater: instructions.Add(CilOpCodes.Cgt); break;
                     case OpCode.CheckLess: instructions.Add(CilOpCodes.Clt); break;
+                    case OpCode.CheckGreaterUnsigned: instructions.Add(CilOpCodes.Cgt_Un); break;
+                    case OpCode.CheckLessUnsigned: instructions.Add(CilOpCodes.Clt_Un); break;
 
                     // a != b  ==  (a == b) == 0
                     case OpCode.CheckNotEqual:
@@ -418,15 +458,30 @@ public static partial class IlGenerator
                         instructions.Add(CilOpCodes.Ldc_I4_0);
                         instructions.Add(CilOpCodes.Ceq);
                         break;
+                    // a >=_u b  ==  !(a <_u b)
+                    case OpCode.CheckGreaterOrEqualUnsigned:
+                        instructions.Add(CilOpCodes.Clt_Un);
+                        instructions.Add(CilOpCodes.Ldc_I4_0);
+                        instructions.Add(CilOpCodes.Ceq);
+                        break;
+                    // a <=_u b  ==  !(a >_u b)
+                    case OpCode.CheckLessOrEqualUnsigned:
+                        instructions.Add(CilOpCodes.Cgt_Un);
+                        instructions.Add(CilOpCodes.Ldc_I4_0);
+                        instructions.Add(CilOpCodes.Ceq);
+                        break;
 
                     case OpCode.Add: instructions.Add(CilOpCodes.Add); break;
                     case OpCode.Subtract: instructions.Add(CilOpCodes.Sub); break;
                     case OpCode.Multiply: instructions.Add(CilOpCodes.Mul); break;
                     case OpCode.Divide: instructions.Add(CilOpCodes.Div); break;
+                    case OpCode.DivideUnsigned: instructions.Add(CilOpCodes.Div_Un); break;
                     case OpCode.Modulo: instructions.Add(CilOpCodes.Rem); break;
+                    case OpCode.ModuloUnsigned: instructions.Add(CilOpCodes.Rem_Un); break;
 
                     case OpCode.ShiftLeft: instructions.Add(CilOpCodes.Shl); break;
                     case OpCode.ShiftRight: instructions.Add(CilOpCodes.Shr); break;
+                    case OpCode.ShiftRightUnsigned: instructions.Add(CilOpCodes.Shr_Un); break;
 
                     case OpCode.And: instructions.Add(CilOpCodes.And); break;
                     case OpCode.Or: instructions.Add(CilOpCodes.Or); break;
@@ -437,12 +492,13 @@ public static partial class IlGenerator
                 break;
 
             case OpCode.Not:
+            case OpCode.BitwiseNot:
             case OpCode.Negate:
                 LoadOperand(instruction.Operands[1], method, locals, writeLine);
 
                 if (instruction.OpCode == OpCode.Negate)
                     instructions.Add(CilOpCodes.Neg);
-                else if (IsBoolean(instruction.Operands[1], context))
+                else if (instruction.OpCode == OpCode.Not)
                 {
                     instructions.Add(CilOpCodes.Ldc_I4_0);
                     instructions.Add(CilOpCodes.Ceq);
@@ -462,7 +518,7 @@ public static partial class IlGenerator
 
     // A struct slot only ever receives a value of one of its own fields this way - a whole-struct copy
     // names the struct type, and an initialised slot is stored through its address elsewhere.
-    private static bool TryEmitStructFieldStore(Instruction instruction, MethodDefinition method,
+    private static bool TryEmitStructFieldStore(Instruction instruction, MethodAnalysisContext context, MethodDefinition method,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine)
     {
         if (instruction.Operands is not [LocalVariable { Type: { } slotType } slot, var stored])
@@ -470,52 +526,154 @@ public static partial class IlGenerator
 
         if (!slotType.IsValueType || slotType.IsEnumType || slotType.Type.IsIl2CppPrimitive())
             return false;
-        if (StoredType(stored) is not { IsValueType: true } storedType
+
+        // `Move slot, 0` is whole-struct zero-initialisation (initobj), not a store to offset 0.
+        if (stored is Immediate { Value: 0 })
+            return false;
+
+        if (StoredType(stored, context) is not { } storedType
+            || !storedType.IsValueType && IsBoxCarrier(storedType)
             || storedType.FullName == slotType.FullName
-            || MetadataResolver.FindFieldChainForAccess(slotType, 0, storedType) is not [var onlyField])
+            || MetadataResolver.FindFieldChainForAccess(slotType, 0, storedType) is not { Count: > 0 } chain)
             return false;
 
         LoadLocalAddress(slot, method, locals);
-        LoadOperand(stored, method, locals, writeLine, onlyField.FieldType);
-        method.CilMethodBody!.Instructions.Add(CilOpCodes.Stfld, onlyField.ToFieldDescriptor());
+        var instructions = method.CilMethodBody!.Instructions;
+        for (var i = 0; i < chain.Count - 1; i++)
+            instructions.Add(CilOpCodes.Ldflda, chain[i].ToFieldDescriptor());
+        LoadOperand(stored, method, locals, writeLine, chain[^1].FieldType);
+        instructions.Add(CilOpCodes.Stfld, chain[^1].ToFieldDescriptor());
         return true;
     }
 
-    private static TypeAnalysisContext? StoredType(IOperand operand) => operand switch
+    private static TypeAnalysisContext? StoredType(IOperand operand, MethodAnalysisContext context) => operand switch
     {
         LocalVariable { Type: { } type } => type,
         FieldReference field => field.Field.FieldType,
+        ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: { } element } } => element,
+        FloatLiteral => context.AppContext.SystemTypes.SystemSingleType,
+        DoubleLiteral => context.AppContext.SystemTypes.SystemDoubleType,
+        Immediate { Value: >= int.MinValue and <= uint.MaxValue } => context.AppContext.SystemTypes.SystemInt32Type,
+        Immediate => context.AppContext.SystemTypes.SystemInt64Type,
         _ => null,
     };
 
+    private static bool IsUnsignedIntegerForFloatConversion(TypeAnalysisContext? type) =>
+        type?.FullName is "System.UInt32" or "System.UInt64" or "System.UIntPtr";
+
     private static int ConstructorReceiverIndex(Instruction constructorCall) => constructorCall.OpCode == OpCode.CallVoid ? 1 : 2;
 
-    // Try find the follow up CallVoid for a constructor, after a Newobj.
-    private static Instruction? FindConstructorCall(MethodAnalysisContext context, Instruction newobj)
+    // Try find the follow-up `.ctor` call after a `Newobj`, only along a straight-line path where
+    // the allocated local is untouched in between. Reports whether hoisting `.ctor` up to `newobj`
+    // is safe (no intervening writes to constructor arguments or aliasing side effects), and whether
+    // both live in the same block (allowing safe sinking when hoisting is blocked).
+    private static bool TryMatchConstructorCall(MethodAnalysisContext context, Instruction newobj,
+        List<Graphs.Block> orderedBlocks, out Instruction constructorCall, out bool canHoist, out bool canSink)
     {
-        var newObject = newobj.Operands[0];
+        constructorCall = null!;
+        canHoist = false;
+        canSink = false;
 
-        // The allocation and the constructor call routinely end up in different blocks
-        var instructions = context.ControlFlowGraph!.Instructions;
-        var index = instructions.IndexOf(newobj);
+        var cfg = context.ControlFlowGraph!;
+        var newObject = newobj.Operands[0] as LocalVariable;
+        if (newObject == null)
+            return false;
 
-        if (index < 0)
-            return null;
+        var startBlock = cfg.FindBlockByInstruction(newobj);
+        if (startBlock == null)
+            return false;
 
-        for (var i = index + 1; i < instructions.Count; i++)
+        var startIndex = startBlock.Instructions.IndexOf(newobj);
+        if (startIndex < 0)
+            return false;
+
+        var intervening = new List<Instruction>();
+        var visited = new HashSet<Graphs.Block> { startBlock };
+        var currentBlock = startBlock;
+        var index = startIndex + 1;
+
+        while (true)
         {
-            var candidate = instructions[i];
+            for (; index < currentBlock.Instructions.Count; index++)
+            {
+                var candidate = currentBlock.Instructions[index];
+                if (candidate is { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [MethodAnalysisContext { Name: ".ctor" }, ..] })
+                {
+                    var receiver = ConstructorReceiverIndex(candidate);
+                    if (candidate.Operands.Count > receiver && ReferenceEquals(candidate.Operands[receiver], newObject))
+                    {
+                        constructorCall = candidate;
+                        canHoist = CanHoistConstructorCall(candidate, intervening);
+                        canSink = ReferenceEquals(currentBlock, startBlock)
+                            || orderedBlocks.IndexOf(currentBlock) > orderedBlocks.IndexOf(startBlock);
+                        return canHoist || canSink;
+                    }
+                }
 
-            if (candidate is not { OpCode: OpCode.Call or OpCode.CallVoid, Operands: [MethodAnalysisContext { Name: ".ctor" }, ..] })
-                continue;
+                // If `newObject` is read, addressed, or overwritten before `.ctor`, fusing cannot move it.
+                if (candidate.Operands.Any(op => Instruction.EnumerateLocals(op, includeStaticFieldReceivers: true).Any(l => ReferenceEquals(l, newObject))))
+                    return false;
 
-            var receiver = ConstructorReceiverIndex(candidate);
+                intervening.Add(candidate);
+            }
 
-            if (candidate.Operands.Count > receiver && ReferenceEquals(candidate.Operands[receiver], newObject))
-                return candidate;
+            // Only follow unconditional straight-line fallthrough blocks so we never hoist `.ctor`
+            // out of a conditional arm or across a join.
+            if (currentBlock.Successors.Count != 1)
+                return false;
+
+            var next = currentBlock.Successors[0];
+            if (next == cfg.ExitBlock || next.Predecessors.Count != 1 || !visited.Add(next))
+                return false;
+
+            currentBlock = next;
+            index = 0;
+        }
+    }
+
+    private static bool CanHoistConstructorCall(Instruction constructorCall, List<Instruction> intervening)
+    {
+        if (intervening.Count == 0)
+            return true;
+
+        var constructor = (MethodAnalysisContext)constructorCall.Operands[0];
+        var args = constructorCall.Operands.Skip(ConstructorReceiverIndex(constructorCall) + 1).Take(constructor.Parameters.Count).ToList();
+
+        var argLocals = new HashSet<LocalVariable>();
+        var readsStorage = false;
+        foreach (var arg in args)
+        {
+            foreach (var local in Instruction.EnumerateLocals(arg, includeStaticFieldReceivers: true))
+                argLocals.Add(local);
+
+            if (arg is FieldReference or MemoryOperand or ArrayAccess or ArrayLength or AddressOf)
+                readsStorage = true;
         }
 
-        return null;
+        foreach (var step in intervening)
+        {
+            if (step.OpCode is OpCode.Nop or OpCode.Jump)
+                continue;
+
+            if (step.Destination is LocalVariable written && argLocals.Contains(written))
+                return false;
+
+            if (step.ImplicitResultLocal is { } implicitWritten && argLocals.Contains(implicitWritten))
+                return false;
+
+            // A call, throw, or store between allocation and constructor can alter observable order
+            // or mutate storage that constructor arguments (or the constructor body itself) read.
+            if (step.IsCall || step.OpCode is OpCode.IndirectCall or OpCode.Throw or OpCode.Newobj or OpCode.NewArr)
+                return false;
+
+            if (step.Destination is FieldReference or MemoryOperand or ArrayAccess)
+                return false;
+
+            if (readsStorage && step.Operands.Any(op => op is AddressOf))
+                return false;
+        }
+
+        return true;
     }
 
     // The type a native allocation operand names. il2cpp_object_new is given the runtime class
@@ -634,8 +792,16 @@ public static partial class IlGenerator
         {
             "System.Single" => CilOpCodes.Conv_R4,
             "System.Double" => CilOpCodes.Conv_R8,
+            "System.SByte" => CilOpCodes.Conv_I1,
+            "System.Byte" => CilOpCodes.Conv_U1,
+            "System.Int16" => CilOpCodes.Conv_I2,
+            "System.UInt16" or "System.Char" => CilOpCodes.Conv_U2,
             "System.Int32" => CilOpCodes.Conv_I4,
+            "System.UInt32" => CilOpCodes.Conv_U4,
             "System.Int64" => CilOpCodes.Conv_I8,
+            "System.UInt64" => CilOpCodes.Conv_U8,
+            "System.IntPtr" => CilOpCodes.Conv_I,
+            "System.UIntPtr" => CilOpCodes.Conv_U,
             _ => null,
         };
 
@@ -650,6 +816,8 @@ public static partial class IlGenerator
         ArrayAccess { Array.Type: SzArrayTypeAnalysisContext { ElementType: { } element } } => ScalarOrReferenceType(element),
         MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { } referent } } }
             => ScalarOrReferenceType(referent),
+        FloatLiteral => context.AppContext.SystemTypes.SystemSingleType,
+        DoubleLiteral => context.AppContext.SystemTypes.SystemDoubleType,
         Immediate { Value: not 0 and >= int.MinValue and <= 4294967295L } => context.AppContext.SystemTypes.SystemInt32Type,
         _ => null,
     };

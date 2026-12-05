@@ -162,9 +162,10 @@ public static partial class MetadataResolver
         return (includeNested && ResolveConditionalFieldLoads(method, inSsa: false)) | changed;
     }
 
-    // A store narrower than the struct field it targets only writes that field's leading lane: a
-    // `movsd [vec + 0], xmm` writes .x and .y of a Vector3, and the single scalar the graph names is
-    // .x. Naming the struct instead would ask the generator to store a float into a Vector3.
+    // A store narrower than the struct field it targets only writes that field's leading lane when
+    // the native store width matches the leading field's own size (e.g., 4-byte `movss` into a
+    // Vector3 writes `.x`). Wider partial stores (such as 8-byte `movsd` copying `.x` and `.y` of
+    // a Vector3) must not narrow to `.x` and drop `.y`.
     private static IReadOnlyList<FieldAnalysisContext> NarrowScalarStore(MethodAnalysisContext method,
         Instruction instruction, bool isStore, IReadOnlyList<FieldAnalysisContext> chain)
     {
@@ -172,6 +173,8 @@ public static partial class MetadataResolver
         {
             LocalVariable local => local.Type,
             FieldReference reference => reference.Field.FieldType,
+            FloatLiteral => method.AppContext.SystemTypes.SystemSingleType,
+            DoubleLiteral => method.AppContext.SystemTypes.SystemDoubleType,
             _ => null,
         } : null;
         var fieldType = chain[^1].FieldType;
@@ -179,11 +182,15 @@ public static partial class MetadataResolver
             || !fieldType.IsValueType || fieldType.IsEnumType || fieldType.Type.IsIl2CppPrimitive())
             return chain;
 
-        var size = GenericInstanceFieldLayout.ValueTypeSize(fieldType, method.AppContext.Binary.PointerSizeBytes);
+        var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+        var size = GenericInstanceFieldLayout.ValueTypeSize(fieldType, pointerSize);
         var width = NativeAccessWidth(method, instruction);
-        return size > 0 && width > 0 && width < size && FindFieldChain(fieldType, false, 0) is { Count: > 0 } inner
-            ? [.. chain, inner[0]]
-            : chain;
+        if (size <= 0 || width <= 0 || width >= size
+            || FindFieldChainForAccess(fieldType, 0, storedType) is not { Count: > 0 } inner)
+            return chain;
+
+        var leafSize = GenericInstanceFieldLayout.ValueTypeSize(inner[^1].FieldType, pointerSize);
+        return leafSize == width ? [.. chain, .. inner] : chain;
     }
 
     private static (FieldReference Reference, Block Block, Instruction Read)? TryResolveLeadReference(
@@ -256,7 +263,7 @@ public static partial class MetadataResolver
                         OpCode.Call or OpCode.CallVoid when instruction.Operands[0] is MethodAnalysisContext
                             => instruction.OpCode == OpCode.Call ? 2 : 1,
                         OpCode.Return => 0,
-                        >= OpCode.CheckEqual and <= OpCode.CheckLessOrEqual => 1,
+                        _ when instruction.OpCode.IsComparison() => 1,
                         _ => instruction.Operands.Count,
                     };
                     for (var i = firstRead; i < instruction.Operands.Count; i++)

@@ -17,8 +17,8 @@ namespace Cpp2IL.Core.Analysis;
 /// Runs in SSA form, where each flag/temporary has a single, version-stable definition, so the
 /// operands referenced at the branch are provably the ones captured at the compare.
 ///
-/// Integer carry conditions use the existing signed relational opcodes in ISIL, except for
-/// comparisons against zero, which can be simplified without losing unsigned semantics.
+/// Integer carry conditions emit the unsigned relational opcodes in ISIL, except for
+/// comparisons against zero or the width's unsigned maximum, which simplify to equality tests.
 /// </summary>
 public static class FlagConditionRecovery
 {
@@ -125,12 +125,16 @@ public static class FlagConditionRecovery
             // needs ordered >= (or its negation) instead of the integer relop.
             floatCarry = isFloat && !includesZero;
 
-            relop = (inverted, includesZero) switch
+            relop = (inverted, includesZero, isFloat) switch
             {
-                (false, false) => OpCode.CheckLess,
-                (false, true) => OpCode.CheckLessOrEqual,
-                (true, false) => OpCode.CheckGreaterOrEqual,
-                (true, true) => OpCode.CheckGreater,
+                (false, false, true) => OpCode.CheckLess,
+                (false, true, true) => OpCode.CheckLessOrEqual,
+                (true, false, true) => OpCode.CheckGreaterOrEqual,
+                (true, true, true) => OpCode.CheckGreater,
+                (false, false, false) => OpCode.CheckLessUnsigned,
+                (false, true, false) => OpCode.CheckLessOrEqualUnsigned,
+                (true, false, false) => OpCode.CheckGreaterOrEqualUnsigned,
+                (true, true, false) => OpCode.CheckGreaterUnsigned,
             };
 
             if (!isFloat && IsZeroConstant(op1!))
@@ -145,7 +149,7 @@ public static class FlagConditionRecovery
                     relop = inverted ? OpCode.CheckEqual : OpCode.CheckNotEqual;
                 }
             }
-            else if (!isFloat && IsAllOnesConstant(op1!))
+            else if (!isFloat && IsAllOnesConstant(op0!, op1!))
             {
                 // A sign-extended all-ones constant is the unsigned maximum, at either width.
                 if (includesZero)
@@ -234,7 +238,7 @@ public static class FlagConditionRecovery
         isFloat = TryMatchFloatFlag(carry, "FLOAT_COMPARE_LESS", OpCode.CheckLess, defOf, out left, out right, out var parity);
         if (!isFloat)
         {
-            if (carryDef is { OpCode: OpCode.CheckLess, Operands: [_, var a, var b] })
+            if (carryDef is { OpCode: OpCode.CheckLess or OpCode.CheckLessUnsigned, Operands: [_, var a, var b] })
                 (left, right) = (a, b);
             else if (zero == null
                      && carryDef is { OpCode: OpCode.CheckNotEqual, Operands: [_, var source, Immediate { Value: 0 }] })
@@ -370,7 +374,18 @@ public static class FlagConditionRecovery
     private static bool IsZeroConstant(IOperand operand) => operand is Immediate { Value: 0 };
 
     // Iced reports a 32-bit immediate zero-extended, so `-1` reaches the lifter as 4294967295.
-    // Both spellings are the all-ones bit pattern for their width.
-    private static bool IsAllOnesConstant(IOperand operand) =>
-        operand is Immediate { Value: -1 or 4294967295 };
+    // Restrict the 32-bit spelling to non-64-bit operands so 64-bit `ulong` comparisons against
+    // `uint.MaxValue` are not folded as unsigned-maximum checks.
+    private static bool IsAllOnesConstant(IOperand left, IOperand right) =>
+        right is Immediate { Value: -1 }
+        || right is Immediate { Value: 4294967295 } && !IsWideOperand(left);
+
+    private static bool IsWideOperand(IOperand operand) => operand switch
+    {
+        LocalVariable { Type: { } type } => type.FullName is "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr"
+            || !type.IsValueType,
+        FieldReference field => field.Field.FieldType.FullName is "System.Int64" or "System.UInt64" or "System.IntPtr" or "System.UIntPtr"
+            || !field.Field.FieldType.IsValueType,
+        _ => false,
+    };
 }

@@ -377,12 +377,18 @@ public class EflagsAndLoopCounterTests
                 OpCode.CheckGreater => left > right ? 1 : 0,
                 OpCode.CheckLessOrEqual => left <= right ? 1 : 0,
                 OpCode.CheckGreaterOrEqual => left >= right ? 1 : 0,
+                OpCode.CheckLessUnsigned => (ulong)(long)left < (ulong)(long)right ? 1 : 0,
+                OpCode.CheckGreaterUnsigned => (ulong)(long)left > (ulong)(long)right ? 1 : 0,
+                OpCode.CheckLessOrEqualUnsigned => (ulong)(long)left <= (ulong)(long)right ? 1 : 0,
+                OpCode.CheckGreaterOrEqualUnsigned => (ulong)(long)left >= (ulong)(long)right ? 1 : 0,
                 OpCode.And => (long)left & (long)right,
                 OpCode.Or => (long)left | (long)right,
                 OpCode.Xor => (long)left ^ (long)right,
-                OpCode.Not => ~(long)left,
+                OpCode.Not => left == 0 ? 1 : 0,
+                OpCode.BitwiseNot => ~(long)left,
                 OpCode.ShiftLeft => (long)left << (int)right,
                 OpCode.ShiftRight => (long)left >> (int)right,
+                OpCode.ShiftRightUnsigned => unchecked((long)((ulong)(long)left >> (int)right)),
                 _ => throw new ArgumentException($"Unexpected opcode: {instruction.OpCode}")
             };
         }
