@@ -12,7 +12,7 @@ public static class DelegateInvokeRecovery
     {
         while (RecoverCalls(method))
         {
-            DeadCodeEliminator.Run(method);
+            DeadCodeEliminator.EliminateDeadRegisters(method);
             // One Invoke result can be the receiver of a later delegate call.
             LocalVariables.ResolveTypesAndFields(method);
         }
@@ -138,7 +138,7 @@ public static class DelegateInvokeRecovery
     private static void DropMarshallingCopies(MethodAnalysisContext method)
     {
         // The pointer copies that fed the argument array are dead once the call names its arguments.
-        DeadCodeEliminator.Run(method);
+        DeadCodeEliminator.EliminateDeadRegisters(method);
         var cfg = method.ControlFlowGraph!;
         var copies = cfg.Instructions.Where(instruction => instruction is
             { OpCode: OpCode.Call, Operands: [Immediate target, _, var destination, ..] }

@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.Logging;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
@@ -170,6 +171,9 @@ public class X86KeyFunctionAddresses : BaseKeyFunctionAddresses
         }
 
         if (best == 0)
+            best = FindWriteBarrierFromGcExports();
+
+        if (best == 0)
         {
             Logger.VerboseNewline("Not found. Write barriers disabled?");
             return 0;
@@ -178,6 +182,143 @@ public class X86KeyFunctionAddresses : BaseKeyFunctionAddresses
         Logger.VerboseNewline($"Found at 0x{best:X} (found in {bestVotes} of {WriteBarrierAnchors.Length} checked methods)");
 
         return best;
+    }
+
+    internal static ulong TryFindZeroCompareFlagAddress(ApplicationAnalysisContext appContext, ulong functionVa)
+    {
+        if (functionVa == 0 || appContext.InstructionSet is not InstructionSets.X86InstructionSet)
+            return 0;
+
+        try
+        {
+            foreach (var instruction in X86Utils.GetMethodBodyAtVirtAddressNew(functionVa, false, appContext))
+            {
+                if (instruction is { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory }
+                    && instruction.MemoryIndex == Register.None
+                    && instruction.MemoryBase is Register.None or Register.RIP
+                    && instruction.GetOpKind(1).IsImmediate()
+                    && instruction.GetImmediate(1) == 0)
+                    return instruction.IsIPRelativeMemoryOperand ? instruction.IPRelativeMemoryAddress : instruction.MemoryDisplacement64;
+            }
+        }
+        catch
+        {
+            // unreadable body
+        }
+
+        return 0;
+    }
+
+    internal static ulong FindGcIncrementalFlagAddress(ApplicationAnalysisContext appContext)
+    {
+        foreach (var exportName in new[] { "il2cpp_gc_is_incremental", "il2cpp_gc_wbarrier_set_field" })
+        {
+            var exportVa = appContext.Binary.GetVirtualAddressOfExportedFunctionByName(exportName);
+            var flag = TryFindZeroCompareFlagAddress(appContext, exportVa);
+            if (flag != 0)
+                return flag;
+        }
+
+        return 0;
+    }
+
+    // Fallback when anchor methods inline the write barrier: find the standalone
+    // GarbageCollector::SetWriteBarrier(void** ptr) helper via the GC_incremental flag
+    // exposed by il2cpp_gc_is_incremental / il2cpp_gc_wbarrier_set_field.
+    private ulong FindWriteBarrierFromGcExports()
+    {
+        var flagAddress = FindGcIncrementalFlagAddress(_appContext);
+        if (flagAddress == 0)
+            return 0;
+
+        var binary = _appContext.Binary;
+        var allInstructions = DisassembleTextSection();
+        ulong match = 0;
+
+        for (var i = 0; i < allInstructions.Count; i++)
+        {
+            var first = allInstructions[i];
+            if (first is not { Mnemonic: Mnemonic.Cmp, Op0Kind: OpKind.Memory }
+                || first.MemoryIndex != Register.None
+                || first.MemoryBase is not (Register.None or Register.RIP)
+                || !first.GetOpKind(1).IsImmediate()
+                || first.GetImmediate(1) != 0)
+                continue;
+
+            var target = first.IsIPRelativeMemoryOperand ? first.IPRelativeMemoryAddress : first.MemoryDisplacement64;
+            if (target != flagAddress)
+                continue;
+
+            var rawOffset = (ulong)binary.MapVirtualAddressToRaw(first.IP);
+            if (rawOffset == 0 || rawOffset >= (ulong)binary.RawLength)
+                continue;
+            var prevByte = binary.GetByteAtRawAddress(rawOffset - 1);
+            if (prevByte is not (0xCC or 0x90))
+                continue;
+
+            if (!IsStandaloneSetWriteBarrier(allInstructions, i))
+                continue;
+
+            if (match != 0)
+                return 0; // ambiguous; refuse to guess
+            match = first.IP;
+        }
+
+        return match;
+    }
+
+    private static bool IsStandaloneSetWriteBarrier(InstructionList instructions, int startIndex)
+    {
+        var entryIp = instructions[startIndex].IP;
+        ulong jeTarget = 0;
+        var jeIndex = -1;
+
+        for (var j = startIndex + 1; j < instructions.Count && j <= startIndex + 4; j++)
+        {
+            var insn = instructions[j];
+            if (insn.Mnemonic == Mnemonic.Je)
+            {
+                jeTarget = insn.NearBranchTarget;
+                jeIndex = j;
+                break;
+            }
+
+            // Exclude field setters / il2cpp_gc_wbarrier_set_field which write to memory before the guard jump.
+            if (insn.Op0Kind == OpKind.Memory || insn.Mnemonic is Mnemonic.Call or Mnemonic.Jmp or Mnemonic.Ret)
+                return false;
+        }
+
+        if (jeIndex < 0 || jeTarget <= entryIp || jeTarget - entryIp > 160)
+            return false;
+
+        var sawPageShift = false;
+        var sawCmpxchg = false;
+
+        for (var j = jeIndex + 1; j < instructions.Count; j++)
+        {
+            var insn = instructions[j];
+            if (insn.IP == jeTarget)
+                return insn.Mnemonic == Mnemonic.Ret && sawPageShift && sawCmpxchg;
+
+            if (insn.IP > jeTarget)
+                return false;
+
+            if (insn.Mnemonic is Mnemonic.Call or Mnemonic.Ret)
+                return false;
+
+            // Reject global-address write barriers that load a fixed global pointer instead of shifting arg0 (rcx).
+            if (insn.Mnemonic == Mnemonic.Mov && insn.Op1Kind == OpKind.Memory && insn.IsIPRelativeMemoryOperand)
+                return false;
+
+            if (insn.Mnemonic == Mnemonic.Shr && insn.GetOpKind(1).IsImmediate() && insn.GetImmediate(1) == 12)
+                sawPageShift = true;
+            else if (insn.Mnemonic == Mnemonic.Cmpxchg)
+                sawCmpxchg = true;
+            else if (insn.Op0Kind == OpKind.Memory && insn.Mnemonic is not (Mnemonic.Prefetchw or Mnemonic.Nop))
+                return false;
+        }
+
+        return false;
     }
 
     /// <summary>

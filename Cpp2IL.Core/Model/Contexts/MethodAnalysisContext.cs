@@ -403,8 +403,11 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
         KeyFunctionRecovery.Run(this);
         DeadCodeEliminator.EliminateDeadRegisters(this);
 
-        // Delete inlined GC write barriers
+        // Delete inlined GC write barriers, then fold any address-materialized field/array
+        // pointers they left behind (`lea r8, [this+off]; mov [r8], val` -> `mov [this+off], val`).
         WriteBarrierRecovery.Run(this);
+        if (SsaSimplifier.FoldMemoryAddresses(ControlFlowGraph))
+            DeadCodeEliminator.EliminateDeadRegisters(ControlFlowGraph);
 
         InjectedCheckRemover.Run(this);
 

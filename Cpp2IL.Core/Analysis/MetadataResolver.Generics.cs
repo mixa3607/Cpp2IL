@@ -78,8 +78,19 @@ public static partial class MetadataResolver
                 if (!candidates.Any(candidate => ReferenceEquals(BaseMethodOf(candidate), BaseMethodOf(represented))))
                     continue;
             }
-            else if (ReferenceEquals(caller, represented))
-                continue;
+            else
+            {
+                // When the target address is not in MethodsByAddress (e.g. a native C++ runtime
+                // helper like COM QueryInterface), a stale volatile register from an earlier call
+                // can still hold a MethodInfo*. Require a fresh same-block definition with no
+                // intervening call, compatible arguments, and a known receiver type for instance calls.
+                if (ReferenceEquals(caller, represented)
+                    || operand is not LocalVariable methodInfoLocal
+                    || !DefinedLocallyBeforeCall(caller, call, methodInfoLocal, definitions)
+                    || !CompatibleCall(call, represented, arguments, definitions)
+                    || (!represented.IsStatic && OperandType(arguments[0], definitions, unwrapAddress: true) == null))
+                    continue;
+            }
 
             if (match != null && !IsSameMethod(match, represented))
                 return null;
@@ -87,6 +98,28 @@ public static partial class MetadataResolver
         }
 
         return match;
+    }
+
+    private static bool DefinedLocallyBeforeCall(MethodAnalysisContext caller, Instruction call,
+        LocalVariable local, Dictionary<LocalVariable, Instruction> definitions)
+    {
+        if (!definitions.TryGetValue(local, out var definition)
+            || caller.ControlFlowGraph!.FindBlockByInstruction(call) is not { } block)
+            return false;
+
+        var defIndex = block.Instructions.IndexOf(definition);
+        var callIndex = block.Instructions.IndexOf(call);
+        if (defIndex < 0 || callIndex <= defIndex)
+            return false;
+
+        for (var i = defIndex + 1; i < callIndex; i++)
+        {
+            var between = block.Instructions[i];
+            if (between.IsCall || between.OpCode is OpCode.IndirectCall or OpCode.IndirectJump)
+                return false;
+        }
+
+        return true;
     }
 
     private static RuntimeMethodInfoAnalysisContext? AsMethodInfo(IOperand operand) =>

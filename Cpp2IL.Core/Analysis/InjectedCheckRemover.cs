@@ -56,9 +56,9 @@ public static class InjectedCheckRemover
         if (!removedAny)
             return;
 
-        // delete any throw blocks
+        // delete any throw blocks; keep stack-slot writes alive until StackStructRecovery runs
         cfg.RemoveUnreachableBlocks();
-        DeadCodeEliminator.Run(cfg);
+        DeadCodeEliminator.EliminateDeadRegisters(cfg);
     }
 
     private static bool IsInjectedCheck(ISILControlFlowGraph cfg, Block guard, Block target, Block continuation,

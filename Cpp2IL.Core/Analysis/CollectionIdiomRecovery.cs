@@ -57,7 +57,7 @@ public static class CollectionIdiomRecovery
         }
 
         if (changed)
-            DeadCodeEliminator.Run(cfg);
+            DeadCodeEliminator.EliminateDeadRegisters(cfg);
     }
 
     private static bool CollectSignTests(LocalVariable index, Instruction use,

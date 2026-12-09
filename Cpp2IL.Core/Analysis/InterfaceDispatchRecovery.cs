@@ -4,13 +4,15 @@ using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
+using Instruction = Cpp2IL.Core.ISIL.Instruction;
+using MemoryOperand = Cpp2IL.Core.ISIL.MemoryOperand;
 
 namespace Cpp2IL.Core.Analysis;
 
 // Recovers interface calls from GetInterfaceInvokeData which is usually inlined. that method scans klass->interfaceOffsets
 // for the declaring interface, indexes the vtable with (entryOffset + slot), or falls back to a slow path
 // helper when the scan fails.
-public static class InterfaceDispatchRecovery
+public static partial class InterfaceDispatchRecovery
 {
     public static void Run(MethodAnalysisContext method)
     {
@@ -21,9 +23,9 @@ public static class InterfaceDispatchRecovery
         var cfg = method.ControlFlowGraph!;
         // The slow path's interface may come from a method RGCTX entry. Resolve
         // that metadata while the native invoke-data phi is still intact.
-        if (cfg.Instructions.Any(i => i.IsCall && i.Operands[0] is Immediate { Value: InterfaceSlowPathAddress }))
+        if (cfg.Instructions.Any(i => i.IsCall && i.Operands[0] is Immediate target && IsInterfaceSlowPath(method.AppContext, target.UnsignedValue)))
         {
-            TrimKnownHelperArguments(cfg);
+            TrimKnownHelperArguments(method.AppContext, cfg);
             LocalVariables.ResolveTypesAndFields(method);
             InternalCallGuardRemover.Run(method);
         }
@@ -61,16 +63,15 @@ public static class InterfaceDispatchRecovery
 
                 ResolveInvokeDataArguments(method, instruction, match, definitions);
                 changed = true;
-                TryExciseLookup(cfg, match, definitions, homeBlock);
+                TryExciseLookup(method.AppContext, cfg, match, definitions, homeBlock);
             }
         }
 
         if (changed)
-            DeadCodeEliminator.Run(method);
+            DeadCodeEliminator.EliminateDeadRegisters(method);
     }
 
-    private const long VTableOffset = 0x138;
-    private const long InterfaceSlowPathAddress = 0x180320910;
+    private const long VTableOffset = Il2CppRuntimeOffsets.ClassVTable64;
     private const int InvokeDataShift = 4; // sizeof(VirtualInvokeData) == 16
 
     private record struct Match(
@@ -79,30 +80,6 @@ public static class InterfaceDispatchRecovery
         Block Merge,
         Instruction SlowCall,
         LocalVariable KlassLocal);
-
-    // The lifter preserves every argument register on unknown calls. These helpers
-    // have fixed native signatures; a fourth register carried from a prior lookup
-    // (for example, its MethodInfo pointer) is not a use by a three-argument helper.
-    private static void TrimKnownHelperArguments(ISILControlFlowGraph cfg)
-    {
-        foreach (var call in cfg.Instructions.Where(i => i.IsCall))
-        {
-            var args = call.Operands[0] switch
-            {
-                Immediate { Value: InterfaceSlowPathAddress } => 3,
-                Immediate { Value: 0x180002BF0 or 0x18001C7A0 } => 2, // Slot-only virtual invoke and ES3Reader.Read<PhysicMaterial> thunk.
-                StringLiteral { Value: "il2cpp_codegen_initialize_runtime_metadata" or "il2cpp_codegen_initialize_method" } => 1,
-                StringLiteral { Value: "il2cpp_vm_array_new_specific" or "il2cpp_vm_object_is_inst" } => 2,
-                StringLiteral { Value: "InternalCalls_Resolve" } => 1,
-                _ => -1,
-            };
-            if (args < 0)
-                continue;
-            var end = args + (call.OpCode == OpCode.Call ? 2 : 1);
-            for (var index = call.Operands.Count - 1; index >= end; index--)
-                call.RemoveOperandAt(index);
-        }
-    }
 
     private static Match? MatchDispatch(Instruction dispatch, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock)
     {
@@ -249,10 +226,11 @@ public static class InterfaceDispatchRecovery
     }
 
     // Bailing here is fine, it just leaves the (already resolved) call with dead lookup around it
-    private static void TryExciseLookup(ISILControlFlowGraph cfg, Match match, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock)
+    private static void TryExciseLookup(ApplicationAnalysisContext app, ISILControlFlowGraph cfg, Match match, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock)
     {
         var merge = match.Merge;
-        if (match.SlowCall.Operands[0] is not Immediate { Value: InterfaceSlowPathAddress }
+        if (match.SlowCall.Operands[0] is not Immediate slowTarget
+            || !IsInterfaceSlowPath(app, slowTarget.UnsignedValue)
             || !homeBlock.TryGetValue(match.SlowCall, out var slowBlock))
             return;
 
@@ -367,7 +345,7 @@ public static class InterfaceDispatchRecovery
                         or OpCode.Divide or OpCode.DivideUnsigned or OpCode.Modulo or OpCode.ModuloUnsigned
                         or OpCode.ShiftLeft or OpCode.ShiftRight or OpCode.ShiftRightUnsigned
                         or OpCode.And or OpCode.Or or OpCode.Xor
-                        or OpCode.Not or OpCode.BitwiseNot or OpCode.Negate
+                        or OpCode.Not or OpCode.BitwiseNot or OpCode.Negate or OpCode.NumericConvert
                         => instruction.Destination is LocalVariable,
                     _ when instruction.OpCode.IsComparison()
                         => instruction.Destination is LocalVariable,

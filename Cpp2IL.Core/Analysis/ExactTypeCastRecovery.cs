@@ -45,7 +45,7 @@ public static class ExactTypeCastRecovery
         }
 
         if (changed)
-            DeadCodeEliminator.Run(cfg);
+            DeadCodeEliminator.EliminateDeadRegisters(cfg);
     }
 
     private static bool TryMatch(IOperand klass, IOperand metadata, Dictionary<LocalVariable, Instruction> defs,

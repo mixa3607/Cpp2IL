@@ -82,6 +82,7 @@ internal static class NativeHelperRecovery
         // The codegen wrapper can initialize Il2CppClass metadata instead of running the
         // static constructor. Its inner helper tests the initialized bit and immediately
         // returns on that path.
+        var initFlagOffset = (ulong)Il2CppRuntimeOffsets.ClassInitialisedFlag(app);
         var body = ReadInstructions(app, address, 0x60)
             .TakeWhile(i => i.Mnemonic is not (Mnemonic.Int3 or Mnemonic.INVALID)).ToArray();
         return body is
@@ -89,13 +90,13 @@ internal static class NativeHelperRecovery
                 { Code: Code.Push_r64, Op0Register: Register.RBX },
                 { Code: Code.Sub_rm64_imm8, Op0Register: Register.RSP, Immediate8: 0x20 },
                 { Mnemonic: Mnemonic.Mov, Op0Register: Register.RBX, Op1Register: Register.RCX },
-                { Code: Code.Test_rm8_imm8, Op0Kind: OpKind.Memory, MemoryBase: Register.RCX, MemoryIndex: Register.None, MemoryDisplacement64: 0x135, Immediate8: 2 },
+                { Code: Code.Test_rm8_imm8, Op0Kind: OpKind.Memory, MemoryBase: Register.RCX, MemoryIndex: Register.None, MemoryDisplacement64: var flagDisp, Immediate8: 2 },
                 { Mnemonic: Mnemonic.Jne, NearBranchTarget: var initialized },
                 ..,
                 { Code: Code.Add_rm64_imm8, Op0Register: Register.RSP, Immediate8: 0x20, IP: var epilogue },
                 { Code: Code.Pop_r64, Op0Register: Register.RBX },
                 { Mnemonic: Mnemonic.Ret }
-            ] && initialized == epilogue;
+            ] && flagDisp == initFlagOffset && initialized == epilogue;
     }
 
     internal static MethodAnalysisContext? ResolveVectorHelper(ApplicationAnalysisContext app, ulong address) =>

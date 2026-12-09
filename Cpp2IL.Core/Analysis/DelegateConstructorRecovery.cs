@@ -1,20 +1,15 @@
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils;
-using Iced.Intel;
 using Instruction = Cpp2IL.Core.ISIL.Instruction;
 using MemoryOperand = Cpp2IL.Core.ISIL.MemoryOperand;
-using NativeInstruction = Iced.Intel.Instruction;
-using NativeRegister = Iced.Intel.Register;
 
 namespace Cpp2IL.Core.Analysis;
 
-internal static class DelegateConstructorRecovery
+internal static partial class DelegateConstructorRecovery
 {
     private const int MethodPointer = 0x10;
     private const int InvokeImpl = 0x18;
@@ -22,56 +17,30 @@ internal static class DelegateConstructorRecovery
     private const int Method = 0x28;
     private const int InterpreterInvoke = 0x38;
     private const int MethodCode = 0x40;
-    private const int MethodInfoVirtualPointer = 8;
-    private const int MethodInfoFlags = 0x4C;
-    private const int MethodInfoParameterCount = 0x52;
     private const int StaticFlag = 0x10;
-
-    private static readonly ConcurrentDictionary<(ApplicationAnalysisContext App, ulong Address), bool> OutlinedHelpers = new();
-
-    internal static bool IsOutlinedHelper(ApplicationAnalysisContext app, ulong address) =>
-        NativeHelperRecovery.IsWin64(app) && OutlinedHelpers.GetOrAdd((app, address),
-            key => MatchOutlined(NativeHelperRecovery.ReadInstructions(key.App, key.Address, 0xCA)));
-
-    private static bool MatchOutlined(InstructionList body)
-    {
-        if (body.Count < 30
-            || body[0] is not { Code: Code.Sub_rm64_imm8, Op0Register: NativeRegister.RSP, Immediate8: 0x28 }
-            || body[1] is not { Code: Code.Cmp_rm32_imm8, IsIPRelativeMemoryOperand: true, Immediate8: 0 }
-            || body[2] is not { Mnemonic: Mnemonic.Mov, Op0Register: NativeRegister.R11, Op1Register: NativeRegister.RDX }
-            || body[3] is not { Code: Code.Mov_r64_rm64, Op0Register: NativeRegister.RAX, Op1Kind: OpKind.Memory,
-                MemoryBase: NativeRegister.R8, MemoryIndex: NativeRegister.None, MemoryDisplacement64: MethodInfoVirtualPointer }
-            || body[4] is not { Mnemonic: Mnemonic.Mov, Op0Register: NativeRegister.R9, Op1Register: NativeRegister.RCX }
-            || !IsNativeStore(body[5], NativeRegister.RCX, MethodPointer, NativeRegister.RAX)
-            || !IsNativeStore(body[6], NativeRegister.RCX, Method, NativeRegister.R8)
-            || !IsNativeStore(body[7], NativeRegister.RCX, Target, NativeRegister.RDX))
-            return false;
-
-        return body.Any(i => i is { Code: Code.Test_rm8_imm8, Op0Kind: OpKind.Memory, MemoryBase: NativeRegister.R8,
-                   MemoryIndex: NativeRegister.None, MemoryDisplacement64: MethodInfoFlags, Immediate8: StaticFlag })
-            && body.Any(i => i is { Code: Code.Movzx_r32_rm8, Op1Kind: OpKind.Memory, MemoryBase: NativeRegister.R8,
-                   MemoryIndex: NativeRegister.None, MemoryDisplacement64: MethodInfoParameterCount })
-            && body.Any(i => IsNativeStore(i, NativeRegister.R9, InvokeImpl, NativeRegister.RAX))
-            && body.Any(i => IsNativeStore(i, NativeRegister.R9, InterpreterInvoke, NativeRegister.RAX));
-    }
-
-    private static bool IsNativeStore(NativeInstruction instruction, NativeRegister @base, ulong offset, NativeRegister source) =>
-        instruction is { Code: Code.Mov_rm64_r64, Op0Kind: OpKind.Memory, MemoryIndex: NativeRegister.None }
-        && instruction.MemoryBase == @base && instruction.MemoryDisplacement64 == offset && instruction.Op1Register == source;
 
     internal static void Run(MethodAnalysisContext method)
     {
         if (!NativeHelperRecovery.IsWin64(method.AppContext))
             return;
 
+        var pointerOffset = Il2CppRuntimeOffsets.MethodInfoCallPointer64(method.AppContext);
+        var flagsOffset = (int)Il2CppRuntimeOffsets.MethodInfoFlags64(method.AppContext);
+        var paramCountOffset = (int)Il2CppRuntimeOffsets.MethodInfoParametersCount64(method.AppContext);
+
         var cfg = method.ControlFlowGraph!;
         var defs = MetadataResolver.GetSsaDefinitions(cfg);
         foreach (var call in cfg.Instructions)
         {
-            if (call is not { OpCode: OpCode.Call, Operands: [Immediate address, _, LocalVariable receiver, var target, var methodInfo, ..] }
-                || !IsOutlinedHelper(method.AppContext, address.UnsignedValue)
-                || ResolveMethodInfo(methodInfo, defs) is not { } info)
+            if (call.OpCode is not (OpCode.Call or OpCode.CallVoid) || call.Operands[0] is not Immediate address)
                 continue;
+            var argBase = call.OpCode == OpCode.CallVoid ? 1 : 2;
+            if (call.Operands.Count < argBase + 3
+                || call.Operands[argBase] is not LocalVariable receiver
+                || !IsOutlinedHelper(method.AppContext, address.UnsignedValue)
+                || ResolveMethodInfo(call.Operands[argBase + 2], defs) is not { } info)
+                continue;
+            var target = call.Operands[argBase + 1];
 
             var allocation = AllocationOf(receiver, defs);
             if (ResolveConstructor(receiver.Type ?? AllocatedType(allocation)) is not { } ctor)
@@ -90,11 +59,12 @@ internal static class DelegateConstructorRecovery
                     || DelegateMember(first.Operands[0]) is not { Offset: MethodPointer, Receiver: var receiver }
                     || AllocationOf(receiver, defs) is not { } allocation
                     || ResolveConstructor(AllocatedType(allocation)) is not { } ctor
-                    || LoadSource(first.Operands[1], defs) is not MemoryOperand { Index: null, Addend: MethodInfoVirtualPointer, Base: { } pointerOwner }
+                    || LoadSource(first.Operands[1], defs) is not MemoryOperand { Index: null, Base: { } pointerOwner } ptrMem
+                    || ptrMem.Addend != pointerOffset
                     || ResolveMethodInfo(pointerOwner, defs) is not { } info)
                     continue;
 
-                TryRecoverInline(cfg, block, i, allocation, ctor, info, defs);
+                TryRecoverInline(cfg, block, i, allocation, ctor, info, flagsOffset, paramCountOffset, defs);
             }
         }
 
@@ -202,7 +172,7 @@ internal static class DelegateConstructorRecovery
     }
 
     private static void TryRecoverInline(ISILControlFlowGraph cfg, Block start, int first, Instruction allocation, MethodAnalysisContext ctor,
-        RuntimeMethodInfoAnalysisContext info, Dictionary<LocalVariable, Instruction> defs)
+        RuntimeMethodInfoAnalysisContext info, int flagsOffset, int paramCountOffset, Dictionary<LocalVariable, Instruction> defs)
     {
         var allocationBlock = FindAllocationBlock(start, first, allocation, defs);
         if (allocationBlock == null)
@@ -338,17 +308,17 @@ internal static class DelegateConstructorRecovery
                         || !ReferenceEquals(ResolveMethodInfo(local, defs)?.RepresentedMethod, info.RepresentedMethod))
                         continue;
 
-                    if (addend == MethodInfoFlags && instruction is { OpCode: OpCode.And, Operands: [_, _, Immediate { Value: StaticFlag }] })
+                    if (addend == flagsOffset && instruction is { OpCode: OpCode.And, Operands: [_, _, Immediate { Value: StaticFlag }] })
                     {
                         foundFlags = true;
                         checks.Add((instruction, operand, info.RepresentedMethod.IsStatic ? StaticFlag : 0));
                     }
-                    else if (addend == MethodInfoFlags && instruction.OpCode == OpCode.Move)
+                    else if (addend == flagsOffset && instruction.OpCode == OpCode.Move)
                     {
                         foundFlags = true;
                         checks.Add((instruction, operand, (ushort)info.RepresentedMethod.Attributes));
                     }
-                    else if (addend == MethodInfoParameterCount && instruction.OpCode == OpCode.Move)
+                    else if (addend == paramCountOffset && instruction.OpCode == OpCode.Move)
                         checks.Add((instruction, operand, info.RepresentedMethod.Parameters.Count));
                 }
             }
@@ -432,55 +402,6 @@ internal static class DelegateConstructorRecovery
         return definition == allocation
                || definition.OpCode == OpCode.Phi && definition.Operands.Count > 1
                    && definition.Operands.Skip(1).All(input => ResolvesToAllocation(input, allocation, defs, depth + 1));
-    }
-
-    private static bool IsInitializedClosureSingleton(Instruction definition)
-    {
-        if (definition is not { OpCode: OpCode.Move, Operands: [_, FieldReference { Chain.Count: 1,
-                RootField: { IsStatic: true, Name: "<>9", DeclaringType: { Name: "<>c" } closure } field } reference] }
-            || (field.Attributes & FieldAttributes.InitOnly) == 0 || field.FieldType != closure
-            || closure.Methods.FirstOrDefault(m => m is { Name: ".cctor", IsStatic: true }) is not { } initializer
-            || initializer.UnderlyingPointer == 0)
-            return false;
-
-        // The generated type initializer allocates the closure and publishes it before its GC
-        // barrier. Check the allocator and the exact static slot rather than assuming a name is non-null.
-        // Types are analyzed in parallel, so the initializer's body may not have been read into
-        // RawBytes yet: disassemble it straight from the binary, which never changes.
-        var app = closure.AppContext;
-        var functions = app.GetOrCreateKeyFunctionAddresses();
-        var body = NativeHelperRecovery.ReadInstructions(app, initializer.UnderlyingPointer, 0x80)
-            .TakeWhile(i => i.Mnemonic != Mnemonic.Ret).ToArray();
-        if (body is not
-            [
-                { Code: Code.Sub_rm64_imm8, Op0Register: NativeRegister.RSP },
-                { Code: Code.Cmp_rm8_imm8, IsIPRelativeMemoryOperand: true, Immediate8: 0 },
-                { Mnemonic: Mnemonic.Jne, NearBranchTarget: var initialized },
-                { Mnemonic: Mnemonic.Lea, IsIPRelativeMemoryOperand: true, IPRelativeMemoryAddress: var typeSlot },
-                { Code: Code.Call_rel32_64, NearBranchTarget: var metadataInit },
-                { Mnemonic: Mnemonic.Or, HasLockPrefix: true, MemoryBase: NativeRegister.RSP },
-                { Code: Code.Mov_rm8_imm8, IsIPRelativeMemoryOperand: true, Immediate8: 1 },
-                { Code: Code.Mov_r64_rm64, Op0Register: NativeRegister.RCX, IsIPRelativeMemoryOperand: true,
-                    IP: var typeLoad, IPRelativeMemoryAddress: var allocType },
-                { Code: Code.Call_rel32_64, NearBranchTarget: var allocate },
-                { Code: Code.Mov_r64_rm64, Op0Register: NativeRegister.RCX, IsIPRelativeMemoryOperand: true, IPRelativeMemoryAddress: var storeType },
-                { Code: Code.Mov_r64_rm64, Op0Register: NativeRegister.RDX, Op1Kind: OpKind.Memory, MemoryBase: NativeRegister.RCX,
-                    MemoryIndex: NativeRegister.None, MemoryDisplacement64: 0xB8 },
-                var publish,
-                ..
-            ])
-            return false;
-
-        return typeLoad == initialized && typeSlot == allocType && allocType == storeType
-               && (metadataInit == functions.il2cpp_codegen_initialize_runtime_metadata
-                   || metadataInit == functions.il2cpp_codegen_initialize_runtime_metadata_inline)
-               && (allocate == functions.il2cpp_vm_object_new || allocate == functions.il2cpp_object_new)
-               && app.LibCpp2IlContext.GetTypeGlobalByAddress(allocType) is { } type
-               && app.ResolveIl2CppType(type) == closure
-               && IsNativeStore(publish, NativeRegister.RDX, (ulong)reference.Offset, NativeRegister.RAX)
-               && body.Skip(12).All(i => i.Mnemonic != Mnemonic.Call
-                   && (i.OpCount == 0 || i.Op0Kind != OpKind.Memory
-                       || i.Mnemonic is Mnemonic.Cmp or Mnemonic.Prefetchw or Mnemonic.Cmpxchg or Mnemonic.Nop));
     }
 
     private static Block? FindAllocationBlock(Block block, int before, Instruction allocation, Dictionary<LocalVariable, Instruction> defs)

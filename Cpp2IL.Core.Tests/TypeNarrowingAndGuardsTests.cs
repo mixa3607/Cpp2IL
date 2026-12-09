@@ -196,7 +196,7 @@ public class TypeNarrowingAndGuardsTests
         var copy = Local("rdi");
         var condition = Local("TEMP");
         var merge = BlockWith(new Instruction(5, OpCode.Return));
-        var init = BlockWith(new Instruction(4, OpCode.CallVoid, new Immediate(0x1803204F0), methodInfo));
+        var init = BlockWith(new Instruction(4, OpCode.CallVoid, new Immediate(0x1800DA000), methodInfo));
         var guard = BlockWith(
             new Instruction(0, OpCode.Move, table, resolved ? new MethodRgctxTableTypeAnalysisContext(method, method.CustomAttributeAssembly)
                 : new MemoryOperand(methodInfo, addend: 0x38)),

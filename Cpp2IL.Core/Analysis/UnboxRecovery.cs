@@ -88,8 +88,12 @@ public static class UnboxRecovery
                         var box = instruction is { OpCode: OpCode.Move, Destination: LocalVariable slot } && operandIndex == 1
                             ? FindImmediateBox(cfg, candidate, i, slot)
                             : null;
+                        var inferredBoxType = box == null && instruction is { OpCode: OpCode.Move, Destination: LocalVariable loaded } && operandIndex == 1
+                            ? FindDeferredBoxType(cfg, loaded)
+                            : null;
                         var readType = box?.Operands[1] as TypeAnalysisContext
-                            ?? OperandReadType(method, instruction, operandIndex);
+                            ?? OperandReadType(method, instruction, operandIndex)
+                            ?? inferredBoxType;
                         if (readType == null)
                             continue;
 
@@ -105,7 +109,11 @@ public static class UnboxRecovery
 
                         recoveredPayload = true;
                         if (box == null)
+                        {
                             instruction.SetOperand(operandIndex, payload);
+                            if (inferredBoxType != null && instruction.Destination is LocalVariable dest && dest.Type == null)
+                                dest.Type = inferredBoxType;
+                        }
                         else
                         {
                             box.SetOperand(2, payload);
@@ -188,6 +196,53 @@ public static class UnboxRecovery
             }
         }
         return box;
+    }
+
+    // When a boxed payload lane is loaded into a register before an intervening call and later
+    // copied into a temporary that is immediately boxed (`tmp = lane; Box(T, &tmp)`), the Box
+    // still proves the lane's type even though the load cannot sink across the call.
+    private static TypeAnalysisContext? FindDeferredBoxType(ISILControlFlowGraph cfg, LocalVariable loaded)
+    {
+        TypeAnalysisContext? boxedType = null;
+        var sawUse = false;
+        foreach (var block in cfg.Blocks)
+        {
+            for (var i = 0; i < block.Instructions.Count; i++)
+            {
+                var instruction = block.Instructions[i];
+                if (ReferenceEquals(instruction.Destination, loaded))
+                    continue;
+
+                var readsLoaded = false;
+                foreach (var operand in instruction.Operands)
+                {
+                    if (ReferenceEquals(operand, instruction.Destination))
+                        continue;
+                    if (Instruction.EnumerateLocals(operand, includeStaticFieldReceivers: true).Contains(loaded))
+                    {
+                        readsLoaded = true;
+                        break;
+                    }
+                }
+                if (!readsLoaded)
+                    continue;
+
+                sawUse = true;
+                if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable copy, LocalVariable src] }
+                    || !ReferenceEquals(src, loaded)
+                    || i + 1 >= block.Instructions.Count
+                    || block.Instructions[i + 1] is not
+                        { OpCode: OpCode.Box, Operands: [_, TypeAnalysisContext targetType, AddressOf { Target: LocalVariable addressed }] }
+                    || !ReferenceEquals(addressed, copy))
+                    return null;
+
+                if (boxedType != null && !SameType(boxedType, targetType))
+                    return null;
+                boxedType = targetType;
+            }
+        }
+
+        return sawUse ? boxedType : null;
     }
 
     private static bool SameType(TypeAnalysisContext? left, TypeAnalysisContext right)

@@ -84,16 +84,20 @@ public class GSharedVtAndRgctxTests
         }
     }
 
-    [Test]
-    public void MethodInfoFieldsResolveToTheOwningClassAndItsRgctxTable()
+    [TestCase(false)]
+    [TestCase(true)]
+    public void MethodInfoFieldsResolveToTheOwningClassAndItsRgctxTable(bool v29OrNewer)
     {
-        var method = SharedGenericMethod("Load", ["key"], "c3");
+        var app = v29OrNewer ? TestGameLoader.LoadSimple2022Game() : _app;
+        var klassOffset = v29OrNewer ? 0x20 : 0x18;
+        var rgctxOffset = v29OrNewer ? 0x38 : 0x30;
+        var method = SharedGenericMethod("Load", ["key"], "c3", app);
         var methodInfo = new RuntimeMethodInfoAnalysisContext(method, method.DeclaringType!.DeclaringAssembly);
         var info = new LocalVariable("methodInfo", new Register(null, "r9"), methodInfo);
         var klass = new LocalVariable("klass", Reg("rax"));
         var table = new LocalVariable("table", Reg("rcx"));
-        var klassLoad = new Instruction(0, OpCode.Move, klass, new MemoryOperand(info, addend: 0x20));
-        var tableLoad = new Instruction(1, OpCode.Move, table, new MemoryOperand(info, addend: 0x38));
+        var klassLoad = new Instruction(0, OpCode.Move, klass, new MemoryOperand(info, addend: klassOffset));
+        var tableLoad = new Instruction(1, OpCode.Move, table, new MemoryOperand(info, addend: rgctxOffset));
         method.ControlFlowGraph = new ISILControlFlowGraph([klassLoad, tableLoad, new Instruction(2, OpCode.Return)]);
 
         Assert.That(RgctxResolver.Run(method), Is.True);
@@ -111,9 +115,10 @@ public class GSharedVtAndRgctxTests
     /// A generic method whose return value is an open method parameter, so the runtime size of the
     /// result is only known per instantiation.
     /// </summary>
-    private SharedGenericSyntheticMethod SharedGenericMethod(string name, string[] parameterNames, string bodyHex)
+    private SharedGenericSyntheticMethod SharedGenericMethod(string name, string[] parameterNames, string bodyHex, ApplicationAnalysisContext? appOverride = null)
     {
-        var method = new SharedGenericSyntheticMethod(_app)
+        var app = appOverride ?? _app;
+        var method = new SharedGenericSyntheticMethod(app)
         {
             DefaultNameOverride = name,
             RawBytes = new BinarySlice(Convert.FromHexString(bodyHex)),
@@ -125,7 +130,7 @@ public class GSharedVtAndRgctxTests
         method.ReturnType = parameter;
 
         for (var i = 0; i < parameterNames.Length; i++)
-            method.Parameters.Add(new InjectedParameterAnalysisContext(parameterNames[i], _app.SystemTypes.SystemStringType,
+            method.Parameters.Add(new InjectedParameterAnalysisContext(parameterNames[i], app.SystemTypes.SystemStringType,
                 ParameterAttributes.None, i, method));
 
         return method;

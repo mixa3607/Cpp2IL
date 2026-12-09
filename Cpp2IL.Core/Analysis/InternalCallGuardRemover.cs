@@ -288,6 +288,23 @@ public static class InternalCallGuardRemover
                     continue;
                 }
 
+                // MethodInfo::methodPointer is at offset 0 on all IL2CPP versions (`mov rax, [r9]`).
+                if (instruction is { OpCode: OpCode.Move, Operands: [_, MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: var ptrBase }] }
+                    && ResolveMethodPointerBase(ptrBase, pointers) is { } dereferenced)
+                {
+                    if (!pointers.TryGetValue(destination, out var existing))
+                    {
+                        pointers[destination] = dereferenced;
+                        learned = true;
+                    }
+                    else if (!ReferenceEquals(existing, dereferenced))
+                    {
+                        pointers.Remove(destination);
+                        poisoned.Add(destination);
+                    }
+                    continue;
+                }
+
                 if (instruction.OpCode == OpCode.Phi && instruction.Operands.Count >= 2)
                 {
                     MethodAnalysisContext? merged = null;
@@ -333,6 +350,8 @@ public static class InternalCallGuardRemover
                 {
                     LocalVariable target when pointers.TryGetValue(target, out var known) => known,
                     RuntimeMethodInfoAnalysisContext { RepresentedMethod: { } direct } => direct,
+                    MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: var ptrBase }
+                        when ResolveMethodPointerBase(ptrBase, pointers) is { } dereferenced => dereferenced,
                     _ => null,
                 };
 
@@ -387,4 +406,12 @@ public static class InternalCallGuardRemover
 
         return changed;
     }
+
+    private static MethodAnalysisContext? ResolveMethodPointerBase(IOperand? ptrBase, Dictionary<LocalVariable, MethodAnalysisContext> pointers) =>
+        ptrBase switch
+        {
+            LocalVariable target when pointers.TryGetValue(target, out var known) => known,
+            RuntimeMethodInfoAnalysisContext { RepresentedMethod: { } direct } => direct,
+            _ => null,
+        };
 }

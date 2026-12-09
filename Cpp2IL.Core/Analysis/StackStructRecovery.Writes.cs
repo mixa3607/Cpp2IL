@@ -132,6 +132,16 @@ public static partial class StackStructRecovery
             if (rewritten.Count == 0)
                 continue;
 
+            // When the slot's only definition is itself one of the lane writes (e.g. a store to
+            // offset 0 in producerBlock), any lane write in a strictly earlier block belongs to a
+            // previous occupant of the reused stack address (such as a staged enumerator). Do not
+            // pull the slot's zero-init back into that earlier block.
+            if (CountDefinitions(cfg, slot, out var existingDef) == 1 && existingDef is { } defSite
+                && rewritten.Any(write => write.Block == defSite.Block && write.Index == defSite.Index))
+            {
+                rewritten.RemoveAll(write => write.Block != defSite.Block && !dominators.Dominates(defSite.Block, write.Block));
+            }
+
             if (!EnsureSlotDefined(method, dominators, slot, rewritten.Select(write => (write.Block, write.Index)).ToList()))
                 continue;
 
@@ -149,7 +159,7 @@ public static partial class StackStructRecovery
                 write.Instruction.SetOperands(new FieldReference(write.Chain, slot, relativeOffset), value);
                 if (value is LocalVariable stored && stored.Type?.FullName == type.FullName)
                     stored.Type = write.Chain[^1].FieldType;
-                RecordLaneWrite(method, write.Instruction, call);
+                RecordLaneWrite(method, write.Instruction, call, argument);
                 changed = true;
             }
         }
@@ -201,32 +211,95 @@ public static partial class StackStructRecovery
             return promoted;
 
         var singleDefs = SingleDefinitions(method.ControlFlowGraph!);
-
-        foreach (var head in writes)
+        var syntheticZeroDefs = new List<Instruction>();
+        Instruction? existingRealDef = null;
+        var realDefCount = 0;
+        foreach (var block in method.ControlFlowGraph!.Blocks)
         {
+            foreach (var insn in block.Instructions)
+            {
+                if (!ReferenceEquals(insn.Destination, slot))
+                    continue;
+                if (insn is { Index: -1, OpCode: OpCode.Move, Operands: [_, Immediate { Value: 0 }] })
+                    syntheticZeroDefs.Add(insn);
+                else
+                {
+                    realDefCount++;
+                    existingRealDef ??= insn;
+                }
+            }
+        }
+        if (realDefCount > 1)
+            return promoted;
+
+        // Iterate from the latest write backwards so duplicate staging stores pick the final copy,
+        // and never promote a different instruction into `slot` when `slot` already has a real
+        // definition (synthetic zero-inits inserted on an earlier pass before the source's type
+        // was resolved can be replaced cleanly).
+        for (var h = writes.Count - 1; h >= 0; h--)
+        {
+            var head = writes[h];
             if (head.WriteOffset != offset || head.Width != 8
                 || head.Value is not LocalVariable source || source.Type?.FullName != type.FullName)
                 continue;
 
-            var tail = writes.FirstOrDefault(write => ReferenceEquals(write.Block, head.Block)
-                && write.WriteOffset == offset + 8 && write.Width == 4);
-            if (tail.Instruction == null)
+            if (existingRealDef != null && !ReferenceEquals(head.Instruction, existingRealDef))
                 continue;
 
-            var tailIsSourceOffset8 = IsSourceOffset8Field(tail.Value, source, singleDefs);
+            var tail = writes.LastOrDefault(write => ReferenceEquals(write.Block, head.Block)
+                && write.WriteOffset == offset + 8 && write.Width == 4);
+            Instruction? tailInstruction = tail.Instruction;
+            IOperand? tailValue = tail.Value;
+            var tailIndex = tail.Index;
+
+            // An earlier pass (before an icall typed `source`) may already have turned the +8 lane
+            // store into `slot.z = tailValue` and inserted a synthetic `slot = 0` before it.
+            if (tailInstruction == null)
+            {
+                for (var k = head.Block.Instructions.Count - 1; k > head.Index; k--)
+                {
+                    if (head.Block.Instructions[k] is
+                        {
+                            OpCode: OpCode.Move,
+                            Operands: [FieldReference { Offset: 8 } tailField, var fieldVal]
+                        } candidateTail
+                        && ReferenceEquals(tailField.Local, slot))
+                    {
+                        tailInstruction = candidateTail;
+                        tailValue = fieldVal;
+                        tailIndex = k;
+                        break;
+                    }
+                }
+            }
+
+            if (tailInstruction == null || tailValue == null)
+                continue;
+
+            var tailIsSourceOffset8 = IsSourceOffset8Field(tailValue, source, singleDefs);
             if (tailIsSourceOffset8)
             {
+                foreach (var syntheticZero in syntheticZeroDefs)
+                {
+                    syntheticZero.OpCode = OpCode.Nop;
+                    syntheticZero.SetOperands();
+                }
                 head.Instruction.SetOperands(slot, source);
-                tail.Instruction.OpCode = OpCode.Nop;
-                tail.Instruction.SetOperands();
+                tailInstruction.OpCode = OpCode.Nop;
+                tailInstruction.SetOperands();
                 promoted.Add(head.Instruction);
                 return promoted;
             }
 
             // A distinct `.z` write after the 8-byte copy (`v = source; v.z = customZ`): keep the
             // whole-struct copy for `.x`/`.y` and preserve `tail` so it becomes `slot.z = customZ`.
-            if (tail.Index > head.Index)
+            if (tailIndex > head.Index)
             {
+                foreach (var syntheticZero in syntheticZeroDefs)
+                {
+                    syntheticZero.OpCode = OpCode.Nop;
+                    syntheticZero.SetOperands();
+                }
                 head.Instruction.SetOperands(slot, source);
                 promoted.Add(head.Instruction);
                 return promoted;
@@ -284,10 +357,16 @@ public static partial class StackStructRecovery
                 return false;
 
             // A lane store that is itself the slot's definition first needs a whole value, then
-            // the lane becomes a field of it.
+            // the lane becomes a field of it. Place the zero-init before the earliest lane write
+            // in the same block so earlier sub-slot writes in that block still see a defined struct
+            // without pulling the zero-init into an earlier block.
             if (writes.Any(write => write.Block == existing.Block && write.Index == existing.Index))
             {
-                existing.Block.Instructions.Insert(existing.Index, new Instruction(-1, OpCode.Move, slot, new Immediate(0)));
+                if (!writes.All(write => write.Block == existing.Block || dominators.Dominates(existing.Block, write.Block)))
+                    return false;
+
+                var initIndex = writes.Where(write => write.Block == existing.Block).Min(write => write.Index);
+                existing.Block.Instructions.Insert(initIndex, new Instruction(-1, OpCode.Move, slot, new Immediate(0)));
                 return true;
             }
 
@@ -318,16 +397,16 @@ public static partial class StackStructRecovery
         return true;
     }
 
-    private static void RecordLaneWrite(MethodAnalysisContext method, Instruction write, Instruction call)
+    private static void RecordLaneWrite(MethodAnalysisContext method, Instruction write, Instruction call, int argumentIndex)
     {
-        var writes = method.GetExtraData<List<(Instruction Write, Instruction Call)>>(LaneWritesKey);
+        var writes = method.GetExtraData<List<(Instruction Write, Instruction Call, int ArgumentIndex)>>(LaneWritesKey);
         if (writes == null)
         {
             writes = [];
             method.PutExtraData(LaneWritesKey, writes);
         }
 
-        writes.Add((write, call));
+        writes.Add((write, call, argumentIndex));
     }
 
     /// <summary>
@@ -337,16 +416,16 @@ public static partial class StackStructRecovery
     /// </summary>
     internal static void RestoreLaneWriteTargets(MethodAnalysisContext method)
     {
-        if (method.GetExtraData<List<(Instruction Write, Instruction Call)>>(LaneWritesKey) is not { Count: > 0 } writes)
+        if (method.GetExtraData<List<(Instruction Write, Instruction Call, int ArgumentIndex)>>(LaneWritesKey) is not { Count: > 0 } writes)
             return;
 
         var carriers = CollectAddressCarriers(method.ControlFlowGraph!);
-        foreach (var (write, call) in writes)
+        foreach (var (write, call, argumentIndex) in writes)
         {
             if (write.OpCode != OpCode.Move || write.Operands.Count != 2 || write.Operands[0] is not FieldReference field)
                 continue;
 
-            var slot = AddressedSlot(call, carriers);
+            var slot = AddressedSlotAt(call, argumentIndex, carriers);
             if (slot != null && !ReferenceEquals(field.Local, slot))
                 field.Local = slot;
         }
@@ -354,13 +433,16 @@ public static partial class StackStructRecovery
         writes.Clear();
     }
 
-    private static LocalVariable? AddressedSlot(Instruction call, Dictionary<LocalVariable, LocalVariable> carriers)
+    private static LocalVariable? AddressedSlotAt(Instruction call, int argumentIndex, Dictionary<LocalVariable, LocalVariable> carriers)
     {
-        foreach (var operand in call.Operands)
+        if (argumentIndex >= 0 && argumentIndex < call.Operands.Count)
+        {
+            var operand = call.Operands[argumentIndex];
             if (operand is AddressOf { Target: LocalVariable addressed })
                 return addressed;
-            else if (operand is LocalVariable carrier && carriers.TryGetValue(carrier, out var carried))
+            if (operand is LocalVariable carrier && carriers.TryGetValue(carrier, out var carried))
                 return carried;
+        }
 
         return null;
     }
@@ -403,7 +485,17 @@ public static partial class StackStructRecovery
                && visited.Add(source))
             source = next;
 
-        if (!definitions.ContainsKey(source) && !method.ParameterLocals.Contains(source))
+        if (!definitions.ContainsKey(source) && !method.ParameterLocals.Contains(source)
+            && !HasAddressTaken(method.ControlFlowGraph!, source))
             definition.SetOperands(slot, new Immediate(0));
+    }
+
+    private static bool HasAddressTaken(ISILControlFlowGraph cfg, LocalVariable local)
+    {
+        foreach (var instruction in cfg.Instructions)
+            foreach (var operand in instruction.Operands)
+                if (operand is AddressOf { Target: LocalVariable target } && ReferenceEquals(target, local))
+                    return true;
+        return false;
     }
 }

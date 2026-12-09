@@ -266,7 +266,13 @@ public static partial class StackStructRecovery
                     || StackOffsetOf(copy) is not { } copyOffset)
                     continue;
 
-                var staged = copy.Type ?? OperandType(move.Operands[1]);
+                // A move whose source is a reference type is writing a single leading reference
+                // field into offset 0, not staging a whole value-type struct.
+                var sourceType = OperandType(move.Operands[1]);
+                if (sourceType is { IsValueType: false })
+                    continue;
+
+                var staged = copy.Type ?? sourceType;
                 if (staged == null || !staged.IsValueType || staged.IsEnumType || staged.Type.IsIl2CppPrimitive())
                     continue;
 
@@ -460,8 +466,8 @@ public static partial class StackStructRecovery
                         // A read that covers the whole slot names the struct itself, not its leading
                         // field: a 16-byte SIMD load of a Quaternion or Color slot is the whole
                         // value, and resolving it to .x would drop the other three lanes.
-                        if (relativeOffset == 0 && raw != slot
-                            && MetadataResolver.NativeAccessWidth(method, instruction) == size)
+                        var accessWidth = MetadataResolver.NativeAccessWidth(method, instruction);
+                        if (relativeOffset == 0 && raw != slot && accessWidth > 0 && accessWidth >= size)
                         {
                             instruction.SetOperand(j, slot);
                             changed = true;
@@ -487,6 +493,19 @@ public static partial class StackStructRecovery
 
                         if (MetadataResolver.FindFieldChainForAccess(slot.Type!, relativeOffset, expectedType) is not { } chain)
                             continue;
+
+                        // Never narrow a multi-lane SIMD load (e.g. a 16-byte enumerator staging
+                        // copy) into a smaller leading field such as the 8-byte `list` pointer.
+                        if (accessWidth > 0)
+                        {
+                            var pointerSize = method.AppContext.Binary.PointerSizeBytes;
+                            var leafType = chain[^1].FieldType;
+                            var fieldSize = leafType.IsValueType
+                                ? GenericInstanceFieldLayout.ValueTypeSize(leafType, pointerSize)
+                                : pointerSize;
+                            if (fieldSize > 0 && accessWidth > fieldSize)
+                                continue;
+                        }
 
                         var field = new FieldReference(chain, slot, (int)relativeOffset);
                         if (operand is LocalVariable laneLocal && laneLocal.Type?.FullName == slot.Type!.FullName)

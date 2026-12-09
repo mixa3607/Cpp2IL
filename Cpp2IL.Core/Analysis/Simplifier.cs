@@ -109,6 +109,7 @@ public static class Simplifier
             dependencies.Add(local);
             var registers = dependencies.Select(dependency => dependency.Register).ToHashSet();
             var stopAtJoins = registers.Any(register => definitionCounts.TryGetValue(register, out var count) && count > 1);
+            var readsMemory = ReadsMutableMemory(replacement);
 
             var visited = new HashSet<Block> { startBlock };
             var availableAfter = new HashSet<Block>();
@@ -131,8 +132,10 @@ public static class Simplifier
                     }
 
                     // Stores evaluate their sources, including their addresses, before the write.
+                    // A memory-reading replacement cannot be forwarded past any subsequent store or call.
                     if ((destination != null && dependencies.Contains(destination))
-                        || (instruction.ImplicitDefinition is { } implicitDefinition && registers.Contains(implicitDefinition)))
+                        || (instruction.ImplicitDefinition is { } implicitDefinition && registers.Contains(implicitDefinition))
+                        || (readsMemory && MayWriteMemory(instruction)))
                     {
                         reassigned = true;
                         break;
@@ -211,6 +214,21 @@ public static class Simplifier
         private static IEnumerable<LocalVariable> ReferencedLocals(IOperand? operand) =>
             Instruction.EnumerateLocals(operand, includeStaticFieldReceivers: false);
 
+        private static bool ReadsMutableMemory(IOperand operand) => operand switch
+        {
+            FieldReference or ArrayAccess => true,
+            // Il2CppClass metadata pointers (e.g. static_fields at +0xB8, element_class at +0x40) are immutable.
+            MemoryOperand { Base: RuntimeClassTypeAnalysisContext } => false,
+            MemoryOperand { Base: LocalVariable { Type: RuntimeClassTypeAnalysisContext } } => false,
+            MemoryOperand => true,
+            _ => false,
+        };
+
+        private static bool MayWriteMemory(Instruction instruction) =>
+            instruction.IsCall
+            || instruction.OpCode is OpCode.IndirectCall or OpCode.IndirectJump
+            || instruction.Destination is FieldReference or MemoryOperand or ArrayAccess;
+
         // Compound operands may be shared, so build a new operand instead of mutating it.
         private static IOperand? ReplaceOperand(IOperand operand, LocalVariable local, IOperand replacement)
         {
@@ -224,7 +242,9 @@ public static class Simplifier
                 MemoryOperand memory when ReferenceEquals(memory.Base, local) || ReferenceEquals(memory.Index, local)
                     => new MemoryOperand(ReferenceEquals(memory.Base, local) ? source : memory.Base,
                         ReferenceEquals(memory.Index, local) ? source : memory.Index, memory.Addend, memory.Scale),
-                FieldReference field when !field.RootField.IsStatic && field.Local == local => new FieldReference(field.Chain, source, field.Offset),
+                FieldReference field when !field.RootField.IsStatic && field.Local == local
+                    && SsaSimplifier.IsCompatibleFieldReceiver(field, source)
+                    => new FieldReference(field.Chain, source, field.Offset),
                 ArrayAccess array when array.GetType() == typeof(ArrayAccess)
                     && (array.Array == local || ReplaceOperand(array.Index, local, source) != null)
                     => new ArrayAccess(array.Array == local ? source : array.Array,

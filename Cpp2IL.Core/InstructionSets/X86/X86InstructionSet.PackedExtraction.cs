@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using Iced.Intel;
+using LibCpp2IL.PE;
 
 namespace Cpp2IL.Core.InstructionSets;
 
@@ -56,6 +57,7 @@ public partial class X86InstructionSet
             var infoFactory = new InstructionInfoFactory();
             PlanPackedShiftExtractions(native, predecessors, branchTargets, infoFactory);
             PlanPackedLaneExtractions(native, predecessors, infoFactory);
+            PlanSpilledHighDwordLoads(native, predecessors, infoFactory);
             PlanPackedPairStores(native, predecessors, infoFactory);
         }
 
@@ -157,108 +159,6 @@ public partial class X86InstructionSet
                         break;
                 }
             }
-        }
-
-        /// <summary>
-        /// A 64-bit store of a register that provably holds two packed <see cref="float"/> lanes:
-        /// Win64 returns and passes a <c>Vector2</c> this way, and the compiler interleaves two
-        /// scalar differences into one <c>unpcklps</c> before storing them. The two lanes are
-        /// captured before the packer overwrites them and the store becomes two scalar stores.
-        ///
-        /// Only a proven packer is split: an <c>movsd</c> pair is indistinguishable from an 8-byte
-        /// <see cref="double"/> or <see cref="long"/> copy, so those are left whole.
-        /// </summary>
-        private void PlanPackedPairStores(List<Instruction> native, List<int>[] predecessors,
-            InstructionInfoFactory infoFactory)
-        {
-            for (var index = 0; index < native.Count; index++)
-            {
-                var store = native[index];
-                if (store.Mnemonic is not (Mnemonic.Movsd or Mnemonic.Movq)
-                    || store.Op0Kind != OpKind.Memory || store.Op1Kind != OpKind.Register
-                    || !store.Op1Register.IsVectorRegister())
-                    continue;
-
-                if (!TryFindPackedPair(native, predecessors, index, store.Op1Register, infoFactory,
-                        out var packer, out var low, out var high))
-                    continue;
-
-                var lowRegister = new ISIL.Register(null, $"PAIR_LO_{index}_{store.Op1Register}");
-                var highRegister = new ISIL.Register(null, $"PAIR_HI_{index}_{store.Op1Register}");
-                if (!_packedCaptures.TryGetValue(packer, out var captures))
-                    _packedCaptures[packer] = captures = [];
-                captures.Add((lowRegister, low));
-                captures.Add((highRegister, high));
-                _packedPairStores[index] = (lowRegister, highRegister);
-            }
-        }
-
-        // Every path that reaches the store must arrive at one and the same packer, so the two
-        // captured lanes describe the value on all of them.
-        private bool TryFindPackedPair(List<Instruction> native, List<int>[] predecessors, int index, Register value,
-            InstructionInfoFactory infoFactory, out int packer, out ISIL.IOperand low, out ISIL.IOperand high)
-        {
-            packer = -1;
-            low = high = Imm(0L);
-            var pending = new Stack<(int Index, Register Value)>();
-            var visited = new HashSet<(int Index, Register Value)>();
-            pending.Push((index, value));
-            while (pending.TryPop(out var state))
-            {
-                if (!visited.Add(state))
-                    continue;
-                if (state.Index == 0 || predecessors[state.Index].Count == 0)
-                    return false;
-
-                foreach (var predecessor in predecessors[state.Index])
-                {
-                    var candidate = native[predecessor];
-                    var register = state.Value;
-                    if (candidate.FlowControl is FlowControl.Call or FlowControl.IndirectCall
-                        && !(register is >= Register.XMM6 and <= Register.XMM15 && context?.AppContext.Binary is LibCpp2IL.PE.PE))
-                        return false;
-                    if (!WritesVectorRegister(candidate, register, infoFactory))
-                    {
-                        pending.Push((predecessor, register));
-                        continue;
-                    }
-
-                    if (candidate.Op0Kind != OpKind.Register || candidate.Op0Register != register)
-                        return false;
-
-                    // A wide register copy carries the packed pair along with it.
-                    if (candidate.Op1Kind == OpKind.Register
-                        && candidate.Mnemonic is Mnemonic.Movaps or Mnemonic.Movups or Mnemonic.Movdqa or Mnemonic.Movdqu)
-                    {
-                        pending.Push((predecessor, candidate.Op1Register));
-                        continue;
-                    }
-
-                    if (packer >= 0 && packer != predecessor)
-                        return false;
-
-                    if (candidate.Mnemonic == Mnemonic.Unpcklps && candidate.Op1Kind == OpKind.Register)
-                    {
-                        packer = predecessor;
-                        low = ConvertOperand(candidate, 0);
-                        high = ConvertOperand(candidate, 1);
-                        continue;
-                    }
-
-                    // shufps xmm, xmm, 0 duplicates the low lane into both.
-                    if (candidate.Mnemonic == Mnemonic.Shufps && candidate.Op1Kind == OpKind.Register
-                        && (candidate.Immediate8 & 3) == 0 && ((candidate.Immediate8 >> 2) & 3) == 0)
-                    {
-                        packer = predecessor;
-                        low = high = ConvertOperand(candidate, 0);
-                        continue;
-                    }
-
-                    return false;
-                }
-            }
-
-            return packer >= 0;
         }
 
         private ISIL.IOperand PackedMemorySlice(Instruction instruction, int offset)
@@ -383,13 +283,41 @@ public partial class X86InstructionSet
 
                     if (candidate.Op0Kind != OpKind.Register || candidate.Op0Register != value)
                         return false;
+
+                    // Register-to-register MOVSS only overwrites bits [31:0], preserving offset >= 4.
+                    // Register-to-register MOVSD only overwrites bits [63:0], preserving offset >= 8.
+                    if (candidate.Op1Kind == OpKind.Register
+                        && (candidate.Mnemonic == Mnemonic.Movss && offset >= 4
+                            || candidate.Mnemonic == Mnemonic.Movsd && offset >= 8))
+                    {
+                        pending.Push((predecessor, value));
+                        continue;
+                    }
+
                     if ((wideMove || candidate.Mnemonic is Mnemonic.Movq or Mnemonic.Movsd or Mnemonic.Movss or Mnemonic.Movd)
                         && candidate.Op1Kind == OpKind.Memory)
                     {
                         var size = wideMove ? 16 : candidate.Mnemonic is Mnemonic.Movq or Mnemonic.Movsd ? 8 : 4;
                         if (offset < size && offset + bytes > size)
                             return false;
-                        definitions[(predecessor, value)] = offset >= size ? Imm(0L) : PackedMemorySlice(candidate, offset);
+                        if (offset >= size)
+                            definitions[(predecessor, value)] = Imm(0L);
+                        else if (bytes == 4 && TryResolveSpilledStackSlice(native, predecessors, predecessor, candidate, offset, infoFactory, out var spilledSource))
+                            definitions[(predecessor, value)] = spilledSource;
+                        else
+                            definitions[(predecessor, value)] = PackedMemorySlice(candidate, offset);
+                    }
+                    else if (candidate.Mnemonic == Mnemonic.Movq
+                             && candidate.Op1Kind == OpKind.Register && candidate.Op1Register.IsGPR64())
+                    {
+                        if (offset < 8 && offset + bytes > 8)
+                            return false;
+                        if (offset >= 8)
+                            definitions[(predecessor, value)] = Imm(0L);
+                        else if (TryResolveGprPackedSlice(native, predecessors, predecessor, candidate.Op1Register, offset, infoFactory, out var gprSlice))
+                            definitions[(predecessor, value)] = gprSlice;
+                        else
+                            return false;
                     }
                     else if (wideMove && candidate.Op1Kind == OpKind.Register)
                     {

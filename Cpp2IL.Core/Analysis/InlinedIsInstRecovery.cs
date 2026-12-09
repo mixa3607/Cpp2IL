@@ -12,23 +12,23 @@ namespace Cpp2IL.Core.Analysis;
 /// </summary>
 public static class InlinedIsInstRecovery
 {
-    private const long TypeHierarchyOffset64 = 0xC8;
-    private const long TypeHierarchyDepthOffset64 = 0x130;
+    private const long TypeHierarchyOffset64 = Il2CppRuntimeOffsets.ClassTypeHierarchy64;
 
     public static void Run(MethodAnalysisContext method)
     {
         if (method.AppContext.Binary.PointerSizeBytes != 8)
             return;
 
+        var depthOffset = Il2CppRuntimeOffsets.ClassTypeHierarchyDepth64(method.AppContext);
         var cfg = method.ControlFlowGraph!;
         var changed = false;
         var provenOnOkBlocks = new List<(Block Guard, Block OkBlock, LocalVariable ObjLocal, LocalVariable IsInstResult)>();
 
         // Iterate until no more inlined fast-path checks remain (methods often have multiple casts).
-        while (TryRewriteOnce(cfg, method, provenOnOkBlocks) || TryRewriteBooleanDiamond(cfg, method))
+        while (TryRewriteOnce(cfg, method, depthOffset, provenOnOkBlocks) || TryRewriteBooleanDiamond(cfg, method, depthOffset))
             changed = true;
 
-        if (FoldDominatedHierarchyChecks(cfg, provenOnOkBlocks))
+        if (FoldDominatedHierarchyChecks(cfg, depthOffset, provenOnOkBlocks))
             changed = true;
 
         if (changed)
@@ -37,13 +37,14 @@ public static class InlinedIsInstRecovery
             foreach (var (guard, okBlock, obj, result) in provenOnOkBlocks)
                 if (cfg.Blocks.Contains(guard) && guard.Successors.Contains(okBlock))
                     ExactTypeCastRecovery.NarrowUses(cfg, guard, okBlock, obj, result, defs);
-            DeadCodeEliminator.Run(cfg);
+            DeadCodeEliminator.EliminateDeadRegisters(cfg);
         }
     }
 
     private static bool TryRewriteOnce(
         ISILControlFlowGraph cfg,
         MethodAnalysisContext method,
+        long depthOffset,
         List<(Block Guard, Block OkBlock, LocalVariable ObjLocal, LocalVariable IsInstResult)> provenOnOkBlocks)
     {
         var defs = MetadataResolver.GetSsaDefinitions(cfg);
@@ -99,7 +100,7 @@ public static class InlinedIsInstRecovery
             if (failFromDepth != failFromHierarchy || okBlock == failFromHierarchy || okBlock == hierarchyBlock)
                 continue;
 
-            if (!TryMatchTypeCheck(hierLeft, hierRight, depthCondLocal, takenFromDepth == hierarchyBlock, defs,
+            if (!TryMatchTypeCheck(hierLeft, hierRight, depthCondLocal, takenFromDepth == hierarchyBlock, depthOffset, defs,
                     out var objLocal, out var targetType))
                 continue;
 
@@ -119,7 +120,7 @@ public static class InlinedIsInstRecovery
         return false;
     }
 
-    private static bool TryRewriteBooleanDiamond(ISILControlFlowGraph cfg, MethodAnalysisContext method)
+    private static bool TryRewriteBooleanDiamond(ISILControlFlowGraph cfg, MethodAnalysisContext method, long depthOffset)
     {
         var defs = MetadataResolver.GetSsaDefinitions(cfg);
         foreach (var hierarchy in cfg.Blocks)
@@ -156,7 +157,7 @@ public static class InlinedIsInstRecovery
                     || !hierarchy.Instructions.Contains(compare)
                     || compare is not { OpCode: OpCode.CheckEqual or OpCode.CheckNotEqual, Operands: [_, var left, var right] }
                     || tooShallow is not Immediate fallback || fallback.Value != (compare.OpCode == OpCode.CheckEqual ? 0 : 1)
-                    || !TryMatchTypeCheck(left, right, depthTest, taken == hierarchy, defs, out var obj, out var target))
+                    || !TryMatchTypeCheck(left, right, depthTest, taken == hierarchy, depthOffset, defs, out var obj, out var target))
                 {
                     compatible = false;
                     break;
@@ -187,7 +188,7 @@ public static class InlinedIsInstRecovery
     }
 
     private static bool TryMatchTypeCheck(IOperand left, IOperand right, LocalVariable depthTest, bool takenIsHierarchy,
-        Dictionary<LocalVariable, Instruction> defs, out LocalVariable obj, out TypeAnalysisContext target)
+        long depthOffset, Dictionary<LocalVariable, Instruction> defs, out LocalVariable obj, out TypeAnalysisContext target)
     {
         obj = null!;
         if (!TryMatchHierarchyCheck(left, right, defs, out var hierarchy, out var depthIndex, out target)
@@ -199,9 +200,10 @@ public static class InlinedIsInstRecovery
             || ChaseMoveToMem(objKlass, defs) is not { Index: null, Scale: 0, Addend: 0, Base: LocalVariable receiver }
             || receiver.Type is { IsValueType: true } or RuntimeClassTypeAnalysisContext or StaticFieldStorageTypeAnalysisContext
                 or RuntimeMethodInfoAnalysisContext or RuntimeFieldInfoAnalysisContext or RuntimeTypeAnalysisContext
-            || ChaseMoveToMem(depthIndex, defs) is not { Index: null, Scale: 0, Addend: TypeHierarchyDepthOffset64, Base: LocalVariable targetKlass }
+            || ChaseMoveToMem(depthIndex, defs) is not { Index: null, Scale: 0, Base: LocalVariable targetKlass } depthMem
+            || depthMem.Addend != depthOffset
             || !IsKlassForTargetType(targetKlass, target, defs)
-            || !IsDepthComparisonFor(depthTest, takenIsHierarchy, objKlass, targetKlass, defs))
+            || !IsDepthComparisonFor(depthTest, takenIsHierarchy, objKlass, targetKlass, depthOffset, defs))
             return false;
 
         obj = receiver;
@@ -267,6 +269,7 @@ public static class InlinedIsInstRecovery
         bool takenIsHierarchyBlock,
         LocalVariable objKlassLocal,
         LocalVariable targetKlassLocal,
+        long depthOffset,
         Dictionary<LocalVariable, Instruction> defs)
     {
         if (!defs.TryGetValue(depthCondLocal, out var condDef))
@@ -288,8 +291,8 @@ public static class InlinedIsInstRecovery
         var m1 = condDef.Operands[1] is LocalVariable l1 ? ChaseMoveToMem(l1, defs) : condDef.Operands[1] as MemoryOperand?;
         var m2 = condDef.Operands[2] is LocalVariable l2 ? ChaseMoveToMem(l2, defs) : condDef.Operands[2] as MemoryOperand?;
 
-        if (m1 is not { Index: null, Scale: 0, Addend: TypeHierarchyDepthOffset64, Base: LocalVariable b1 }
-            || m2 is not { Index: null, Scale: 0, Addend: TypeHierarchyDepthOffset64, Base: LocalVariable b2 })
+        if (m1 is not { Index: null, Scale: 0, Base: LocalVariable b1 } || m1.Value.Addend != depthOffset
+            || m2 is not { Index: null, Scale: 0, Base: LocalVariable b2 } || m2.Value.Addend != depthOffset)
             return false;
 
         bool objIsLeft;
@@ -343,6 +346,7 @@ public static class InlinedIsInstRecovery
 
     private static bool FoldDominatedHierarchyChecks(
         ISILControlFlowGraph cfg,
+        long depthOffset,
         List<(Block Guard, Block OkBlock, LocalVariable ObjLocal, LocalVariable IsInstResult)> provenOnOkBlocks)
     {
         if (provenOnOkBlocks.Count == 0)
@@ -376,7 +380,8 @@ public static class InlinedIsInstRecovery
                         || !SameSsaValue(checkedObj, objLocal, defs))
                         continue;
 
-                    if (ChaseMoveToMem(depthIndexLocal, defs) is not { Index: null, Scale: 0, Addend: TypeHierarchyDepthOffset64, Base: LocalVariable targetKlassLocal }
+                    if (ChaseMoveToMem(depthIndexLocal, defs) is not { Index: null, Scale: 0, Base: LocalVariable targetKlassLocal } depthMem
+                        || depthMem.Addend != depthOffset
                         || !IsKlassForTargetType(targetKlassLocal, matchedTarget, defs))
                         continue;
 

@@ -28,7 +28,7 @@ public static class StringIdiomRecovery
 
         // Known calls may still carry unused native argument registers across joins.
         CallArgumentTrimmer.Run(method);
-        DeadCodeEliminator.Run(cfg);
+        DeadCodeEliminator.EliminateDeadRegisters(cfg);
 
         var types = method.AppContext.SystemTypes;
         var equality = types.SystemStringType.Methods.FirstOrDefault(m => m.Name == "op_Equality" && m.IsStatic
@@ -44,7 +44,7 @@ public static class StringIdiomRecovery
                     changed |= TryRecoverEquality(method, block, compare, equality, defs);
 
             if (changed)
-                DeadCodeEliminator.Run(cfg);
+                DeadCodeEliminator.EliminateDeadRegisters(cfg);
         }
 
         // The existing helper has assembly visibility: only call the one in this assembly.
@@ -56,7 +56,7 @@ public static class StringIdiomRecovery
             var lengthGetter = types.SystemStringType.Methods.FirstOrDefault(m => m.Name == "get_Length"
                 && !m.IsStatic && m.Parameters.Count == 0 && m.ReturnType == types.SystemInt32Type);
             if (lengthGetter != null && RecoverHashLoops(method, hash, lengthGetter))
-                DeadCodeEliminator.Run(cfg);
+                DeadCodeEliminator.EliminateDeadRegisters(cfg);
         }
     }
 

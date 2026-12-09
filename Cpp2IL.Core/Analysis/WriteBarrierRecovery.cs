@@ -156,29 +156,15 @@ public static class WriteBarrierRecovery
 
     private static ulong FindBarrierFlagAddress(ApplicationAnalysisContext appContext)
     {
-        var barrier = appContext.GetOrCreateKeyFunctionAddresses().il2cpp_codegen_write_barrier;
-
-        if (barrier == 0 || appContext.InstructionSet is not X86InstructionSet)
+        if (appContext.InstructionSet is not X86InstructionSet)
             return 0;
 
-        try
-        {
-            foreach (var instruction in X86Utils.GetMethodBodyAtVirtAddressNew(barrier, false, appContext))
-            {
-                if (instruction is { Mnemonic: Iced.Intel.Mnemonic.Cmp, Op0Kind: Iced.Intel.OpKind.Memory }
-                    && instruction.MemoryIndex == Iced.Intel.Register.None
-                    && instruction.MemoryBase is Iced.Intel.Register.None or Iced.Intel.Register.RIP
-                    && instruction.GetOpKind(1).IsImmediate()
-                    && instruction.GetImmediate(1) == 0)
-                    return instruction.IsIPRelativeMemoryOperand ? instruction.IPRelativeMemoryAddress : instruction.MemoryDisplacement64;
-            }
-        }
-        catch
-        {
-            // unreadable body, just don't strip anything
-        }
+        var barrier = appContext.GetOrCreateKeyFunctionAddresses().il2cpp_codegen_write_barrier;
+        var flag = Il2CppApiFunctions.X86KeyFunctionAddresses.TryFindZeroCompareFlagAddress(appContext, barrier);
+        if (flag != 0)
+            return flag;
 
-        return 0;
+        return Il2CppApiFunctions.X86KeyFunctionAddresses.FindGcIncrementalFlagAddress(appContext);
     }
 
     private static bool IsBarrierGuard(Block block, ulong flagAddress, Dictionary<LocalVariable, ISIL.Instruction> definitions)
