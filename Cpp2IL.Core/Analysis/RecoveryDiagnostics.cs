@@ -72,6 +72,8 @@ public static class RecoveryDiagnostics
             return "SharedGenericFallback";
         if (message.StartsWith("Unresolved Newobj", StringComparison.Ordinal))
             return "UnresolvedNewobj";
+        if (message.StartsWith("Unresolved NewArr", StringComparison.Ordinal))
+            return "UnresolvedNewArr";
         if (message.StartsWith("Unresolved Box", StringComparison.Ordinal))
             return "UnresolvedBox";
         if (message.StartsWith("Unknown call target", StringComparison.Ordinal))

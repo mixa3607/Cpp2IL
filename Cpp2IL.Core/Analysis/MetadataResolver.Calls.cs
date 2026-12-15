@@ -112,9 +112,15 @@ public static partial class MetadataResolver
 
                 // Not a managed method at all. It may be one of the runtime helpers built around an exception
                 // type, which either throw it themselves or build it and hand it back for the caller to raise.
+                // Tail-calls to noreturn raise helpers are followed by a synthetic `Return rax` from the lifter;
+                // only treat the helper as an exception factory if it is NOT a raiser AND its result is consumed
+                // by something other than a non-Exception method's `Return`.
                 if (ThrowHelperRecovery.GetThrownException(method.AppContext, target) is { } thrown)
                 {
-                    if (callInstruction.Destination is LocalVariable produced && method.ControlFlowGraph!.Instructions.Any(i => i.Sources.Any(s => ReferenceEquals(s, produced))))
+                    var isRaiser = ThrowHelperRecovery.IsExceptionRaiser(method.AppContext, target);
+                    if (!isRaiser
+                        && callInstruction.Destination is LocalVariable produced
+                        && IsUsedAsExceptionValue(method, produced))
                     {
                         callInstruction.OpCode = OpCode.Newobj;
                         callInstruction.SetOperands(produced, thrown);
@@ -123,6 +129,7 @@ public static partial class MetadataResolver
                     {
                         callInstruction.OpCode = OpCode.Throw;
                         callInstruction.SetOperands(thrown);
+                        NopTrailingReturnAfterThrow(method.ControlFlowGraph!, callInstruction);
                     }
 
                     continue;
@@ -137,6 +144,7 @@ public static partial class MetadataResolver
 
                     callInstruction.OpCode = OpCode.Throw;
                     callInstruction.SetOperands(raised);
+                    NopTrailingReturnAfterThrow(method.ControlFlowGraph!, callInstruction);
                 }
 
                 continue;
@@ -151,6 +159,75 @@ public static partial class MetadataResolver
         }
 
         method.ControlFlowGraph.MergeCallBlocks();
+    }
+
+    private static void NopTrailingReturnAfterThrow(ISILControlFlowGraph cfg, Instruction throwInstruction)
+    {
+        foreach (var block in cfg.Blocks)
+        {
+            var idx = block.Instructions.IndexOf(throwInstruction);
+            if (idx < 0)
+                continue;
+            for (var i = idx + 1; i < block.Instructions.Count; i++)
+            {
+                if (block.Instructions[i].OpCode is OpCode.Return or OpCode.Move)
+                {
+                    block.Instructions[i].OpCode = OpCode.Nop;
+                    block.Instructions[i].SetOperands();
+                }
+            }
+            return;
+        }
+    }
+
+    private static bool IsUsedAsExceptionValue(MethodAnalysisContext method, LocalVariable produced)
+    {
+        var returnsException = !method.IsVoid && IsExceptionType(method.ReturnType);
+        var frontier = new Queue<LocalVariable>();
+        var visited = new HashSet<LocalVariable> { produced };
+        frontier.Enqueue(produced);
+
+        while (frontier.Count > 0)
+        {
+            var current = frontier.Dequeue();
+            foreach (var inst in method.ControlFlowGraph!.Instructions)
+            {
+                if (!inst.Sources.Any(s => ReferenceEquals(s, current)))
+                    continue;
+
+                if (inst.OpCode == OpCode.Return)
+                {
+                    if (returnsException)
+                        return true;
+                    continue;
+                }
+
+                if (inst is { OpCode: OpCode.Move, Operands: [LocalVariable copy, LocalVariable src] }
+                    && ReferenceEquals(src, current))
+                {
+                    if (visited.Add(copy))
+                        frontier.Enqueue(copy);
+                    continue;
+                }
+
+                // Consumed by a call (e.g. il2cpp_codegen_raise_exception), throw, store, etc.
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsExceptionType(TypeAnalysisContext? type)
+    {
+        for (var cur = type; cur != null; cur = cur.BaseType)
+        {
+            if (cur.FullName == "System.Exception")
+                return true;
+            if (cur.FullName == "System.Object")
+                break;
+        }
+        return false;
     }
 
     private static bool IsConditionalClassInit(ApplicationAnalysisContext app, ulong address, BaseKeyFunctionAddresses keys) =>

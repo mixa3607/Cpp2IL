@@ -155,19 +155,25 @@ public static partial class MetadataResolver
             _ => false,
         };
 
-    // IL2CPP's reference-shared stand-in for any reference type instantiation.
+    // IL2CPP's reference-shared stand-ins for any reference type instantiation (Unity 6000.7+ also uses System.__Canon).
     private const string FullySharedGenericType = "Unity.IL2CPP.Metadata.__Il2CppFullySharedGenericType";
+    private const string SystemCanonType = "System.__Canon";
 
     private static bool IsCanonical(TypeAnalysisContext type) =>
-        type == type.AppContext.SystemTypes.SystemObjectType || type.DefaultFullName is "System.Int32Enum" or FullySharedGenericType;
+        type == type.AppContext.SystemTypes.SystemObjectType
+        || type.DefaultFullName is "System.Int32Enum" or FullySharedGenericType or SystemCanonType;
 
-    private static bool CanRefine(TypeAnalysisContext canonical, TypeAnalysisContext actual)
+    private static bool CanRefine(TypeAnalysisContext canonical, TypeAnalysisContext actual, bool allowGenericParameter = false)
     {
-        if (IsCanonical(actual) || actual is GenericParameterTypeAnalysisContext)
+        if (IsCanonical(actual))
             return false;
 
+        if (actual is GenericParameterTypeAnalysisContext)
+            return allowGenericParameter && (canonical == canonical.AppContext.SystemTypes.SystemObjectType
+                || canonical.DefaultFullName is FullySharedGenericType or SystemCanonType);
+
         if (canonical == canonical.AppContext.SystemTypes.SystemObjectType
-            || canonical.DefaultFullName == FullySharedGenericType)
+            || canonical.DefaultFullName is FullySharedGenericType or SystemCanonType)
             return !actual.IsValueType && actual is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext
                 or RuntimeClassTypeAnalysisContext or RuntimeTypeAnalysisContext or RuntimeMethodInfoAnalysisContext);
 
@@ -181,6 +187,9 @@ public static partial class MetadataResolver
         if (!original.TypeGenericParameters.Any(IsCanonical) && !original.MethodGenericParameters.Any(IsCanonical))
             return original;
 
+        var callerIsOpenGeneric = caller.GenericParameters.Count > 0
+            || (caller.DeclaringType?.GenericParameters.Count ?? 0) > 0;
+
         var arguments = ManagedCallArguments(call, original);
         var bindings = InferGenericArguments(original.BaseMethodContext, arguments, definitions);
 
@@ -191,11 +200,13 @@ public static partial class MetadataResolver
 
         void BindFromConsumer(GenericParameterTypeAnalysisContext parameter, TypeAnalysisContext type)
         {
-            if (IsCanonical(type) || type is GenericParameterTypeAnalysisContext)
+            if (IsCanonical(type))
+                return;
+            if (type is GenericParameterTypeAnalysisContext && !callerIsOpenGeneric)
                 return;
             if (!bindings.TryGetValue(parameter, out var existing))
                 bindings[parameter] = type;
-            else if (existing?.DefaultFullName == FullySharedGenericType)
+            else if (existing?.DefaultFullName is FullySharedGenericType or SystemCanonType)
                 bindings[parameter] = type;
         }
         var typeArguments = Refine(original.BaseMethodContext.DeclaringType!.GenericParameters, original.TypeGenericParameters);
@@ -206,7 +217,7 @@ public static partial class MetadataResolver
 
         TypeAnalysisContext[] Refine(IReadOnlyList<TypeAnalysisContext> parameters, IReadOnlyList<TypeAnalysisContext> oldArguments) =>
             oldArguments.Select((old, i) => bindings.TryGetValue((GenericParameterTypeAnalysisContext)parameters[i], out var exact)
-                && exact != null && CanRefine(old, exact) ? exact : old).ToArray();
+                && exact != null && CanRefine(old, exact, callerIsOpenGeneric) ? exact : old).ToArray();
     }
 
     private static void ApplyRefinedCall(Instruction call, ConcreteGenericMethodAnalysisContext original, ConcreteGenericMethodAnalysisContext refined,

@@ -4,8 +4,8 @@
   "metadataVersion": 27,
   "summary": {
     "totalMethods": 277,
-    "cleanMethods": 149,
-    "flaggedMethods": 126,
+    "cleanMethods": 140,
+    "flaggedMethods": 135,
     "emptyMethods": 2,
     "decompilerExceptions": 0,
     "crashes": 0,
@@ -15,12 +15,17 @@
       "AnalysisWarning": 15,
       "CoalescedMultiFieldStore": 5,
       "IndirectCall": 12,
+      "InvalidCtorCall": 9,
+      "InvalidOperandType": 27,
+      "InvalidReturnType": 3,
+      "InvalidStackType": 16,
+      "InvalidStoreType": 96,
       "MethodNotFound": 309,
       "NativeExceptionHandler": 15,
       "NotImplemented:addps": 1,
       "NotImplemented:shufps": 6,
       "NotImplemented:unpcklps": 5,
-      "UninitializedLocalRead": 423,
+      "UninitializedLocalRead": 377,
       "UnknownCallTarget": 1,
       "UnmanagedMemoryLoad": 235,
       "UnmanagedMemoryStore": 26
@@ -29,8 +34,8 @@
   "assemblies": {
     "Assembly-CSharp.dll": {
       "totalMethods": 257,
-      "cleanMethods": 143,
-      "flaggedMethods": 113,
+      "cleanMethods": 134,
+      "flaggedMethods": 122,
       "emptyMethods": 1,
       "decompilerExceptions": 0,
       "crashes": 0,
@@ -40,12 +45,17 @@
         "AnalysisWarning": 14,
         "CoalescedMultiFieldStore": 5,
         "IndirectCall": 11,
+        "InvalidCtorCall": 8,
+        "InvalidOperandType": 22,
+        "InvalidReturnType": 3,
+        "InvalidStackType": 16,
+        "InvalidStoreType": 83,
         "MethodNotFound": 240,
         "NativeExceptionHandler": 13,
         "NotImplemented:addps": 1,
         "NotImplemented:shufps": 6,
         "NotImplemented:unpcklps": 5,
-        "UninitializedLocalRead": 324,
+        "UninitializedLocalRead": 297,
         "UnknownCallTarget": 1,
         "UnmanagedMemoryLoad": 195,
         "UnmanagedMemoryStore": 26
@@ -63,9 +73,12 @@
       "issueCountsByCode": {
         "AnalysisWarning": 1,
         "IndirectCall": 1,
+        "InvalidCtorCall": 1,
+        "InvalidOperandType": 5,
+        "InvalidStoreType": 13,
         "MethodNotFound": 69,
         "NativeExceptionHandler": 2,
-        "UninitializedLocalRead": 99,
+        "UninitializedLocalRead": 80,
         "UnmanagedMemoryLoad": 40
       }
     }
@@ -75,12 +88,15 @@
       "status": "ok",
       "issues": {
         "CoalescedMultiFieldStore": 1,
+        "InvalidReturnType": 1,
         "UnmanagedMemoryLoad": 1
       }
     },
     "Canary.Torture.GridMatrix`1<T>+RowEnumerator<T> Canary.Torture.GridMatrix`1::GetRow(System.Int32 y)": {
       "status": "ok",
       "issues": {
+        "InvalidOperandType": 1,
+        "InvalidReturnType": 1,
         "MethodNotFound": 1,
         "UninitializedLocalRead": 1,
         "UnmanagedMemoryLoad": 4,
@@ -107,6 +123,7 @@
       "status": "ok",
       "issues": {
         "IndirectCall": 2,
+        "InvalidReturnType": 1,
         "MethodNotFound": 1,
         "UninitializedLocalRead": 5,
         "UnmanagedMemoryLoad": 9
@@ -156,32 +173,37 @@
     "System.Boolean Canary.Torture.InstancedBatchBuffer::Push(UnityEngine.Matrix4x4 trs, UnityEngine.Color color, UnityEngine.Vector4 extra)": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 4,
         "MethodNotFound": 3,
-        "UninitializedLocalRead": 4,
+        "UninitializedLocalRead": 3,
         "UnmanagedMemoryStore": 2
       }
     },
     "System.Boolean Canary.Torture.LruCache`2::TryGet(TKey key, TValue& value)": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 1,
         "UninitializedLocalRead": 1
       }
     },
     "System.Boolean Canary.Torture.PacketFramer::TryDequeue(Canary.Torture.PacketKind& kind, System.Byte[]& payload)": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 1,
         "UninitializedLocalRead": 2
       }
     },
     "System.Boolean Canary.Torture.Result`2::TryUnwrap(T& value, E& error)": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 1,
         "UnmanagedMemoryLoad": 1
       }
     },
     "System.Boolean Canary.Torture.TaggedPair`2::Equals(Canary.Torture.TaggedPair`2<TKey, TValue> other)": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 3,
         "UnmanagedMemoryLoad": 7
       }
     },
@@ -189,7 +211,7 @@
       "status": "ok",
       "issues": {
         "MethodNotFound": 2,
-        "UninitializedLocalRead": 7,
+        "UninitializedLocalRead": 6,
         "UnknownCallTarget": 1,
         "UnmanagedMemoryLoad": 7
       }
@@ -197,15 +219,19 @@
     "System.Boolean Canary.Torture.TaggedPair`2::op_Equality(Canary.Torture.TaggedPair`2<TKey, TValue> a, Canary.Torture.TaggedPair`2<TKey, TValue> b)": {
       "status": "ok",
       "issues": {
-        "UninitializedLocalRead": 1,
         "UnmanagedMemoryLoad": 1
       }
     },
     "System.Boolean Canary.Torture.TaggedPair`2::op_Inequality(Canary.Torture.TaggedPair`2<TKey, TValue> a, Canary.Torture.TaggedPair`2<TKey, TValue> b)": {
       "status": "ok",
       "issues": {
-        "UninitializedLocalRead": 1,
         "UnmanagedMemoryLoad": 1
+      }
+    },
+    "System.Boolean DissolveHelper+<DissolveCoroutine>d__8::MoveNext()": {
+      "status": "ok",
+      "issues": {
+        "InvalidStoreType": 1
       }
     },
     "System.Boolean FileManager::LoadFromFile(System.String fileName, System.String& result)": {
@@ -232,8 +258,9 @@
     "System.Boolean UOP1.StateMachine.State::TryGetTransition(UOP1.StateMachine.State& state)": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 3,
         "MethodNotFound": 3,
-        "UninitializedLocalRead": 5,
+        "UninitializedLocalRead": 4,
         "UnmanagedMemoryLoad": 3,
         "UnmanagedMemoryStore": 1
       }
@@ -241,6 +268,7 @@
     "System.Boolean UOP1.StateMachine.StateMachine::TryGetComponent(T& component)": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 1,
         "MethodNotFound": 4,
         "UninitializedLocalRead": 6,
         "UnmanagedMemoryLoad": 2
@@ -249,8 +277,10 @@
     "System.Boolean UOP1.StateMachine.StateTransition::ShouldTransition()": {
       "status": "ok",
       "issues": {
+        "InvalidOperandType": 1,
+        "InvalidStoreType": 4,
         "MethodNotFound": 6,
-        "UninitializedLocalRead": 7
+        "UninitializedLocalRead": 6
       }
     },
     "System.Collections.Generic.IEnumerable`1<T> UOP1.Pool.PoolSO`1::Request(System.Int32 num)": {
@@ -290,8 +320,9 @@
       "status": "ok",
       "hasNativeEhHandler": true,
       "issues": {
+        "InvalidStoreType": 1,
         "NativeExceptionHandler": 1,
-        "UninitializedLocalRead": 4
+        "UninitializedLocalRead": 3
       }
     },
     "System.Int32 Canary.AuditCanary::TailCallEntry(System.Int32 a, System.Int32 b, System.Int32 c, System.Int32 d, System.Boolean flag, System.Int32 extra)": {
@@ -309,8 +340,16 @@
     "System.Int32 Canary.Torture.BitPackingStream::Read(System.Byte[] buffer, System.Int32 offset, System.Int32 count)": {
       "status": "ok",
       "issues": {
+        "InvalidStackType": 3,
+        "InvalidStoreType": 2,
         "MethodNotFound": 1,
-        "UninitializedLocalRead": 5
+        "UninitializedLocalRead": 4
+      }
+    },
+    "System.Int32 Canary.Torture.ControlFlowAndAsyncTorture::BitwiseAndSignExtensions(System.SByte sb, System.Int16 s, System.UInt16 us, System.UInt32 u, System.UInt64 ul)": {
+      "status": "ok",
+      "issues": {
+        "InvalidStackType": 2
       }
     },
     "System.Int32 Canary.Torture.ControlFlowAndAsyncTorture::NestedExceptionFilter(System.String input, System.Int32 divisor)": {
@@ -330,6 +369,7 @@
     "System.Int32 Canary.Torture.TaggedPair`2::GetHashCode()": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 2,
         "UnmanagedMemoryLoad": 6
       }
     },
@@ -337,17 +377,26 @@
       "status": "ok",
       "hasNativeEhHandler": true,
       "issues": {
+        "InvalidStackType": 1,
         "MethodNotFound": 3,
         "NativeExceptionHandler": 1,
-        "UninitializedLocalRead": 7,
+        "UninitializedLocalRead": 6,
         "UnmanagedMemoryLoad": 4
+      }
+    },
+    "System.Int32 Canary.Torture.UnsafeAndLowLevelTorture::ExerciseUnsafeUtility(Canary.Torture.PackedEntity& src, Canary.Torture.PackedEntity& dst)": {
+      "status": "ok",
+      "issues": {
+        "InvalidStoreType": 1
       }
     },
     "System.Int32 Canary.Torture.UnsafeAndLowLevelTorture::StackAllocChecksum(System.Int32 seed, System.Int32 count)": {
       "status": "ok",
       "issues": {
+        "InvalidOperandType": 1,
+        "InvalidStoreType": 2,
         "MethodNotFound": 1,
-        "UninitializedLocalRead": 5,
+        "UninitializedLocalRead": 4,
         "UnmanagedMemoryLoad": 1,
         "UnmanagedMemoryStore": 1
       }
@@ -355,13 +404,16 @@
     "System.Int32 Canary.Torture.UnsafeAndLowLevelTorture::UnsafeArrayRoundTrip(System.Single[] values)": {
       "status": "ok",
       "issues": {
+        "InvalidOperandType": 1,
+        "InvalidStoreType": 1,
         "UnmanagedMemoryLoad": 1
       }
     },
     "System.Int64 Canary.Torture.BitPackingStream::Seek(System.Int64 offset, System.IO.SeekOrigin origin)": {
       "status": "ok",
       "issues": {
-        "UninitializedLocalRead": 1
+        "InvalidCtorCall": 1,
+        "InvalidStackType": 2
       }
     },
     "System.Single Canary.AuditCanary::ConsumeColorAndVector4(UnityEngine.Color c, UnityEngine.Vector4 v)": {
@@ -373,12 +425,15 @@
     "System.Single Canary.GenericBox`1::Compute(System.Int32 seed, UnityEngine.Vector3 pos)": {
       "status": "ok",
       "issues": {
+        "InvalidOperandType": 1,
         "UnmanagedMemoryLoad": 1
       }
     },
     "System.Single Canary.Torture.EventAndClosureHost::RunClosuresAndEvents(System.Int32 count)": {
       "status": "ok",
       "issues": {
+        "InvalidOperandType": 1,
+        "InvalidStoreType": 1,
         "MethodNotFound": 2,
         "UninitializedLocalRead": 5
       }
@@ -387,15 +442,23 @@
       "status": "ok",
       "issues": {
         "IndirectCall": 2,
+        "InvalidOperandType": 1,
         "MethodNotFound": 2,
         "UninitializedLocalRead": 3,
         "UnmanagedMemoryLoad": 13,
         "UnmanagedMemoryStore": 2
       }
     },
+    "System.Single Canary.Torture.MathAndSimdTorture::Grad(System.Int32 hash, System.Single x, System.Single y, System.Single z)": {
+      "status": "ok",
+      "issues": {
+        "InvalidStackType": 2
+      }
+    },
     "System.Single Canary.Torture.MathAndSimdTorture::InElastic(System.Single a, System.Single b, System.Single t)": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 1,
         "MethodNotFound": 2,
         "UninitializedLocalRead": 5
       }
@@ -438,8 +501,9 @@
     "System.Single Canary.Torture.MathAndSimdTorture::Noise3D(UnityEngine.Vector3 p)": {
       "status": "ok",
       "issues": {
+        "InvalidStackType": 2,
         "MethodNotFound": 17,
-        "UninitializedLocalRead": 14,
+        "UninitializedLocalRead": 6,
         "UnmanagedMemoryLoad": 3
       }
     },
@@ -467,6 +531,8 @@
     "System.Single Canary.Torture.UnsafeAndLowLevelTorture::FixedPackedEntityStride(Canary.Torture.PackedEntity[] entities, System.Single dt)": {
       "status": "ok",
       "issues": {
+        "InvalidOperandType": 2,
+        "InvalidStoreType": 1,
         "UnmanagedMemoryLoad": 4,
         "UnmanagedMemoryStore": 1
       }
@@ -474,8 +540,11 @@
     "System.String Canary.AuditCanary::ExerciseGenerics()": {
       "status": "ok",
       "issues": {
+        "InvalidCtorCall": 1,
+        "InvalidOperandType": 1,
+        "InvalidStoreType": 3,
         "MethodNotFound": 11,
-        "UninitializedLocalRead": 8,
+        "UninitializedLocalRead": 7,
         "UnmanagedMemoryLoad": 9
       }
     },
@@ -488,14 +557,22 @@
     "System.String Canary.Torture.ControlFlowAndAsyncTorture::EncodeBase62(System.Byte[] data)": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 3,
         "MethodNotFound": 1,
-        "UninitializedLocalRead": 5
+        "UninitializedLocalRead": 4
       }
     },
     "System.Threading.Tasks.Task`1<System.Int32> Canary.Torture.ControlFlowAndAsyncTorture::ComputeAsync(System.Int32 seed)": {
       "status": "ok",
       "issues": {
         "UninitializedLocalRead": 1
+      }
+    },
+    "System.UInt32 Canary.Torture.UnsafeAndLowLevelTorture::BitPunFloat(System.Single value, System.Byte& highByte)": {
+      "status": "ok",
+      "issues": {
+        "InvalidOperandType": 3,
+        "InvalidStoreType": 2
       }
     },
     "System.Void Canary.AuditCanary+<RunCountdown>d__15::System.Collections.IEnumerator.Reset()": {
@@ -508,6 +585,9 @@
       "status": "ok",
       "hasNativeEhHandler": true,
       "issues": {
+        "InvalidCtorCall": 4,
+        "InvalidOperandType": 1,
+        "InvalidStoreType": 12,
         "MethodNotFound": 124,
         "NativeExceptionHandler": 1,
         "NotImplemented:shufps": 6,
@@ -540,9 +620,17 @@
         "UnmanagedMemoryLoad": 1
       }
     },
+    "System.Void Canary.Torture.BitPackingStream::SetLength(System.Int64 value)": {
+      "status": "ok",
+      "issues": {
+        "InvalidStackType": 3
+      }
+    },
     "System.Void Canary.Torture.BitPackingStream::Write(System.Byte[] buffer, System.Int32 offset, System.Int32 count)": {
       "status": "ok",
       "issues": {
+        "InvalidStackType": 1,
+        "InvalidStoreType": 1,
         "MethodNotFound": 2,
         "UninitializedLocalRead": 4
       }
@@ -551,9 +639,16 @@
       "status": "ok",
       "hasNativeEhHandler": true,
       "issues": {
+        "InvalidStoreType": 2,
         "MethodNotFound": 2,
         "NativeExceptionHandler": 1,
         "UninitializedLocalRead": 7
+      }
+    },
+    "System.Void Canary.Torture.ControlFlowAndAsyncTorture+<ComputeAsync>d__7::SetStateMachine(System.Runtime.CompilerServices.IAsyncStateMachine stateMachine)": {
+      "status": "ok",
+      "issues": {
+        "InvalidStoreType": 1
       }
     },
     "System.Void Canary.Torture.ControlFlowAndAsyncTorture+<YieldWithFinally>d__6::System.Collections.IEnumerator.Reset()": {
@@ -572,6 +667,7 @@
     "System.Void Canary.Torture.EventAndClosureHost::add_OnPulse(System.Action`2<System.Int32, UnityEngine.Vector3> value)": {
       "status": "ok",
       "issues": {
+        "InvalidOperandType": 1,
         "MethodNotFound": 1,
         "UninitializedLocalRead": 5
       }
@@ -579,6 +675,7 @@
     "System.Void Canary.Torture.EventAndClosureHost::remove_OnPulse(System.Action`2<System.Int32, UnityEngine.Vector3> value)": {
       "status": "ok",
       "issues": {
+        "InvalidOperandType": 1,
         "MethodNotFound": 1,
         "UninitializedLocalRead": 5
       }
@@ -606,6 +703,7 @@
     "System.Void Canary.Torture.LruCache`2::Set(TKey key, TValue value)": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 2,
         "UninitializedLocalRead": 2,
         "UnmanagedMemoryLoad": 1
       }
@@ -624,6 +722,12 @@
         "UnmanagedMemoryLoad": 1
       }
     },
+    "System.Void Canary.Torture.StringKeyedRepository`1::Consume(TVal value)": {
+      "status": "ok",
+      "issues": {
+        "InvalidOperandType": 1
+      }
+    },
     "System.Void Canary.Torture.TaggedPair`2::.ctor(TKey key, TValue value, System.Single weight)": {
       "status": "ok",
       "issues": {
@@ -640,12 +744,14 @@
     "System.Void DissolveHelper::InitParticleSystem()": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 1,
         "MethodNotFound": 5
       }
     },
     "System.Void DissolveHelper::TriggerDissolve()": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 1,
         "MethodNotFound": 5
       }
     },
@@ -667,8 +773,10 @@
       "status": "ok",
       "issues": {
         "IndirectCall": 2,
+        "InvalidOperandType": 1,
+        "InvalidStoreType": 7,
         "MethodNotFound": 4,
-        "UninitializedLocalRead": 6,
+        "UninitializedLocalRead": 5,
         "UnmanagedMemoryLoad": 5,
         "UnmanagedMemoryStore": 1
       }
@@ -676,6 +784,7 @@
     "System.Void UOP1.StateMachine.State::<OnStateEnter>g__OnStateEnter|6_0(UOP1.StateMachine.IStateComponent[] comps)": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 1,
         "MethodNotFound": 2,
         "UninitializedLocalRead": 4,
         "UnmanagedMemoryLoad": 6
@@ -684,6 +793,8 @@
     "System.Void UOP1.StateMachine.State::<OnStateExit>g__OnStateExit|8_0(UOP1.StateMachine.IStateComponent[] comps)": {
       "status": "ok",
       "issues": {
+        "InvalidOperandType": 1,
+        "InvalidStoreType": 1,
         "MethodNotFound": 2,
         "UninitializedLocalRead": 4,
         "UnmanagedMemoryLoad": 6
@@ -699,6 +810,8 @@
     "System.Void UOP1.StateMachine.StateMachine::Update()": {
       "status": "ok",
       "issues": {
+        "InvalidOperandType": 1,
+        "InvalidStoreType": 1,
         "MethodNotFound": 1,
         "UninitializedLocalRead": 5
       }
@@ -706,6 +819,7 @@
     "System.Void UOP1.StateMachine.StateTransition::ClearConditionsCache()": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 2,
         "MethodNotFound": 1,
         "UninitializedLocalRead": 4,
         "UnmanagedMemoryLoad": 1
@@ -715,6 +829,7 @@
       "status": "ok",
       "issues": {
         "IndirectCall": 1,
+        "InvalidStoreType": 1,
         "MethodNotFound": 1,
         "UninitializedLocalRead": 5,
         "UnmanagedMemoryLoad": 3
@@ -724,6 +839,7 @@
       "status": "ok",
       "issues": {
         "IndirectCall": 1,
+        "InvalidStoreType": 1,
         "MethodNotFound": 1,
         "UninitializedLocalRead": 5,
         "UnmanagedMemoryLoad": 3
@@ -745,8 +861,9 @@
     "T Canary.Torture.GridMatrix`1+RowEnumerator::get_Current()": {
       "status": "ok",
       "issues": {
+        "InvalidStoreType": 1,
         "MethodNotFound": 1,
-        "UninitializedLocalRead": 6,
+        "UninitializedLocalRead": 5,
         "UnmanagedMemoryLoad": 2
       }
     },
@@ -754,7 +871,7 @@
       "status": "ok",
       "issues": {
         "MethodNotFound": 1,
-        "UninitializedLocalRead": 5,
+        "UninitializedLocalRead": 4,
         "UnmanagedMemoryLoad": 1
       }
     },
@@ -768,7 +885,13 @@
       "status": "ok",
       "issues": {
         "MethodNotFound": 1,
-        "UninitializedLocalRead": 5
+        "UninitializedLocalRead": 4
+      }
+    },
+    "T UOP1.StateMachine.StateMachine::GetOrAddComponent()": {
+      "status": "ok",
+      "issues": {
+        "InvalidStoreType": 1
       }
     },
     "UOP1.StateMachine.Condition UOP1.StateMachine.ScriptableObjects.StateConditionSO`1::CreateCondition()": {
@@ -794,6 +917,7 @@
       "status": "ok",
       "hasNativeEhHandler": true,
       "issues": {
+        "InvalidCtorCall": 2,
         "MethodNotFound": 1,
         "NativeExceptionHandler": 1,
         "UninitializedLocalRead": 5,
@@ -818,8 +942,10 @@
       "status": "ok",
       "issues": {
         "IndirectCall": 1,
+        "InvalidOperandType": 1,
+        "InvalidStoreType": 3,
         "MethodNotFound": 5,
-        "UninitializedLocalRead": 8,
+        "UninitializedLocalRead": 6,
         "UnmanagedMemoryLoad": 3
       }
     },
@@ -827,6 +953,7 @@
       "status": "ok",
       "issues": {
         "IndirectCall": 1,
+        "InvalidStoreType": 2,
         "MethodNotFound": 1,
         "UninitializedLocalRead": 4,
         "UnmanagedMemoryLoad": 2
@@ -854,7 +981,8 @@
     "UnityEngine.Vector3 Canary.AuditCanary::UpdateOnlyX(UnityEngine.Vector3 input, System.Single newX)": {
       "status": "ok",
       "issues": {
-        "CoalescedMultiFieldStore": 1
+        "CoalescedMultiFieldStore": 1,
+        "InvalidStoreType": 1
       }
     },
     "UnityEngine.Vector3 Canary.Torture.MathAndSimdTorture::TransformMatrixAndQuaternion(UnityEngine.Vector3 pos, UnityEngine.Vector3 euler, UnityEngine.Vector3 scale, UnityEngine.Vector3 probe)": {
@@ -867,6 +995,8 @@
       "status": "ok",
       "issues": {
         "CoalescedMultiFieldStore": 2,
+        "InvalidOperandType": 1,
+        "InvalidStoreType": 2,
         "NotImplemented:addps": 1,
         "UnmanagedMemoryLoad": 1
       }

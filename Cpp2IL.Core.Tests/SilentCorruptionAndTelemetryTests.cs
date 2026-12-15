@@ -351,4 +351,96 @@ public class SilentCorruptionAndTelemetryTests
         Assert.DoesNotThrow(() => LocalVariables.ResolveTypesAndFields(caller));
         Assert.That(slot.Type, Is.Not.Null);
     }
+
+    [Test]
+    public void NewobjWithSystemObjectCtorEmitsUninitializedSubtypeNotSystemObject()
+    {
+        var objType = _app.SystemTypes.SystemObjectType;
+        var intType = _app.SystemTypes.SystemInt32Type;
+        var objCtor = objType.Methods.First(m => m is { Name: ".ctor", IsStatic: false, Parameters.Count: 0 });
+
+        var stateMachineType = new InjectedTypeAnalysisContext(objType.DeclaringAssembly, "Tests", "IteratorStateMachine",
+            objType, ReflectionTypeAttributes.Public);
+        // Only has a 1-arg constructor (just like C# iterator state machines), NO 0-arg constructor.
+        stateMachineType.Methods.Add(new InjectedMethodAnalysisContext(stateMachineType, ".ctor", _app.SystemTypes.SystemVoidType,
+            ReflectionMethodAttributes.Public, [intType], ["state"]));
+
+        var allocated = Local("sm", stateMachineType);
+        var host = new InjectedMethodAnalysisContext(stateMachineType, "Make", stateMachineType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, [])
+        {
+            ControlFlowGraph = new ISILControlFlowGraph([
+                new Instruction(0, OpCode.Newobj, allocated, stateMachineType),
+                new Instruction(1, OpCode.CallVoid, objCtor, allocated),
+                new Instruction(2, OpCode.Return, allocated),
+            ]),
+            Locals = [allocated],
+        };
+
+        var module = NewModule();
+        var def = Emit(host, module);
+        var newobjs = def.CilMethodBody!.Instructions
+            .Where(i => i.OpCode == CilOpCodes.Newobj)
+            .Select(i => i.Operand?.ToString())
+            .ToArray();
+
+        Assert.That(newobjs, Is.Empty);
+        Assert.That(def.CilMethodBody.Instructions.Any(i =>
+            i.OpCode == CilOpCodes.Call && i.Operand is IMethodDescriptor md && md.Name == "GetUninitializedObject"), Is.True);
+        Assert.That(host.RecoveryIssues, Is.Empty);
+    }
+
+    [Test]
+    public void UnresolvedNewArrEmitsDiagnosticInsteadOfSilentNull()
+    {
+        var intType = _app.SystemTypes.SystemInt32Type;
+        var objType = _app.SystemTypes.SystemObjectType;
+        var hostType = new InjectedTypeAnalysisContext(objType.DeclaringAssembly, "Tests", "NewArrHost",
+            objType, ReflectionTypeAttributes.Public);
+
+        var dest = Local("arr", objType);
+        var len = Local("len", intType);
+        var method = new InjectedMethodAnalysisContext(hostType, "Build", objType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, [intType], ["len"])
+        {
+            ControlFlowGraph = new ISILControlFlowGraph([
+                new Instruction(0, OpCode.NewArr, dest, new Immediate(0x1234), len),
+                new Instruction(1, OpCode.Return, dest),
+            ]),
+            Locals = [dest, len],
+            ParameterLocals = [len],
+        };
+
+        var module = NewModule();
+        Emit(method, module);
+
+        Assert.That(method.RecoveryIssues.Select(i => i.Code), Does.Contain("UnresolvedNewArr"));
+    }
+
+    [Test]
+    public void CilIntegrityVerifierFlagsFloatBitwiseOpAndInvalidStore()
+    {
+        var floatType = _app.SystemTypes.SystemSingleType;
+        var intType = _app.SystemTypes.SystemInt32Type;
+        var hostType = new InjectedTypeAnalysisContext(floatType.DeclaringAssembly, "Tests", "VerifierHost",
+            _app.SystemTypes.SystemObjectType, ReflectionTypeAttributes.Public);
+
+        var input = Local("f", floatType);
+        var res = Local("r", floatType);
+        var method = new InjectedMethodAnalysisContext(hostType, "BadBitPun", intType,
+            ReflectionMethodAttributes.Public | ReflectionMethodAttributes.Static, [floatType], ["f"])
+        {
+            ControlFlowGraph = new ISILControlFlowGraph([
+                new Instruction(0, OpCode.ShiftRight, res, input, new Immediate(24)),
+                new Instruction(1, OpCode.Return, res),
+            ]),
+            Locals = [input, res],
+            ParameterLocals = [input],
+        };
+
+        var module = NewModule();
+        Emit(method, module);
+
+        Assert.That(method.RecoveryIssues.Select(i => i.Code), Does.Contain("InvalidOperandType"));
+    }
 }

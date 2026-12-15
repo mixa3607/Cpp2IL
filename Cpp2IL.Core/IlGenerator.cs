@@ -82,6 +82,7 @@ public static partial class IlGenerator
         }
 
         HarvestEmittedIssues(context, body, writeLine, preambleCount);
+        VerifyEmittedCil(context, definition, body, writeLine);
     }
 
     private static void DetectUninitializedLocalReads(MethodAnalysisContext context, List<Block> blocks)
@@ -150,6 +151,9 @@ public static partial class IlGenerator
                     context.RecordRecoveryIssue("UninitializedLocalRead",
                         $"Uninitialized local read: {local.Name} ({typeName})");
                 }
+
+                if (instruction.OpCode is OpCode.Throw or OpCode.Return)
+                    break;
             }
         }
     }

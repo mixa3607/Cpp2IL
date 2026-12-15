@@ -81,16 +81,26 @@ public static partial class IlGenerator
                 break;
 
             case OpCode.NewArr:
-                if (instruction.Operands is [_, SzArrayTypeAnalysisContext { ElementType: { } newArrayElement }, { } length])
+            {
+                var newArrayElement = (instruction.Operands.Count > 1 ? AllocatedType(instruction.Operands[1]) : null) is SzArrayTypeAnalysisContext sz
+                    ? sz.ElementType
+                    : instruction.Operands[0] is LocalVariable { Type: SzArrayTypeAnalysisContext destSz }
+                        ? destSz.ElementType
+                        : null;
+                if (newArrayElement != null && instruction.Operands.Count > 2)
                 {
-                    LoadOperand(length, method, locals, writeLine);
+                    LoadOperand(instruction.Operands[2], method, locals, writeLine);
                     instructions.Add(CilOpCodes.Newarr, newArrayElement.ToTypeSignature().ToTypeDefOrRef());
                 }
                 else
+                {
+                    NoteUnresolved(instructions, writeLine, $"Unresolved NewArr: {(instruction.Operands.Count > 1 ? instruction.Operands[1] : instruction)}");
                     instructions.Add(CilOpCodes.Ldnull);
+                }
 
                 StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 break;
+            }
 
             case OpCode.Newobj:
                 // Try explicit constructor-and-args Newobj first, then fuse Newobj + follow up .ctor,
@@ -105,35 +115,44 @@ public static partial class IlGenerator
                     StoreToOperand(instruction.Operands[0], method, locals, writeLine);
                 }
                 else if (TryMatchConstructorCall(context, instruction, orderedBlocks, out var constructorCall, out var canHoist, out var canSink)
-                         && constructorCall.Operands is [MethodAnalysisContext constructor, _, ..])
+                         && constructorCall.Operands is [MethodAnalysisContext constructor, _, ..]
+                         && ResolveMatchedConstructor(instruction, constructor, out var constructed, out var emitUninitializedForObjectCtor))
                 {
-                    // An inlined base constructor is often the only constructor call the allocation
-                    // has, but the allocation itself names the concrete class it creates. Building
-                    // the abstract base does not compile and runs the wrong constructor body, so
-                    // construct the type the allocation names when it declares a constructor.
-                    var constructed = ConcreteConstructor(constructor, instruction.Operands[0]) ?? constructor;
-                    // Operands run [ctor, newObject, arguments..., methodInfo], so take only as many as
-                    // the constructor declares (i.e. drop methodInfo)
-                    var constructorArgs = constructorCall.Operands.Skip(ConstructorReceiverIndex(constructorCall) + 1).Take(constructed.Parameters.Count).ToList();
-                    if (canHoist)
+                    if (emitUninitializedForObjectCtor is { } uninitSubtype)
                     {
-                        for (var i = 0; i < constructorArgs.Count; i++)
-                            LoadOperand(constructorArgs[i], method, locals, writeLine, constructed.Parameters[i].ParameterType);
-
-                        instructions.Add(CilOpCodes.Newobj, constructed.ToMethodDescriptor());
+                        // Base System.Object::.ctor() was inlined/called for a concrete subtype with no
+                        // matching 0-arg constructor (e.g. compiler-generated iterator state machine).
+                        // Never emit `new System.Object()` into a subtype local.
+                        EmitUninitializedObject(uninitSubtype, module.CorLibTypeFactory, instructions);
                         StoreToOperand(instruction.Operands[0], method, locals, writeLine);
-
                         constructorCall.OpCode = OpCode.Nop;
                         constructorCall.SetOperands();
                     }
-                    else if (canSink)
+                    else
                     {
-                        // Intervening instructions compute or may clobber constructor arguments.
-                        // Sink the allocation down to the constructor call site instead of hoisting
-                        // `.ctor` above its argument computations.
-                        constructorCall.OpCode = OpCode.Newobj;
-                        constructorCall.SetOperands([instruction.Operands[0], constructed, .. constructorArgs]);
-                        instructions.Add(CilOpCodes.Nop);
+                        // Operands run [ctor, newObject, arguments..., methodInfo], so take only as many as
+                        // the constructor declares (i.e. drop methodInfo)
+                        var constructorArgs = constructorCall.Operands.Skip(ConstructorReceiverIndex(constructorCall) + 1).Take(constructed!.Parameters.Count).ToList();
+                        if (canHoist)
+                        {
+                            for (var i = 0; i < constructorArgs.Count; i++)
+                                LoadOperand(constructorArgs[i], method, locals, writeLine, constructed.Parameters[i].ParameterType);
+
+                            instructions.Add(CilOpCodes.Newobj, constructed.ToMethodDescriptor());
+                            StoreToOperand(instruction.Operands[0], method, locals, writeLine);
+
+                            constructorCall.OpCode = OpCode.Nop;
+                            constructorCall.SetOperands();
+                        }
+                        else if (canSink)
+                        {
+                            // Intervening instructions compute or may clobber constructor arguments.
+                            // Sink the allocation down to the constructor call site instead of hoisting
+                            // `.ctor` above its argument computations.
+                            constructorCall.OpCode = OpCode.Newobj;
+                            constructorCall.SetOperands([instruction.Operands[0], constructed, .. constructorArgs]);
+                            instructions.Add(CilOpCodes.Nop);
+                        }
                     }
                 }
                 else if (instruction.Operands.Count > 1 && AllocatedType(instruction.Operands[1]) is { } allocatedType
@@ -304,7 +323,18 @@ public static partial class IlGenerator
                     var receiverType = targetMethod.DeclaringType is { IsValueType: true } ? null : targetMethod.DeclaringType;
 
                     if ((instruction.Operands.Count - 1) >= thisParamIndex)
-                        LoadOperand(instruction.Operands[thisParamIndex], method, locals, writeLine, receiverType);
+                    {
+                        var receiverOperand = instruction.Operands[thisParamIndex];
+                        if (targetMethod.DeclaringType is { IsValueType: true } vtDecl
+                            && receiverOperand is LocalVariable { Type: { IsValueType: true } localVt } receiverLocal
+                            && localVt is not (ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
+                            && IsSameType(localVt, vtDecl))
+                        {
+                            receiverOperand = new AddressOf(receiverLocal);
+                        }
+
+                        LoadOperand(receiverOperand, method, locals, writeLine, receiverType);
+                    }
                     else
                     {
                         instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Non static method called without 'this' param ({instruction})"));
@@ -710,14 +740,56 @@ public static partial class IlGenerator
         return instance == null ? ctor : new ConcreteGenericMethodAnalysisContext(ctor, instance.GenericArguments, []);
     }
 
+    private static bool ResolveMatchedConstructor(
+        Instruction newobjInstruction,
+        MethodAnalysisContext constructor,
+        out MethodAnalysisContext? constructed,
+        out TypeAnalysisContext? emitUninitializedForObjectCtor)
+    {
+        constructed = constructor;
+        emitUninitializedForObjectCtor = null;
+
+        var allocated = (newobjInstruction.Operands.Count > 1 ? AllocatedType(newobjInstruction.Operands[1]) : null)
+            ?? (newobjInstruction.Operands[0] is LocalVariable { Type: { } destType } ? destType : null);
+        if (allocated == null)
+            return true;
+
+        var baseType = constructor.DeclaringType;
+        if (baseType == null)
+            return true;
+
+        var instance = allocated as GenericInstanceTypeAnalysisContext;
+        var definition = instance?.GenericType ?? allocated;
+
+        if (definition.IsValueType || definition.IsInterface || !MetadataResolver.IsStrictSubtype(definition, baseType))
+            return true;
+
+        if (ConcreteConstructor(constructor, allocated) is { } concrete)
+        {
+            constructed = concrete;
+            return true;
+        }
+
+        // Base `System.Object::.ctor()` called after `il2cpp_object_new(ConcreteSubtype)` when
+        // ConcreteSubtype has no matching 0-arg constructor (e.g. compiler-generated iterator).
+        if (baseType.FullName == "System.Object" && constructor.Parameters.Count == 0 && CanAllocateUninitialized(allocated))
+        {
+            constructed = null;
+            emitUninitializedForObjectCtor = allocated;
+            return true;
+        }
+
+        // Never fuse `newobj Base::.ctor()` when allocating a concrete strict subtype.
+        return false;
+    }
+
     // The allocation names the class il2cpp_object_new was given, while the fused constructor call
-    // may belong to an abstract base whose body the compiler inlined. The destination's type is the
-    // concrete type the source allocated, so its own constructor is the one to emit.
-    private static MethodAnalysisContext? ConcreteConstructor(MethodAnalysisContext constructor, IOperand destination)
+    // may belong to a base class whose body the compiler inlined. The allocated type is the
+    // concrete type the source created, so its own constructor is the one to emit.
+    private static MethodAnalysisContext? ConcreteConstructor(MethodAnalysisContext constructor, TypeAnalysisContext allocated)
     {
         var baseType = constructor.DeclaringType;
-        if ((baseType.Attributes & TypeAttributes.Abstract) == 0
-            || destination is not LocalVariable { Type: { } allocated })
+        if (baseType == null)
             return null;
 
         var instance = allocated as GenericInstanceTypeAnalysisContext;
