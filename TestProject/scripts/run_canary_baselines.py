@@ -72,6 +72,22 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest().lower()
 
 
+def download_file(url: str, dest: Path) -> None:
+    tmp_path = dest.with_suffix(dest.suffix + ".part")
+    curl = shutil.which("curl")
+    if curl:
+        cmd = [
+            curl, "-fSL", "--retry", "5", "--retry-delay", "2",
+            "--connect-timeout", "20", "--speed-time", "30", "--speed-limit", "4096",
+            "-C", "-", "-o", str(tmp_path), url,
+        ]
+        subprocess.run(cmd, check=True)
+    else:
+        with urllib.request.urlopen(url, timeout=120) as resp, tmp_path.open("wb") as out:
+            shutil.copyfileobj(resp, out)
+    tmp_path.replace(dest)
+
+
 def ensure_blob(version: str, release_base_url: str, local_builds: Path | None, hashes: dict[str, str]) -> tuple[Path, Path]:
     if local_builds is not None:
         ga = local_builds / version / "build" / "GameAssembly.dll"
@@ -91,10 +107,8 @@ def ensure_blob(version: str, release_base_url: str, local_builds: Path | None, 
 
     if not archive_path.is_file():
         url = f"{release_base_url.rstrip('/')}/{archive_name}"
-        print(f"Downloading {url}...")
-        tmp_path = archive_path.with_suffix(".part")
-        urllib.request.urlretrieve(url, tmp_path)
-        tmp_path.replace(archive_path)
+        print(f"Downloading {url}...", flush=True)
+        download_file(url, archive_path)
 
     expected = hashes.get(archive_name)
     if expected:
