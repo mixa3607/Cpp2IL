@@ -1,15 +1,14 @@
-# Utilities
+# Utilities & Telemetry
 
-Two standalone Python 3.10+ utilities live in [`utils/`](../utils/). Both use the standard library only — no
-third-party `pip` packages — so they run against a stock Python installation.
+This fork ships one standalone Python 3.10+ utility in [`utils/`](../utils/) (standard library only, no third-party `pip` packages), built-in `recovery-report.json` telemetry inside `dll_il_recovery`, and a cross-version regression runner in [`TestProject/`](../TestProject/README.md).
 
-| Utility | Role |
+| Component | Role |
 |:--|:--|
 | [`utils/export_ida_hints.py`](../utils/export_ida_hints.py) | Exports static analysis facts from an IDA Pro database into the `ida-hints.json` sidecar consumed by `Cpp2IL --ida-hints`. |
-| [`utils/measure.py`](../utils/measure.py) | Builds and runs Cpp2IL, decompiles the recovered assembly with `ilspycmd`, scores structural/IL/semantic corruption, and runs a Roslyn semantic audit. |
+| `recovery-report.json` | Structured per-assembly and per-method quality report emitted automatically by `Cpp2IL --output-as dll_il_recovery`. |
+| [`TestProject/scripts/run_canary_baselines.py`](../TestProject/scripts/run_canary_baselines.py) | Downloads verified prebuilt IL2CPP canary blobs across Unity `2020.3`–`6000.7` and checks `recovery-report.json` against committed baselines. |
 
-The hints sidecar is plain JSON, so any tool can produce or inspect it, and `measure.py` scores any Cpp2IL build
-without knowing how that build was produced.
+The hints sidecar is plain JSON, so any tool can produce or inspect it.
 
 ## The `--ida-hints` Sidecar
 
@@ -108,117 +107,24 @@ Hints are additive: every fact Cpp2IL can derive on its own is kept, and hints f
 prove (for example that a stripped throw helper never returns). The sidecar is optional; the output format is
 identical with and without it.
 
-## Measuring Fidelity: `utils/measure.py`
+## Recovery Telemetry: `recovery-report.json`
 
-`utils/measure.py` is an end-to-end harness. In one run it:
+Every `Cpp2IL --output-as dll_il_recovery` run writes `recovery-report.json` into the `--output-to` directory alongside the recovered `.dll` files.
 
-1. builds Cpp2IL (`--configuration` / `--tfm`) unless `--skip-build` is given;
-2. runs `Cpp2IL --output-as dll_il_recovery` against the target game, with or without hints;
-3. decompiles the selected assembly (default `Assembly-CSharp.dll`) to a C# project with `ilspycmd`;
-4. scores 16 structural, IL and semantic-corruption patterns over the produced `.cs` files;
-5. runs a headless Roslyn audit (`csc.dll` from the installed .NET SDK) over those files.
+Top-level JSON structure:
 
-### Prerequisites
+- `schemaVersion`: integer schema version (currently `1`).
+- `summary`: whole-run totals (`totalMethods`, `cleanMethods`, `flaggedMethods`, `emptyMethods`, `decompilerExceptions`, `crashes`, `stackImbalances`, `nativeEhHandlers`, `issueCountsByCode`).
+- `assemblies`: per-assembly breakdown using the same counters.
+- `flaggedMethods`: every method with at least one diagnostic issue, exception, stack imbalance, or PE `.pdata` native exception handler (`assembly`, `type`, `method`, `signature`, `status`, `stackImbalance`, `hasNativeEhHandler`, `error`, `issues[]`).
 
-- Python 3.10+;
-- .NET 10 SDK (`dotnet` on `PATH`);
-- [`ilspycmd`](https://www.nuget.org/packages/ilspycmd): `dotnet tool install -g ilspycmd`.
+Notable issue codes surfaced instead of silent corruption:
 
-### Usage
+- `UninitializedLocalRead`: an SSA local was read before any defining write on that path.
+- `MissingCallArgument` / `MissingReturnValue`: a call argument or non-void return value fell back to a default placeholder.
+- `CoalescedMultiFieldStore`: a non-constant wide store spanned multiple fields without exact recovery.
+- `NativeExceptionHandler`: PE `.pdata` `UNW_FLAG_EHANDLER` is present, indicating `try`/`catch`/`finally` handlers omitted from CIL.
+- `NotImplemented:<mnemonic>`: an unsupported native instruction (including unconsumed packed SIMD `unpcklps`/`unpcklpd`/`shufps`).
+- `UnmanagedMemoryLoad` / `UnmanagedMemoryStore`, `IndirectCall` / `IndirectJump`, `MethodNotFound`, `UnknownCallTarget`, `UnresolvedNewobj`, `DecompilerException`.
 
-```bash
-python3 utils/measure.py --game-path /path/to/Game
-python3 utils/measure.py --game-path /path/to/Game --ida-hints ida-hints.json --json summary.json
-python3 utils/measure.py --report-only --cs-dir cpp2il_measure_out/cs --dll-dir cpp2il_measure_out/dll
-```
-
-### Flags
-
-| Flag | Default | Meaning |
-|:--|:--|:--|
-| `--game-path <path>` | — | Game folder, `.apk`, `.xapk`, or `.ipa`. Required unless inputs are forced or `--report-only` is used. |
-| `--exe-name <name>` | auto | Override the detected game executable name. |
-| `--force-binary-path <path>` | — | Use this IL2CPP binary instead of detecting one. |
-| `--force-metadata-path <path>` | — | Use this `global-metadata.dat` instead of detecting one. |
-| `--force-unity-version <ver>` | — | Unity version to assume; must be combined with the forced binary and metadata paths. |
-| `--assembly <filename>` | `Assembly-CSharp.dll` | Assembly to decompile and score. |
-| `--ida-hints <path>` | — | Pass the sidecar to Cpp2IL. |
-| `--no-ida-hints` | — | Run without hints, overriding sidecar auto-detection. |
-| `--work-dir <path>` | `cpp2il_measure_out` | Root for Cpp2IL output, decompiled sources and reports. |
-| `--cs-dir <path>` | work dir | Directory of decompiled `.cs` files to score. |
-| `--dll-dir <path>` | work dir | Directory of recovered assemblies; used with `--report-only`. |
-| `--cpp2il <path>` | built binary | Use a prebuilt Cpp2IL executable. |
-| `--ilspycmd <path>` | `PATH` | Use a specific `ilspycmd` executable. |
-| `--configuration <cfg>` | `Release` | Build configuration for Cpp2IL. |
-| `--tfm <tfm>` | `net10.0` | Target framework for the Cpp2IL build. |
-| `--skip-build` | off | Reuse the existing build output. |
-| `--report-only` | off | Skip build, run and decompilation; score existing `--cs-dir` / `--dll-dir` outputs. |
-| `--no-roslyn` | off | Skip the Roslyn audit and report pattern counts only. |
-| `--focus-prefix <prefix>` | — | Add `(Focus: ...)` subset counts for files matching `<prefix>`; whole-assembly totals are always printed as well. Repeatable, e.g. `--focus-prefix MyGame/ --focus-prefix Common/` to isolate first-party namespaces from third-party plugins. |
-| `--json <path>` | — | Write a machine-readable summary for regression diffing. |
-
-`--force-binary-path` and `--force-metadata-path` select standalone binary + `global-metadata.dat` mode; `--game-path`
-is then optional. `--report-only` is the only mode that does not need the game at all.
-
-### Metric Reference
-
-All pattern metrics count occurrences in the decompiled `.cs` files. `--focus-prefix` does not change how the files are
-produced; it adds `(Focus: ...)` subset counts on top of the whole-assembly totals.
-
-#### Explicit failure markers
-
-| Metric | Detects |
-|:--|:--|
-| `NoteDecompilerIssue` | `NoteDecompilerIssue` comments emitted when Cpp2IL cannot translate an instruction or memory access. Every occurrence is a construct the decompiler knows it did not recover. |
-| `ilspy_error` | Methods on which ILSpy itself failed, producing an error placeholder instead of a body. A crash means the emitted CIL was rejected outright, not merely mistyped. |
-
-#### IL type-inference diagnostics
-
-| Metric | Detects |
-|:--|:--|
-| `il_expected_mismatch` | `//IL_xxxx: Expected <type>, but got <type>` — the stack model in ILSpy disagrees with the emitted instruction's operand type. |
-| `il_unknown_type` | `//IL_xxxx: Unknown result type` — ILSpy cannot infer a result type, usually from an unresolvable call or load. |
-| `il_invalid_comparison` | `//IL_xxxx: Invalid comparison` — a compare/branch over operands whose types ILSpy cannot reconcile. |
-
-These three are diagnostics, not failures: ILSpy still emits code. They are the earliest signal that the recovered CIL
-is not type-correct.
-
-#### Silent semantic corruption
-
-| Metric | Detects |
-|:--|:--|
-| `discarded_out` | `out T _` at a call site, i.e. a struct-returning or lane-producing call whose result was thrown away. Usually a dropped vector/quaternion lane. |
-| `empty_if` | An `if`/`else` whose body is empty or missing, meaning a conditional's body was lost during recovery. |
-| `null_init_deref` | `T x = null; x.Member` — a broken `newobj` recovery where the constructed object was replaced by `null`. |
-| `null_receiver_call` | `((T)null).Method(...)` — an instance call on a receiver recovered as a null constant, typically a lost `this` or lost interface dispatch. |
-| `ptr_deref_cast` | `*(T*)(&...)` — raw stack/struct reinterpretation standing in for a field or lane access that was not recovered. |
-| `unsafe_as` | `Unsafe.As<...>` — type punning emitted to bridge a type the decompiler could not reconcile. |
-| `const_cond_branch` | `if (true)`, `if (0 == 0)` and similar constant-folded conditionals, meaning the real condition was lost. |
-| `missing_method_throw` | `new MissingMethodException` — a call target that could not be resolved and was replaced by a throwing stub. |
-
-#### Control-flow artifacts
-
-| Metric | Detects |
-|:--|:--|
-| `goto_IL` | `goto IL_xxxx` edges, i.e. unstructured branches that survive because blocks could not be merged or reordered. |
-| `dead_nullref` | `throw new NullReferenceException` blocks left behind by dropped null checks and guard stubs. |
-| `find_entry` | `Dictionary.FindEntry` calls exposed instead of `ContainsKey`/indexer — a sign that collection access patterns were not folded back into their managed form. |
-
-#### Roslyn audit
-
-| Metric | Detects |
-|:--|:--|
-| `roslyn_syntax_errors` | Parse-stage compiler errors (e.g. `CS1002`, `CS1525`) across the decompiled files. Any parse error halts Roslyn before method-body semantic binding. |
-| `roslyn_semantic_errors` | `csc` error diagnostics over the decompiled bodies — type mismatches, invalid operators (`CS0019`), invalid casts, and definite-assignment failures (`CS0165`, `CS0170`). |
-| `roslyn_clean_files` | Files with zero syntax and zero semantic errors, reported as a count and as a share of the scored files. |
-
-A clean file is the strongest available end-to-end signal: Cpp2IL emitted CIL that ILSpy turned into C#, and Roslyn
-accepted that C# as well-typed code.
-
-### Reports
-
-Each run prints a per-metric summary for the whole assembly and, for every `--focus-prefix`, an additional
-`(Focus: ...)` subset. `--report-only` prints the same report (and writes `--json` if requested) from existing
-outputs; it only skips building/running Cpp2IL and `ilspycmd`. `--json <path>` writes the same data as JSON (run
-configuration plus per-metric totals, focus subsets and per-file counts), which is intended to be diffed between runs
-and between configurations.
+For cross-version regression testing over `recovery-report.json`, see [`TestProject/README.md`](../TestProject/README.md).

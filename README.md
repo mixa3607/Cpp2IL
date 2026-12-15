@@ -4,40 +4,38 @@
 
 This is a fork of [`SamboyCoding/Cpp2IL`](https://github.com/SamboyCoding/Cpp2IL) (`development` branch) focused on
 **semantically faithful x86_64 CIL recovery** via `--output-as dll_il_recovery`. The goal is CIL that not only
-disassembles, but preserves the original program's meaning when decompiled back to C# with ILSpy. Specifically, the
-fork eliminates:
+disassembles, but preserves the original program's meaning when decompiled back to C# with ILSpy — surfacing explicit
+diagnostics instead of silently dropping or corrupting code. Specifically, the fork targets:
 
-- silent expression and store drops (unresolved writes that upstream discarded without a diagnostic);
+- silent expression, argument, return, and store drops (emitting explicit `NoteDecompilerIssue` / structured telemetry);
 - IL stack and type mismatches in the emitted CIL;
 - broken struct/SIMD vector and quaternion math (packed lane extraction and pair stores);
-- unresolved IL2CPP runtime, generic, virtual, interface and delegate dispatch;
-- invalid CIL emission that makes ILSpy fail or emit `//IL_xxxx: Expected ...` / `Unknown result type` diagnostics.
+- unresolved IL2CPP runtime, generic, virtual, interface, and delegate dispatch (including Unity `6000.7` / metadata `v112`);
+- PE `.pdata` native exception handler (`UNW_FLAG_EHANDLER`) detection when managed `try`/`catch` handlers are omitted.
 
-Two optional parts ship alongside the core decompiler:
+Three companion components ship alongside the core decompiler:
 
-- **Offline IDA Pro sidecar** (`--ida-hints <ida-hints.json>`) — feeds static analysis facts (function extents,
-  `noreturn` throw helpers, jump tables, icall thunks, CRT math symbols) from an existing IDA database into Cpp2IL.
-- **Standalone utilities** in [`utils/`](utils/) — [`utils/export_ida_hints.py`](utils/export_ida_hints.py) exports the
-  hints sidecar, and [`utils/measure.py`](utils/measure.py) builds, decompiles and scores end-to-end fidelity with
-  ILSpy and Roslyn. See [`docs/Utilities.md`](docs/Utilities.md) for their contracts and
-  [`docs/RecoveryProgress.md`](docs/RecoveryProgress.md) for measured results against upstream.
-
-### Tested Unity & IL2CPP Versions
-
-- **End-to-end production validation**: Unity `2022.3.62f2` LTS, IL2CPP metadata `v31.1`, Windows `x86_64` PE,
-  ~14.2k methods.
-- **Automated regression suite** (`Cpp2IL.Core.Tests`, 404 NUnit tests): Unity `2019.4.34f1`, Unity `2022.3.35f1` and
-  Unity `6000.5.0a6`, all Windows `x86_64` PE.
+- **Built-in `recovery-report.json` telemetry** — emitted automatically beside the recovered DLLs by
+  `--output-as dll_il_recovery`, with per-assembly summaries and per-method diagnostic issue lists.
+- **Offline IDA Pro sidecar** (`--ida-hints <ida-hints.json>`) and [`utils/export_ida_hints.py`](utils/export_ida_hints.py) —
+  feeds static analysis facts (function extents, `noreturn` throw helpers, jump tables, icall thunks, CRT math symbols)
+  from an existing IDA database into Cpp2IL. See [`docs/Utilities.md`](docs/Utilities.md).
+- **Cross-version IL2CPP canary benchmark** in [`TestProject/`](TestProject/README.md) — MIT + Apache-2.0 Unity torture
+  project with committed deterministic baselines across Unity `2020.3` (`v27`) through `6000.7` (`v112`), verified via
+  `python3 TestProject/scripts/run_canary_baselines.py --strict` against the `canary-blobs-v1` GitHub Release.
 
 ### Quick Start
 
 ```bash
-# Standalone semantic CIL recovery
+# Standalone semantic CIL recovery (also writes recovery-report.json)
 Cpp2IL --game-path /path/to/Game --output-as dll_il_recovery --output-to cpp2il_out
 
 # With offline IDA Pro static-analysis hints
 Cpp2IL --game-path /path/to/Game --output-as dll_il_recovery \
   --ida-hints ida-hints.json --output-to cpp2il_out
+
+# Cross-version canary baseline check (downloads blobs from canary-blobs-v1 on demand)
+python3 TestProject/scripts/run_canary_baselines.py --strict
 ```
 
 The remainder of this document is the upstream project README, kept intact for reference.
