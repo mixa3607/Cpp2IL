@@ -1,0 +1,9 @@
+blobs/
+.work/
+Library/
+Temp/
+Logs/
+UserSettings/
+obj/
+*.csproj
+*.sln
