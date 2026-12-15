@@ -153,7 +153,7 @@ public static partial class LocalVariables
         }
 
         method.ParameterLocals = paramLocals;
-        PreserveAddressedThisSpill(method);
+        PreserveAddressedParameterSpills(method);
 
         // the hidden return buffer takes the first argument register. we type it as the return
         // type so stores into it resolve to fields
@@ -179,17 +179,23 @@ public static partial class LocalVariables
             bufferLocal.Type = method.ReturnType;
     }
 
-    // A stack address alone does not overwrite a saved receiver. SSA splits the
-    // spill because the address may be used for a later write; initialize the new
-    // storage from the old version when the receiver is its sole reaching write.
-    private static void PreserveAddressedThisSpill(MethodAnalysisContext method)
+    // A stack address alone does not overwrite a spilled parameter (including `this` and Win64
+    // shadow-space spills of value-type/primitive parameters passed to `ToString()` etc.). SSA
+    // splits the spill because the address may be used for a later write; initialize the new
+    // storage from the old version when the parameter spill is its sole reaching write.
+    private static void PreserveAddressedParameterSpills(MethodAnalysisContext method)
     {
-        if (method.IsStatic || method.ParameterLocals.FirstOrDefault(local => local.IsThis) is not { } receiver)
+        if (method.ParameterLocals.Count == 0)
             return;
 
+        var parameters = new HashSet<LocalVariable>(method.ParameterLocals);
         var cfg = method.ControlFlowGraph!;
+        var usedLocals = new HashSet<LocalVariable>();
+        foreach (var insn in cfg.Instructions)
+            usedLocals.UnionWith(DeadCodeEliminator.UsedLocals(insn));
+
         foreach (var spill in cfg.Instructions.Where(instruction => instruction is
-                     { OpCode: OpCode.Move, Operands: [LocalVariable, var source] } && source == receiver).ToArray())
+                     { OpCode: OpCode.Move, Operands: [LocalVariable, LocalVariable source] } && parameters.Contains(source)).ToArray())
         {
             var original = (LocalVariable)spill.Operands[0];
             if (StackStructRecovery.StackOffsetOf(original) == null
@@ -199,7 +205,9 @@ public static partial class LocalVariables
 
             var addresses = cfg.Instructions.SelectMany(instruction => instruction.Operands.OfType<AddressOf>()
                 .Where(address => address.Target is LocalVariable local && local.Register.Number == original.Register.Number)
-                .Select(address => (Instruction: instruction, Slot: (LocalVariable)address.Target))).Take(2).ToArray();
+                .Select(address => (Instruction: instruction, Slot: (LocalVariable)address.Target)))
+                .Where(entry => entry.Instruction.Destination is not LocalVariable dst || usedLocals.Contains(dst))
+                .Take(2).ToArray();
             if (addresses is not [(var takeAddress, var slot)] || slot == original
                 || takeAddress.OpCode != OpCode.Move || cfg.FindBlockByInstruction(takeAddress) is not { } block
                 || cfg.FindBlockByInstruction(spill) is not { } producer
@@ -512,9 +520,22 @@ public static partial class LocalVariables
     // value out of it.
     private static bool TypeStructCopySlot(LocalVariable slot, TypeAnalysisContext valueType)
     {
-        if (slot.Type != null && (slot.Type.FullName == valueType.FullName || slot.Type is ByRefTypeAnalysisContext
-                or PointerTypeAnalysisContext))
-            return false;
+        if (slot.Type != null)
+        {
+            if (slot.Type.FullName == valueType.FullName
+                || slot.Type is ByRefTypeAnalysisContext or PointerTypeAnalysisContext)
+                return false;
+
+            // Only widen from a scalar or strictly smaller leading-field type to the struct copy;
+            // never oscillate between two equal-or-larger structs sharing one reused stack slot.
+            var pointerSize = valueType.AppContext.Binary.PointerSizeBytes;
+            var currentSize = slot.Type.IsValueType
+                ? GenericInstanceFieldLayout.ValueTypeSize(slot.Type, pointerSize)
+                : pointerSize;
+            var candidateSize = GenericInstanceFieldLayout.ValueTypeSize(valueType, pointerSize);
+            if (currentSize >= candidateSize)
+                return false;
+        }
 
         slot.Type = valueType;
         return true;

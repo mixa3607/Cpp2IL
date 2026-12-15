@@ -43,6 +43,7 @@ public partial class X86InstructionSet
                     _packedCaptures[packer] = captures = [];
                 captures.Add((lowRegister, low));
                 captures.Add((highRegister, high));
+                _consumedPackers.Add(packer);
                 _packedPairStores[index] = (lowRegister, highRegister);
             }
         }

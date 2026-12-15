@@ -70,6 +70,14 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
     public List<string> AnalysisWarnings = [];
 
+    public List<RecoveryIssue> RecoveryIssues = [];
+
+    public bool HasStackImbalance;
+
+    public bool HasNativeEhHandler;
+
+    public void RecordRecoveryIssue(string code, string message) => RecoveryIssues.Add(new(code, message));
+
     public static int MaxMethodSizeBytes = 30000; // 30KB
 
     public List<ParameterAnalysisContext> Parameters = [];
@@ -366,6 +374,10 @@ public class MethodAnalysisContext : HasGenericParameters, IMethodInfoProvider, 
 
         if (ConvertedIsil.Count == 0)
             return; //Nothing to do, empty function
+
+        RecoveryIssues.Clear();
+        HasStackImbalance = false;
+        HasNativeEhHandler = PeUnwindInfo.HasExceptionHandler(this);
 
         ControlFlowGraph = new ISILControlFlowGraph(ConvertedIsil);
 

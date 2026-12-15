@@ -231,10 +231,10 @@ public static partial class ArrayRecovery
     // Group initializers after an array allocation together so ILSpy decompiles them better
 
     private static IOperand? StructElementIndex(MemoryOperand memory, LocalVariable array, long elementSize, int pointerSize,
-        Dictionary<LocalVariable, Instruction?> definitions)
+        Dictionary<LocalVariable, Instruction?> definitions, Block? block, Instruction? use)
     {
         var indexAffine = memory.Index is LocalVariable indexLocal
-            ? ScaleBy(Evaluate(indexLocal, definitions, 0), Math.Max(memory.Scale, 1))
+            ? ScaleBy(Evaluate(indexLocal, definitions, block, use, 0), Math.Max(memory.Scale, 1))
             : new Affine(null, 0, 0);
 
         if (Sum(indexAffine, new Affine(null, 0, memory.Addend)) is not { } address)
@@ -255,7 +255,8 @@ public static partial class ArrayRecovery
 
     private readonly record struct Affine(IOperand? Root, long Multiplier, long Offset, LocalVariable? Array = null);
 
-    private static Affine? Evaluate(IOperand operand, Dictionary<LocalVariable, Instruction?> definitions, int depth)
+    private static Affine? Evaluate(IOperand operand, Dictionary<LocalVariable, Instruction?> definitions,
+        Block? block, Instruction? use, int depth)
     {
         if (depth > 8)
             return null;
@@ -281,13 +282,15 @@ public static partial class ArrayRecovery
                 return (definition switch
                 {
                     { OpCode: OpCode.Move, Operands: [_, MemoryOperand] } => new Affine(local, 1, 0),
-                    { OpCode: OpCode.Move, Operands: [_, var source] } => Evaluate(source, definitions, depth + 1),
-                    { OpCode: OpCode.Add, Operands: [_, var left, var right] } => Sum(Evaluate(left, definitions, depth + 1), Evaluate(right, definitions, depth + 1)),
-                    { OpCode: OpCode.Subtract, Operands: [_, var left, var right] } => Sum(Evaluate(left, definitions, depth + 1),
-                        ScaleBy(Evaluate(right, definitions, depth + 1), -1)),
-                    { OpCode: OpCode.ShiftLeft, Operands: [_, var left, Immediate { Value: >= 0 and < 32 } shift] } => ScaleBy(Evaluate(left, definitions, depth + 1), 1L << (int)shift.Value),
-                    { OpCode: OpCode.Multiply, Operands: [_, var left, Immediate factor] } => ScaleBy(Evaluate(left, definitions, depth + 1), factor.Value),
-                    { OpCode: OpCode.Multiply, Operands: [_, Immediate factor, var right] } => ScaleBy(Evaluate(right, definitions, depth + 1), factor.Value),
+                    { OpCode: OpCode.Move, Operands: [_, FieldReference field] }
+                        when !CanFoldFieldRead(block, definition, use, field) => new Affine(local, 1, 0),
+                    { OpCode: OpCode.Move, Operands: [_, var source] } => Evaluate(source, definitions, block, use, depth + 1),
+                    { OpCode: OpCode.Add, Operands: [_, var left, var right] } => Sum(Evaluate(left, definitions, block, use, depth + 1), Evaluate(right, definitions, block, use, depth + 1)),
+                    { OpCode: OpCode.Subtract, Operands: [_, var left, var right] } => Sum(Evaluate(left, definitions, block, use, depth + 1),
+                        ScaleBy(Evaluate(right, definitions, block, use, depth + 1), -1)),
+                    { OpCode: OpCode.ShiftLeft, Operands: [_, var left, Immediate { Value: >= 0 and < 32 } shift] } => ScaleBy(Evaluate(left, definitions, block, use, depth + 1), 1L << (int)shift.Value),
+                    { OpCode: OpCode.Multiply, Operands: [_, var left, Immediate factor] } => ScaleBy(Evaluate(left, definitions, block, use, depth + 1), factor.Value),
+                    { OpCode: OpCode.Multiply, Operands: [_, Immediate factor, var right] } => ScaleBy(Evaluate(right, definitions, block, use, depth + 1), factor.Value),
                     _ => new Affine(local, 1, 0)
                 }) ?? new Affine(local, 1, 0);
             }
@@ -297,16 +300,65 @@ public static partial class ArrayRecovery
         }
     }
 
-    private static Affine? EvaluateLea(MemoryOperand lea, Dictionary<LocalVariable, Instruction?> definitions, int depth)
+    // Re-reading a field at the array access is only sound when nothing between the field load and
+    // the array access can mutate that field or reassign its receiver. Otherwise the snapshot local
+    // must be kept (e.g. `List<T>.Add` increments `this._size` before writing `items[oldSize]`).
+    private static bool CanFoldFieldRead(Block? block, Instruction definition, Instruction? use, FieldReference field)
+    {
+        if (block == null || use == null)
+            return false;
+
+        var defIndex = block.Instructions.IndexOf(definition);
+        var useIndex = block.Instructions.IndexOf(use);
+        if (defIndex < 0 || useIndex <= defIndex)
+            return false;
+
+        for (var i = defIndex + 1; i < useIndex; i++)
+        {
+            var between = block.Instructions[i];
+            if (between.IsCall || between.OpCode is OpCode.IndirectCall or OpCode.Throw)
+                return false;
+
+            if (between.Destination is LocalVariable dest && ReferenceEquals(dest, field.Local))
+                return false;
+
+            if (between.OpCode == OpCode.Move && between.Operands.Count > 0)
+            {
+                if (between.Operands[0] is MemoryOperand)
+                    return false;
+                if (between.Operands[0] is FieldReference written && FieldsMayAlias(written, field))
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool FieldsMayAlias(FieldReference written, FieldReference read)
+    {
+        foreach (var w in written.Chain)
+        {
+            foreach (var r in read.Chain)
+            {
+                if (ReferenceEquals(w, r) || (w.Name == r.Name && w.Offset == r.Offset))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static Affine? EvaluateLea(MemoryOperand lea, Dictionary<LocalVariable, Instruction?> definitions,
+        Block? block, Instruction? use, int depth)
     {
         lea = ArrayBaseFirst(lea);
         var result = (Affine?)new Affine(null, 0, lea.Addend);
 
         if (lea.Base != null)
-            result = Sum(result, Evaluate(lea.Base, definitions, depth));
+            result = Sum(result, Evaluate(lea.Base, definitions, block, use, depth));
 
         if (lea.Index != null)
-            result = Sum(result, ScaleBy(Evaluate(lea.Index, definitions, depth), Math.Max(lea.Scale, 1)));
+            result = Sum(result, ScaleBy(Evaluate(lea.Index, definitions, block, use, depth), Math.Max(lea.Scale, 1)));
 
         return result;
     }

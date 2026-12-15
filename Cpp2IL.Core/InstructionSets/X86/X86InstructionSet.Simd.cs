@@ -141,14 +141,10 @@ public partial class X86InstructionSet
 
                 case Mnemonic.Unpcklps: // Unpack and Interleave Low Packed Single Precision Floating-Point Values
                 case Mnemonic.Unpcklpd:
-                    {
-                        // Both forms leave the destination's low lane bit-for-bit unchanged. The two
-                        // lanes a 64-bit store consumes are captured by PlanPackedPairStores before
-                        // this instruction, so there is nothing left to model here. Interleaving
-                        // lanes into temporaries would name registers the lifter never materialises.
-                        Add(instruction.IP, ISIL.OpCode.Nop);
-                        break;
-                    }
+                    // Consumed packers whose lanes were split by PlanPackedPairStores are handled
+                    // in TryLiftPackedExtraction. An unconsumed packer drops its upper lane if
+                    // lowered to a Nop, so report NotImplemented instead of failing silently.
+                    return false;
 
                 case Mnemonic.Maxss: // src1 < src2 ? src2 : src1
                 case Mnemonic.Minss: // src1 > src2 ? src2 : src1

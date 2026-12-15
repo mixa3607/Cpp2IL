@@ -77,7 +77,11 @@ public abstract class AsmResolverDllOutputFormat : Cpp2IlOutputFormat
             var percent = Math.Round((SuccessfulMethodCount / (float)TotalMethodCount) * 100);
             Logger.InfoNewline($"{percent}% of methods successfully decompiled ({SuccessfulMethodCount} / {TotalMethodCount})", "DllOutput");
         }
+
+        OnOutputComplete(context, outputRoot);
     }
+
+    protected virtual void OnOutputComplete(ApplicationAnalysisContext context, string outputRoot) { }
 
     public virtual List<AssemblyDefinition> BuildAssemblies(ApplicationAnalysisContext context)
     {

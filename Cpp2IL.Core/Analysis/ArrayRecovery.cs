@@ -123,7 +123,7 @@ public static partial class ArrayRecovery
                         continue;
                     }
 
-                    if (EvaluateLea(memory, definitions, 0) is not { Array.Type: SzArrayTypeAnalysisContext arrayType } address)
+                    if (EvaluateLea(memory, definitions, block, instruction, 0) is not { Array.Type: SzArrayTypeAnalysisContext arrayType } address)
                         continue;
 
                     var elementType = arrayType.ElementType;
@@ -561,40 +561,44 @@ public static partial class ArrayRecovery
         var definitions = SingleDefinitions(cfg);
         var uses = CollectUses(cfg);
 
-        foreach (var instruction in cfg.Instructions)
+        foreach (var block in cfg.Blocks)
         {
-            if (instruction.IsCall)
+            foreach (var instruction in block.Instructions)
             {
-                for (var i = 1; i < instruction.Operands.Count; i++)
+                if (instruction.IsCall)
                 {
-                    if (MatchElementAddress(instruction.Operands[i], pointerSize, definitions) is { } inlined)
-                        instruction.SetOperand(i, inlined);
+                    for (var i = 1; i < instruction.Operands.Count; i++)
+                    {
+                        if (MatchElementAddress(instruction.Operands[i], pointerSize, definitions, block, instruction) is { } inlined)
+                            instruction.SetOperand(i, inlined);
+                    }
+
+                    continue;
                 }
 
-                continue;
-            }
+                // a Move from memory could be a load or a lifted lea, and only the uses tell them apart
+                if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable destination, MemoryOperand] })
+                    continue;
 
-            // a Move from memory could be a load or a lifted lea, and only the uses tell them apart
-            if (instruction is not { OpCode: OpCode.Move, Operands: [LocalVariable destination, MemoryOperand] })
-                continue;
+                if (definitions.TryGetValue(destination, out var single) && single == null)
+                    continue;
 
-            if (definitions.TryGetValue(destination, out var single) && single == null)
-                continue;
+                if (!uses.TryGetValue(destination, out var destinationUses) || destinationUses.Count == 0
+                    || !destinationUses.All(u => u.Instruction.IsCall || IsMemoryBase(u.Instruction.Operands[u.OperandIndex], destination)))
+                    continue;
 
-            if (!uses.TryGetValue(destination, out var destinationUses) || destinationUses.Count == 0
-                || !destinationUses.All(u => u.Instruction.IsCall || IsMemoryBase(u.Instruction.Operands[u.OperandIndex], destination)))
-                continue;
-
-            if (MatchElementAddress(instruction.Operands[1], pointerSize, definitions) is { } address)
-            {
-                instruction.SetOperand(1, address);
-                if (address.Target is ArrayAccess { Array.Type: SzArrayTypeAnalysisContext type })
-                    destination.Type = new ByRefTypeAnalysisContext(type.ElementType);
+                if (MatchElementAddress(instruction.Operands[1], pointerSize, definitions, block, instruction) is { } address)
+                {
+                    instruction.SetOperand(1, address);
+                    if (address.Target is ArrayAccess { Array.Type: SzArrayTypeAnalysisContext type })
+                        destination.Type = new ByRefTypeAnalysisContext(type.ElementType);
+                }
             }
         }
     }
 
-    private static AddressOf? MatchElementAddress(IOperand operand, int pointerSize, Dictionary<LocalVariable, Instruction?> definitions)
+    private static AddressOf? MatchElementAddress(IOperand operand, int pointerSize,
+        Dictionary<LocalVariable, Instruction?> definitions, Block block, Instruction use)
     {
         if (operand is not MemoryOperand memory)
             return null;
@@ -610,7 +614,7 @@ public static partial class ArrayRecovery
         if (elementSize <= 0)
             return null;
 
-        return StructElementIndex(memory, array, elementSize, pointerSize, definitions) is { } index
+        return StructElementIndex(memory, array, elementSize, pointerSize, definitions, block, use) is { } index
             ? new AddressOf(new ArrayAccess(array, index))
             : null;
     }

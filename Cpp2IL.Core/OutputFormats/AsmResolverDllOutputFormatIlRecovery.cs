@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -8,6 +9,7 @@ using AsmResolver.DotNet;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
 using AssetRipper.CIL;
+using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Extensions;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.Logging;
@@ -18,6 +20,8 @@ namespace Cpp2IL.Core.OutputFormats;
 
 public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
 {
+    private readonly ConcurrentBag<MethodRecoveryRecord> _recoveryRecords = [];
+
     public override string OutputFormatId => "dll_il_recovery";
 
     public override string OutputFormatName => "DLL files with IL Recovery";
@@ -55,6 +59,8 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             return;
         }
 
+        var status = "ok";
+        string? error = null;
         try
         {
             Interlocked.Increment(ref TotalMethodCount);
@@ -62,9 +68,14 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             methodContext.Analyze();
 
             if (methodContext.ConvertedIsil.Count == 0)
+            {
+                status = "empty";
                 FillMethodBodyWithStub(methodDefinition);
+            }
             else
+            {
                 IlGenerator.GenerateIl(methodContext, methodDefinition);
+            }
 
             //WriteControlFlowGraph(methodContext, Path.Combine(Environment.CurrentDirectory, "Cpp2IL", "bin", "Debug", "net9.0", "cpp2il_out", "cfg"));
 
@@ -74,10 +85,13 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
         {
             // Known analysis limitations (DecompilerException) get a one-line warning; anything
             // else is an unexpected bug and keeps its (collapsed) stack trace.
+            status = e is DecompilerException ? "decompiler_exception" : "crash";
             var detail = e is DecompilerException ? e.Message : e.ToCollapsedString();
 
             if (detail.Length > 1000) // unbounded ldstrs can overflow the 24 bit #US heap offset space
                 detail = detail[..1000] + "…";
+
+            error = detail;
 
             if (e is DecompilerException)
                 Logger.WarnNewline($"Skipping {methodContext.FullName}: {e.Message}");
@@ -97,7 +111,35 @@ public class AsmResolverDllOutputFormatIlRecovery : AsmResolverDllOutputFormat
             instructions.Add(CilOpCodes.Throw);
         }
 
+        _recoveryRecords.Add(new MethodRecoveryRecord
+        {
+            Assembly = moduleName,
+            Type = methodContext.DeclaringType?.FullName ?? string.Empty,
+            Method = methodContext.Name,
+            Signature = methodContext.FullNameWithSignature,
+            Token = methodContext.Definition?.token ?? methodDefinition.MetadataToken.ToUInt32(),
+            Rva = methodContext.Rva,
+            NativeBytes = methodContext.RawBytes.Length,
+            IlInstructions = methodDefinition.CilMethodBody?.Instructions.Count ?? 0,
+            Status = status,
+            Error = error,
+            StackImbalance = methodContext.HasStackImbalance,
+            HasNativeEhHandler = methodContext.HasNativeEhHandler,
+            Warnings = [.. methodContext.AnalysisWarnings],
+            Issues = [.. methodContext.RecoveryIssues],
+        });
+
         methodContext.ReleaseAnalysisData();
+    }
+
+    protected override void OnOutputComplete(ApplicationAnalysisContext context, string outputRoot)
+    {
+        if (_recoveryRecords.IsEmpty)
+            return;
+
+        var reportPath = Path.Combine(outputRoot, "recovery-report.json");
+        RecoveryReportWriter.WriteJson(reportPath, _recoveryRecords);
+        Logger.InfoNewline($"Wrote recovery telemetry to {reportPath}", "DllOutput");
     }
 
     public static void WriteControlFlowGraph(MethodAnalysisContext method, string outputPath)

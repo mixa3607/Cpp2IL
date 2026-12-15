@@ -184,6 +184,7 @@ def score_tree(cs_dir: Path, prefixes: list[str]) -> Scores:
             "null_receiver_call": len(re.findall(r"\(\([^)\n]+\)null\)\.", text)),
             "null_init_deref": count_null_init_deref(lines),
             "missing_method_throw": len(re.findall(r"new MissingMethodException", text)),
+            "decompilation_failed": len(re.findall(r'new (?:System\.)?Exception\("Decompilation failed:', text)),
             "const_cond_branch": len(
                 re.findall(
                     r"\bif\s*\(\s*(?:true|false|\(nint\)0\s*[!=]=\s*0|0\s*[!=<>]=\s*0)\s*\)", text

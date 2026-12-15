@@ -19,13 +19,17 @@ public static class SsaSimplifier
         // indirect icall like Transform.get_position_Injected) can be overwritten behind SSA's
         // back. Forwarding its pre-call zero-init across the call would clobber `.z` to 0f before
         // InternalCallGuardRemover and StackStructRecovery get to recover it.
+        var addressedLocals = new HashSet<LocalVariable>();
         var addressedStackOffsets = new HashSet<long>();
         foreach (var block in cfg.Blocks)
             foreach (var instruction in block.Instructions)
                 foreach (var operand in instruction.Operands)
-                    if (operand is AddressOf { Target: LocalVariable addressed }
-                        && StackStructRecovery.StackOffsetOf(addressed) is { } addressedOffset)
-                        addressedStackOffsets.Add(addressedOffset);
+                    if (operand is AddressOf { Target: LocalVariable addressed })
+                    {
+                        addressedLocals.Add(addressed);
+                        if (StackStructRecovery.StackOffsetOf(addressed) is { } addressedOffset)
+                            addressedStackOffsets.Add(addressedOffset);
+                    }
 
         // dest -> value for every forwardable copy/constant. SSA's single-assignment property means a
         // local is defined at most once, so there is never a conflicting entry for the same key.
@@ -36,6 +40,7 @@ public static class SsaSimplifier
                 if (instruction.OpCode == OpCode.Move
                     && instruction.Operands[0] is LocalVariable dest
                     && !parameterLocals.Contains(dest)
+                    && !addressedLocals.Contains(dest)
                     && !(StackStructRecovery.StackOffsetOf(dest) is { } destOffset
                          && HasLowerOffset(addressedStackOffsets, destOffset))
                     && IsForwardable(instruction.Operands[1]))

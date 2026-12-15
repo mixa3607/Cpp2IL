@@ -285,6 +285,17 @@ public static partial class IlGenerator
                 var importedMethod = targetMethod.ToMethodDescriptor();
 
                 var thisParamIndex = instruction.OpCode == OpCode.Call ? 2 : 1;
+                var callParamIndex = instruction.OpCode == OpCode.Call ? (targetMethod.IsStatic ? 2 : 3) : (targetMethod.IsStatic ? 1 : 2);
+                // A call whose target was only identified after lifting still carries the operands the
+                // unknown-callee convention gave it, which may be fewer than the method actually takes.
+                // The stack still has to match the signature, so anything missing gets a placeholder
+                // and an explicit diagnostic emitted before the call arguments are pushed.
+                var availableArgs = System.Math.Max(0, instruction.Operands.Count - callParamIndex);
+                if (availableArgs < targetMethod.Parameters.Count)
+                {
+                    instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Missing call argument(s) {availableArgs}..{targetMethod.Parameters.Count - 1} for {targetMethod.FullName}"));
+                    instructions.Add(CilOpCodes.Call, writeLine);
+                }
 
                 if (!targetMethod.IsStatic) // Load 'this' param
                 {
@@ -303,11 +314,6 @@ public static partial class IlGenerator
                 }
 
                 // Load normal params
-                var callParamIndex = instruction.OpCode == OpCode.Call ? (targetMethod.IsStatic ? 2 : 3) : (targetMethod.IsStatic ? 1 : 2);
-                // A call whose target was only identified after lifting still carries the operands the
-                // unknown-callee convention gave it, which may be fewer than the method actually takes.
-                // The stack still has to match the signature, so anything missing gets a placeholder.
-                var availableArgs = instruction.Operands.Count - callParamIndex;
                 for (var i = 0; i < targetMethod.Parameters.Count; i++)
                 {
                     var parameterType = targetMethod.Parameters[i].ParameterType;
@@ -346,6 +352,8 @@ public static partial class IlGenerator
             case OpCode.Return:
                 if (!context.IsVoid && instruction.Operands.Count == 0)
                 {
+                    instructions.Add(CilOpCodes.Ldstr, Diagnostic($"Missing return value for {context.FullName}"));
+                    instructions.Add(CilOpCodes.Call, writeLine);
                     EmitDefaultReturn(context, method);
                     break;
                 }

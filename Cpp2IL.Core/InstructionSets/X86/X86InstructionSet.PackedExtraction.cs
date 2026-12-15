@@ -17,6 +17,12 @@ public partial class X86InstructionSet
                     Add(instruction.IP, ISIL.OpCode.Move, destination, source);
             }
 
+            if (_consumedPackers.Contains(index) && instruction.Mnemonic is Mnemonic.Unpcklps or Mnemonic.Unpcklpd)
+            {
+                Add(instruction.IP, ISIL.OpCode.Nop);
+                return true;
+            }
+
             if (_packedPairStores.TryGetValue(index, out var pair))
             {
                 // A native 8-byte store splits into its two proven Single lanes. The hint is what
@@ -42,6 +48,7 @@ public partial class X86InstructionSet
 
         private readonly Dictionary<int, List<(ISIL.Register Destination, ISIL.IOperand Source)>> _packedCaptures = new();
         private readonly Dictionary<int, ISIL.IOperand> _packedExtracts = new();
+        private readonly HashSet<int> _consumedPackers = new();
 
         // An 8-byte store whose value provably is the two Single lanes an unpcklps/broadcast shufps
         // packed, split back into its two scalar stores.

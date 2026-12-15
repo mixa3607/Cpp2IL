@@ -6,10 +6,12 @@ using AsmResolver.DotNet;
 using AsmResolver.DotNet.Code.Cil;
 using AsmResolver.DotNet.Signatures;
 using AsmResolver.PE.DotNet.Cil;
+using Cpp2IL.Core.Analysis;
 using Cpp2IL.Core.Graphs;
 using Cpp2IL.Core.ISIL;
 using Cpp2IL.Core.Model.Contexts;
 using Cpp2IL.Core.Utils.AsmResolver;
+using LibCpp2IL.BinaryStructures;
 
 namespace Cpp2IL.Core;
 
@@ -59,7 +61,13 @@ public static partial class IlGenerator
 
         var blocks = OrderedBlocks(context.ControlFlowGraph!);
         var locals = MapLocals(context, body, module.CorLibTypeFactory, blocks);
-        EmitBlocks(context, definition, locals, writeLine, blocks);
+
+        if (context.HasNativeEhHandler && !context.RecoveryIssues.Any(i => i.Code == "NativeExceptionHandler"))
+            context.RecordRecoveryIssue("NativeExceptionHandler", "Native exception handler (try/catch/finally not recovered)");
+
+        DetectUninitializedLocalReads(context, blocks);
+
+        var preambleCount = EmitBlocks(context, definition, locals, writeLine, blocks);
 
         try
         {
@@ -68,7 +76,120 @@ public static partial class IlGenerator
         catch (StackImbalanceException)
         {
             // Keep partially recovered methods exportable for inspection.
+            context.HasStackImbalance = true;
+            context.RecordRecoveryIssue("StackImbalance", "CIL stack imbalance detected; MaxStack defaulted to 64");
             body.MaxStack = 64;
+        }
+
+        HarvestEmittedIssues(context, body, writeLine, preambleCount);
+    }
+
+    private static void DetectUninitializedLocalReads(MethodAnalysisContext context, List<Block> blocks)
+    {
+        var initialized = new HashSet<LocalVariable>(context.ParameterLocals);
+
+        foreach (var block in blocks)
+        {
+            foreach (var instruction in block.Instructions)
+            {
+                if (instruction.OpCode == OpCode.Nop)
+                    continue;
+
+                switch (instruction.Destination)
+                {
+                    case LocalVariable dest:
+                        initialized.Add(dest);
+                        break;
+                    case FieldReference { Field.IsStatic: false, Local: var recv }:
+                        initialized.Add(recv);
+                        break;
+                    case MemoryOperand { Base: LocalVariable memBase }:
+                        initialized.Add(memBase);
+                        break;
+                }
+
+                for (var k = 0; k < instruction.Operands.Count; k++)
+                {
+                    if (instruction.Operands[k] is not AddressOf { Target: LocalVariable addressed })
+                        continue;
+
+                    // Passing `&local` as `this` to a non-constructor instance method (e.g.,
+                    // `Enumerator.MoveNext()` or `Int32.ToString()`) reads the receiver rather than
+                    // initializing it. Any other address-take (`.ctor`, `ref`/`out`, unresolved
+                    // call, or pointer escape) may initialize the storage.
+                    var isNonCtorInstanceThis = instruction.IsCall
+                        && instruction.Operands.Count > 0
+                        && instruction.Operands[0] is MethodAnalysisContext target
+                        && !target.IsStatic
+                        && target.Name != ".ctor"
+                        && k == (instruction.OpCode == OpCode.Call ? 2 : 1);
+
+                    if (!isNonCtorInstanceThis)
+                        initialized.Add(addressed);
+                }
+            }
+        }
+
+        var reported = new HashSet<LocalVariable>();
+        foreach (var block in blocks)
+        {
+            foreach (var instruction in block.Instructions)
+            {
+                if (instruction.OpCode == OpCode.Nop)
+                    continue;
+
+                foreach (var local in DeadCodeEliminator.UsedLocals(instruction))
+                {
+                    if (initialized.Contains(local) || !reported.Add(local))
+                        continue;
+
+                    if (IsEmptyValueType(local.Type))
+                        continue;
+
+                    var typeName = local.Type?.Name ?? "unknown";
+                    context.RecordRecoveryIssue("UninitializedLocalRead",
+                        $"Uninitialized local read: {local.Name} ({typeName})");
+                }
+            }
+        }
+    }
+
+    private static bool IsEmptyValueType(TypeAnalysisContext? type)
+    {
+        if (type is not { IsValueType: true }
+            || type.IsEnumType
+            || type.Type.IsIl2CppPrimitive()
+            || type is GenericParameterTypeAnalysisContext or PointerTypeAnalysisContext
+                or SzArrayTypeAnalysisContext or ByRefTypeAnalysisContext)
+            return false;
+
+        for (var current = type; current != null; current = current.BaseType)
+        {
+            if (current.FullName is "System.ValueType" or "System.Object")
+                break;
+
+            var def = (current as GenericInstanceTypeAnalysisContext)?.GenericType ?? current;
+            if (def.Fields.Any(f => !f.IsStatic && (f.Attributes & FieldAttributes.Literal) == 0))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static void HarvestEmittedIssues(MethodAnalysisContext context, CilMethodBody body,
+        IMethodDescriptor writeLine, int startIndex)
+    {
+        var instructions = body.Instructions;
+        for (var i = startIndex; i + 1 < instructions.Count; i++)
+        {
+            if (instructions[i].OpCode == CilOpCodes.Ldstr
+                && instructions[i].Operand is string message
+                && instructions[i + 1].OpCode == CilOpCodes.Call
+                && ReferenceEquals(instructions[i + 1].Operand, writeLine))
+            {
+                context.RecordRecoveryIssue(RecoveryDiagnostics.CategorizeMessage(message), message);
+                i++;
+            }
         }
     }
 
@@ -133,7 +254,7 @@ public static partial class IlGenerator
         return locals;
     }
 
-    private static void EmitBlocks(MethodAnalysisContext context, MethodDefinition definition,
+    private static int EmitBlocks(MethodAnalysisContext context, MethodDefinition definition,
         Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine, List<Block> blocks)
     {
         var cfg = context.ControlFlowGraph!;
@@ -142,6 +263,21 @@ public static partial class IlGenerator
         var instructionEntries = new Dictionary<Instruction, int>();
         var blockEntries = new Dictionary<Block, int>();
         var branches = new List<(CilInstruction Branch, IOperand? Target)>();
+
+        if (context.RecoveryIssues.Count > 0)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var issue in context.RecoveryIssues)
+            {
+                var diagnostic = Diagnostic(issue.Message);
+                if (!seen.Add(diagnostic))
+                    continue;
+                instructions.Add(CilOpCodes.Ldstr, diagnostic);
+                instructions.Add(CilOpCodes.Call, writeLine);
+            }
+        }
+
+        var preambleEnd = instructions.Count;
 
         if (blocks.Count == 0)
             branches.Add((instructions.Add(CilOpCodes.Br, new CilInstructionLabel()), cfg.ExitBlock));
@@ -199,7 +335,7 @@ public static partial class IlGenerator
         }
 
         if (exitBranches.Count == 0 && context.AnalysisWarnings.Count == 0)
-            return;
+            return preambleEnd;
 
         foreach (var warning in context.AnalysisWarnings)
         {
@@ -216,6 +352,8 @@ public static partial class IlGenerator
         {
             branch.Operand = new CilInstructionLabel(instructions[returnEntry]);
         }
+
+        return preambleEnd;
     }
 
     // Limit so we don't run into the 16mb limit (see AsmResolver issue #775)

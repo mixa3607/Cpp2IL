@@ -103,7 +103,7 @@ public class StackAnalyzer
                     if (convention.HasRawArgumentLayout(instruction, method.AppContext))
                     {
                         if (analyzer._windows)
-                            CaptureOutgoingStackArguments(block, i, state);
+                            CaptureOutgoingStackArguments(method, block, i, state);
                         convention.TrackRawArgumentLayout(instruction);
                     }
                     i = BindStackAddressesAtCall(block, i, state);
@@ -114,7 +114,7 @@ public class StackAnalyzer
                     convention.TrackRawArgumentLayout(instruction);
 
                 var nextOffset = AssignedOffset(instruction, state);
-                analyzer.Rewrite(instruction, state, nextOffset);
+                analyzer.Rewrite(instruction, state, nextOffset, block.BlockType == BlockType.TailCall);
             }
         }
 
@@ -207,7 +207,7 @@ public class StackAnalyzer
             state.Set(clobbered.Name, null);
     }
 
-    private void Rewrite(Instruction instruction, StackState state, StackAddress? assignedOffset)
+    private void Rewrite(Instruction instruction, StackState state, StackAddress? assignedOffset, bool isTailCall)
     {
         var destination = instruction.Destination as Register?;
         if (instruction.OpCode == OpCode.ShiftStack || (destination?.Name == StackPointer && assignedOffset.HasValue))
@@ -230,7 +230,10 @@ public class StackAnalyzer
 
         var stackPointerOffset = state.Get(StackPointer);
         var firstArgument = instruction.OpCode == OpCode.CallVoid ? 1 : 2;
-        var callHasReturnAddress = _x64 && (instruction.IsCall || instruction.OpCode == OpCode.IndirectCall);
+        // A real x64 call pushes a return address before callee entry RSP; a tail call is a jmp
+        // and reuses the caller's existing return address slot, so its StackOffset arguments
+        // already match entry RSP without subtracting ReturnAddressSize.
+        var callHasReturnAddress = _x64 && !isTailCall && (instruction.IsCall || instruction.OpCode == OpCode.IndirectCall);
         for (var i = 0; i < instruction.Operands.Count; i++)
         {
             var operand = instruction.Operands[i];
@@ -271,7 +274,7 @@ public class StackAnalyzer
         return index;
     }
 
-    private static void CaptureOutgoingStackArguments(Block block, int index, StackState state)
+    private static void CaptureOutgoingStackArguments(MethodAnalysisContext method, Block block, int index, StackState state)
     {
         var rsp = state.Get(StackPointer);
         if (rsp == null)
@@ -289,6 +292,17 @@ public class StackAnalyzer
                 break;
             if (previous.Destination is Register slot && slot.Name.StartsWith("stack_", System.StringComparison.Ordinal))
                 stores.Add(slot);
+        }
+
+        // A tail call inherits its caller's incoming stack arguments in place when the current
+        // frame has already unwound back to entry RSP, without rewriting those slots locally.
+        if (block.BlockType == BlockType.TailCall && rsp is { Allocation: null, Offset: 0 })
+        {
+            foreach (var parameter in method.ParameterOperands)
+            {
+                if (parameter is StackOffset paramSlot && paramSlot.Offset >= start)
+                    stores.Add(SlotRegister(new(null, paramSlot.Offset)));
+            }
         }
 
         var call = block.Instructions[index];

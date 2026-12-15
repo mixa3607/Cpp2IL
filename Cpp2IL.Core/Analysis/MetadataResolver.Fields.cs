@@ -23,6 +23,7 @@ public static partial class MetadataResolver
     {
         var changed = false;
         List<(Block Block, Instruction Use, Instruction Read)>? leadReads = null;
+        List<(Block Block, Instruction After, List<Instruction> Extra)>? coalescedExtras = null;
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)
         {
@@ -140,8 +141,32 @@ public static partial class MetadataResolver
                     continue;
                 }
 
+                if (isStore)
+                {
+                    var coalesced = TryHandleCoalescedMultiFieldStore(
+                        method, instruction, local, owner, isStatic, memory.Addend, chain, includeNested,
+                        ref coalescedExtras);
+                    if (coalesced == CoalescedStoreOutcome.Split)
+                    {
+                        changed = true;
+                        continue;
+                    }
+                    if (coalesced == CoalescedStoreOutcome.Deferred)
+                        continue;
+                }
+
                 instruction.SetOperand(i, new FieldReference(NarrowScalarStore(method, instruction, isStore, chain), local, (int)memory.Addend));
                 changed = true;
+            }
+        }
+
+        if (coalescedExtras != null)
+        {
+            foreach (var (block, after, extras) in coalescedExtras)
+            {
+                var index = block.Instructions.IndexOf(after);
+                var insertAt = index < 0 ? block.Instructions.Count : index + 1;
+                block.Instructions.InsertRange(insertAt, extras);
             }
         }
 
