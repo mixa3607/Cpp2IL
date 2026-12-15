@@ -55,7 +55,7 @@ public static partial class InterfaceDispatchRecovery
                 if (instruction.OpCode is not (OpCode.IndirectCall or OpCode.IndirectJump))
                     continue;
 
-                if (MatchDispatch(instruction, definitions, homeBlock) is not { } match)
+                if (MatchDispatch(instruction, definitions, homeBlock, Il2CppRuntimeOffsets.ClassVTable(method.AppContext)) is not { } match)
                     continue;
 
                 if (!MetadataResolver.RewriteIndirectDispatch(method, block, instruction, match.Resolved))
@@ -81,7 +81,7 @@ public static partial class InterfaceDispatchRecovery
         Instruction SlowCall,
         LocalVariable KlassLocal);
 
-    private static Match? MatchDispatch(Instruction dispatch, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock)
+    private static Match? MatchDispatch(Instruction dispatch, Dictionary<LocalVariable, Instruction> definitions, Dictionary<Instruction, Block> homeBlock, long vtableOffset)
     {
         // the call target loads VirtualInvokeData::methodPtr, separately or folded in
         var targetLoad = dispatch.Operands[0] switch
@@ -120,7 +120,7 @@ public static partial class InterfaceDispatchRecovery
         var slot = (int)slotImmediate.Value;
 
         // fast path computes klass + vtableOffset + ((entryOffset + slot) << 4) (the +slot folds away for slot 0)
-        if (MatchVTableEntryChain(definitions, vtableEntry, slot) is not { } entry
+        if (MatchVTableEntryChain(definitions, vtableEntry, slot, vtableOffset) is not { } entry
             || MetadataResolver.ChaseCopies(definitions, slowReceiver) is not { } receiver
             || !ReferenceEquals(receiver, MetadataResolver.ChaseCopies(definitions, entry.Receiver)))
             return null;
@@ -149,7 +149,7 @@ public static partial class InterfaceDispatchRecovery
         return null;
     }
 
-    private static (LocalVariable Klass, LocalVariable Receiver)? MatchVTableEntryChain(Dictionary<LocalVariable, Instruction> definitions, Instruction? vtableEntry, int slot)
+    private static (LocalVariable Klass, LocalVariable Receiver)? MatchVTableEntryChain(Dictionary<LocalVariable, Instruction> definitions, Instruction? vtableEntry, int slot, long vtableOffset)
     {
         if (vtableEntry is not { OpCode: OpCode.Add, Operands: [_, LocalVariable addLeft, LocalVariable addRight] })
             return null;
@@ -162,7 +162,8 @@ public static partial class InterfaceDispatchRecovery
                 MemoryOperand { Index: null, Scale: 0, Addend: 0, Base: LocalVariable receiver }] })
             return null;
 
-        if (ChaseCopies(definitions, sum) is not { OpCode: OpCode.Add, Operands: [_, LocalVariable shifted, Immediate { Value: VTableOffset }] })
+        if (ChaseCopies(definitions, sum) is not { OpCode: OpCode.Add, Operands: [_, LocalVariable shifted, Immediate { Value: var sumAddend }] }
+            || sumAddend != vtableOffset)
             return null;
 
         if (ChaseCopies(definitions, shifted) is not { OpCode: OpCode.ShiftLeft, Operands: [_, LocalVariable index, Immediate { Value: InvokeDataShift }] })

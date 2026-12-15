@@ -157,11 +157,12 @@ public static partial class MetadataResolver
         NativeHelperRecovery.IsWin64(app)
         && NativeHelperRecovery.ReadInstructions(app, address, 0x10).ToArray() is
         [
-            { Code: NativeCode.Cmp_rm32_imm8, MemoryBase: NativeRegister.RCX, MemoryIndex: NativeRegister.None, MemoryDisplacement64: 0xE0, Immediate8: 0 },
+            { Code: NativeCode.Cmp_rm32_imm8, MemoryBase: NativeRegister.RCX, MemoryIndex: NativeRegister.None, MemoryDisplacement64: var cctorOff, Immediate8: 0 },
             { Code: NativeCode.Je_rel32_64, NearBranchTarget: var destination },
             { Code: NativeCode.Retnq },
             ..
-        ] && destination != 0 && (destination == keys.il2cpp_runtime_class_init_export
+        ] && cctorOff == (ulong)Il2CppRuntimeOffsets.ClassCctorFinished(app)
+          && destination != 0 && (destination == keys.il2cpp_runtime_class_init_export
             || destination == keys.il2cpp_runtime_class_init_actual || destination == keys.il2cpp_codegen_runtime_class_init);
 
     private static bool RecordClonedReturnBuffer(MethodAnalysisContext caller, Instruction call, MethodAnalysisContext target,

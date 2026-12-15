@@ -176,13 +176,13 @@ internal static partial class DelegateConstructorRecovery
                 { Code: Code.Call_rel32_64, NearBranchTarget: var allocate },
                 { Code: Code.Mov_r64_rm64, Op0Register: NativeRegister.RCX, IsIPRelativeMemoryOperand: true, IPRelativeMemoryAddress: var storeType },
                 { Code: Code.Mov_r64_rm64, Op0Register: NativeRegister.RDX, Op1Kind: OpKind.Memory, MemoryBase: NativeRegister.RCX,
-                    MemoryIndex: NativeRegister.None, MemoryDisplacement64: Il2CppRuntimeOffsets.ClassStaticFields64 },
+                    MemoryIndex: NativeRegister.None, MemoryDisplacement64: var sfOffset },
                 var publish,
                 ..
             ])
             return false;
 
-        return typeLoad == initialized && typeSlot == allocType && allocType == storeType
+        return sfOffset == (ulong)Il2CppRuntimeOffsets.ClassStaticFields(app) && typeLoad == initialized && typeSlot == allocType && allocType == storeType
                && (metadataInit == functions.il2cpp_codegen_initialize_runtime_metadata
                    || metadataInit == functions.il2cpp_codegen_initialize_runtime_metadata_inline)
                && (allocate == functions.il2cpp_vm_object_new || allocate == functions.il2cpp_object_new)

@@ -21,7 +21,7 @@ public static partial class MetadataResolver
     public static bool ResolveVirtualCalls(MethodAnalysisContext method)
     {
         var pointerSize = method.AppContext.Binary.PointerSizeBytes;
-        var vtableOffset = pointerSize == 8 ? VTableOffset64 : VTableOffset32;
+        var vtableOffset = Il2CppRuntimeOffsets.ClassVTable(method.AppContext);
         var invokeDataSize = 2L * pointerSize;
         var cfg = method.ControlFlowGraph!;
         var definitions = GetSingleDefinitions(cfg);

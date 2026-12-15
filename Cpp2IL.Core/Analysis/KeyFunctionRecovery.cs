@@ -300,7 +300,7 @@ public static class KeyFunctionRecovery
         if (instruction.OpCode != OpCode.Call || instruction.Operands is not [_, var result, LocalVariable klassLocal, ..])
             return;
 
-        var staticFieldsOffset = method.AppContext.Binary.is32Bit ? 0x5CL : 0xB8L;
+        var staticFieldsOffset = Il2CppRuntimeOffsets.ClassStaticFields(method.AppContext);
         instruction.OpCode = OpCode.Move;
         instruction.SetOperands(result, new MemoryOperand(klassLocal, addend: staticFieldsOffset));
     }

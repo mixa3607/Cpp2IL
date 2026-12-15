@@ -183,13 +183,13 @@ public static partial class InvokerRecovery
                 hasInterfaceOffsets = true;
 
             if (i.Mnemonic == Mnemonic.Movzx && i.Op1Kind == OpKind.Memory
-                && i.MemoryDisplacement64 is 0x12A or 0x12E)
+                && i.MemoryDisplacement64 is 0x126 or 0x12A or 0x12E)
                 hasInterfaceCount = true;
 
             if (i.Mnemonic == Mnemonic.Shl && i.Op1Kind == OpKind.Immediate8 && i.Immediate8 == 4)
                 hasShift4 = true;
 
-            if (i.Mnemonic == Mnemonic.Add && i.Op1Kind.IsImmediate() && i.GetImmediate(1) is 0x138 or 0x128)
+            if (i.Mnemonic == Mnemonic.Add && i.Op1Kind.IsImmediate() && i.GetImmediate(1) is 0x138 or 0x130 or 0x128)
                 hasVtableAdd = true;
 
             if (i.Mnemonic == Mnemonic.Cmp && i.MemoryBase == IcedReg.RCX && i.MemoryDisplacement64 == 0x18)
@@ -274,7 +274,7 @@ public static partial class InvokerRecovery
         instructions.Count <= 12
         && instructions.Count(i => i.Mnemonic == Mnemonic.Jmp && i.Op0Kind == OpKind.Register) == 1
         && instructions.Count(i => i is { Mnemonic: Mnemonic.Mov, Op1Kind: OpKind.Memory, MemoryIndexScale: 8,
-            MemoryDisplacement64: 0x138 or 0x140 }) == 2
+            MemoryDisplacement64: 0x130 or 0x138 or 0x140 }) == 2
         && instructions.Any(i => i is { Mnemonic: Mnemonic.Movzx, Op1Kind: OpKind.Register, Op1Register: IcedReg.CX });
 
     // The hidden-buffer interface invoker copies the callee's result out of its own buffer, and

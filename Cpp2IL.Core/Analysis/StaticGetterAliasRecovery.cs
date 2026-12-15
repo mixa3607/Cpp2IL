@@ -92,7 +92,7 @@ public static class StaticGetterAliasRecovery
                     break;
 
                 case Mnemonic.Cmp when i.Op0Kind == OpKind.Memory && i.IsIPRelativeMemoryOperand:
-                case Mnemonic.Cmp when i.Op0Kind == OpKind.Memory && i.MemoryDisplacement64 == 0xE0 && typeInfoRegs.Contains(i.MemoryBase):
+                case Mnemonic.Cmp when i.Op0Kind == OpKind.Memory && i.MemoryDisplacement64 == (ulong)Il2CppRuntimeOffsets.ClassCctorFinished(app) && typeInfoRegs.Contains(i.MemoryBase):
                 case Mnemonic.Mov when i.Op0Kind == OpKind.Memory && i.IsIPRelativeMemoryOperand && i.Op1Kind.IsImmediate():
                     break;
 
@@ -182,7 +182,7 @@ public static class StaticGetterAliasRecovery
                     typeInfoRegs.Remove(dst);
                     staticFieldsRegs.Remove(dst);
 
-                    if (i.MemoryDisplacement64 == 0xB8 && baseIsTypeInfo)
+                    if (i.MemoryDisplacement64 == (ulong)Il2CppRuntimeOffsets.ClassStaticFields(app) && baseIsTypeInfo)
                     {
                         staticFieldsRegs.Add(dst);
                         break;

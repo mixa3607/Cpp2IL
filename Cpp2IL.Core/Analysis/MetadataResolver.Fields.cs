@@ -44,7 +44,7 @@ public static partial class MetadataResolver
                     // `typeof(T)` in a register followed by klass->static_fields: name the handle
                     // (and the storage it yields) so the reads through it resolve to T's statics.
                     if (memory is { Index: null, Scale: 0, Base: LocalVariable { Type: null } untyped }
-                        && memory.Addend == (method.AppContext.Binary.is32Bit ? StaticFieldsOffset32 : StaticFieldsOffset64)
+                        && memory.Addend == Il2CppRuntimeOffsets.ClassStaticFields(method.AppContext)
                         && TypeHandleOf(method, untyped) is { } handle)
                     {
                         untyped.Type = new RuntimeClassTypeAnalysisContext(handle, handle.DeclaringAssembly);
@@ -115,7 +115,7 @@ public static partial class MetadataResolver
                 {
                     // klass->static_fields is not a managed field. Name the block the following
                     // static field reads are offset into, as the type seeding does for earlier ones.
-                    if (!isStatic && memory.Addend == (method.AppContext.Binary.is32Bit ? StaticFieldsOffset32 : StaticFieldsOffset64)
+                    if (!isStatic && memory.Addend == Il2CppRuntimeOffsets.ClassStaticFields(method.AppContext)
                         && localType is RuntimeClassTypeAnalysisContext { RepresentedType: var represented }
                         && instruction is { OpCode: OpCode.Move, Destination: LocalVariable storage })
                     {

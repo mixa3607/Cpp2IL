@@ -553,7 +553,7 @@ public static partial class LocalVariables
 
     private static bool PropagateStaticFieldStorage(MethodAnalysisContext method)
     {
-        var staticFieldsOffset = method.AppContext.Binary.is32Bit ? StaticFieldsOffset32 : StaticFieldsOffset64;
+        var staticFieldsOffset = Il2CppRuntimeOffsets.ClassStaticFields(method.AppContext);
         var changed = false;
 
         foreach (var instruction in method.ControlFlowGraph!.Instructions)

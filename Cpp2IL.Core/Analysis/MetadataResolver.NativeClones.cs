@@ -225,7 +225,8 @@ public static partial class MetadataResolver
             }
 
             if (loadTypeInfo is { } source && instruction is { Mnemonic: NativeMnemonic.Mov, Op0Kind: NativeOperandKind.Register,
-                    Op1Kind: NativeOperandKind.Memory, MemoryDisplacement64: 0xB8, MemoryIndex: NativeRegister.None } staticFields
+                    Op1Kind: NativeOperandKind.Memory, MemoryIndex: NativeRegister.None } staticFields
+                && staticFields.MemoryDisplacement64 == (ulong)Il2CppRuntimeOffsets.ClassStaticFields(app)
                 && staticFields.MemoryBase == source.Op0Register)
             {
                 pendingStorage = staticFields.Op0Register;
@@ -234,7 +235,8 @@ public static partial class MetadataResolver
 
             // `if (klass->cctor_finished == 0) il2cpp_runtime_class_init(klass)`
             if (instruction is { Mnemonic: NativeMnemonic.Cmp, Op0Kind: NativeOperandKind.Memory,
-                    MemoryDisplacement64: 0xE0, MemoryIndex: NativeRegister.None } guard
+                    MemoryIndex: NativeRegister.None } guard
+                && guard.MemoryDisplacement64 == (ulong)Il2CppRuntimeOffsets.ClassCctorFinished(app)
                 && IsZeroImmediate(guard) && loadTypeInfo is { } guarded && guard.MemoryBase == guarded.Op0Register)
                 continue;
 
