@@ -22,8 +22,9 @@ Three companion components ship alongside the core decompiler:
   MSVC FH4/FH3 EH metadata, outlined GC/interface helpers, runtime globals) from [`kuna-il2cpp`](https://github.com/mixa3607/kuna-il2cpp)
   or another disassembler into Cpp2IL. See [`docs/Utilities.md`](docs/Utilities.md).
 - **Cross-version IL2CPP canary benchmark** in [`TestProject/`](TestProject/README.md) — MIT + Apache-2.0 Unity torture
-  project with committed deterministic baselines across Unity `2020.3` (`v27`) through `6000.7` (`v112`), verified via
-  `python3 TestProject/scripts/run_canary_baselines.py --strict` against the `canary-blobs-v1` GitHub Release.
+  project with committed deterministic baselines (both standalone and `--native-hints`) across Unity `2020.3` (`v27`)
+  through `6000.7` (`v112`), verified via `python3 TestProject/scripts/run_canary_baselines.py --strict` against the
+  `canary-blobs-v1` and `canary-hints-v1` GitHub Releases.
 
 ### Quick Start
 
