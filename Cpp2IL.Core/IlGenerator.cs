@@ -60,14 +60,44 @@ public static partial class IlGenerator
         definition.CilMethodBody = body;
 
         var blocks = OrderedBlocks(context.ControlFlowGraph!);
+        FinallyPlan? finallyPlan = null;
+        if (context.HasNativeEhHandler
+            && context.AppContext.NativeHints?.Eh.TryGetValue(context.UnderlyingPointer, out var methodEhHint) == true
+            && methodEhHint.IsFinallyOnly
+            && methodEhHint.CatchCount == 0
+            && methodEhHint.IsNoOpFinally)
+        {
+            // Provably empty finally (e.g. List<T>.Enumerator.Dispose): catching and immediately
+            // rethrowing with zero side effects is semantically identical to the normal CFG.
+            context.HasNativeEhHandler = false;
+        }
+        else if (TryPlanFinallyRegion(context, ref blocks, out finallyPlan) && finallyPlan != null)
+        {
+            blocks = finallyPlan.OrderedBlocks;
+            context.HasNativeEhHandler = false;
+        }
+
         var locals = MapLocals(context, body, module.CorLibTypeFactory, blocks);
 
-        if (context.HasNativeEhHandler && !context.RecoveryIssues.Any(i => i.Code == "NativeExceptionHandler"))
-            context.RecordRecoveryIssue("NativeExceptionHandler", "Native exception handler (try/catch/finally not recovered)");
+        if (context.HasNativeEhHandler
+            && !context.RecoveryIssues.Any(i => i.Code is "NativeExceptionHandler" or "NativeFinallyOnly" or "NativeCatchHandler"))
+        {
+            if (context.AppContext.NativeHints?.Eh.TryGetValue(context.UnderlyingPointer, out var ehHint) == true)
+            {
+                if (ehHint.IsFinallyOnly)
+                    context.RecordRecoveryIssue("NativeFinallyOnly", "Native finally handler (try/finally wrapper not recovered)");
+                else
+                    context.RecordRecoveryIssue("NativeCatchHandler", "Native catch handler (try/catch not recovered)");
+            }
+            else
+            {
+                context.RecordRecoveryIssue("NativeExceptionHandler", "Native exception handler (try/catch/finally not recovered)");
+            }
+        }
 
         DetectUninitializedLocalReads(context, blocks);
 
-        var preambleCount = EmitBlocks(context, definition, locals, writeLine, blocks);
+        var preambleCount = EmitBlocks(context, definition, locals, writeLine, blocks, finallyPlan);
 
         try
         {
@@ -259,14 +289,15 @@ public static partial class IlGenerator
     }
 
     private static int EmitBlocks(MethodAnalysisContext context, MethodDefinition definition,
-        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine, List<Block> blocks)
+        Dictionary<LocalVariable, CilLocalVariable> locals, IMethodDescriptor writeLine, List<Block> blocks,
+        FinallyPlan? finallyPlan = null)
     {
         var cfg = context.ControlFlowGraph!;
         var body = definition.CilMethodBody!;
         var instructions = body.Instructions;
         var instructionEntries = new Dictionary<Instruction, int>();
         var blockEntries = new Dictionary<Block, int>();
-        var branches = new List<(CilInstruction Branch, IOperand? Target)>();
+        var branches = new List<(Block Owner, CilInstruction Branch, IOperand? Target)>();
 
         if (context.RecoveryIssues.Count > 0)
         {
@@ -284,7 +315,12 @@ public static partial class IlGenerator
         var preambleEnd = instructions.Count;
 
         if (blocks.Count == 0)
-            branches.Add((instructions.Add(CilOpCodes.Br, new CilInstructionLabel()), cfg.ExitBlock));
+            branches.Add((cfg.EntryBlock, instructions.Add(CilOpCodes.Br, new CilInstructionLabel()), cfg.ExitBlock));
+
+        CilInstruction? tryLeaveTrampoline = null;
+        CilInstruction? endFinallyTrampoline = null;
+        var lastTryBlock = finallyPlan != null ? blocks.Last(b => finallyPlan.TryBlocks.Contains(b)) : null;
+        var lastFinallyBlock = finallyPlan != null ? blocks.Last(b => finallyPlan.FinallyBlocks.Contains(b)) : null;
 
         foreach (var block in blocks)
         {
@@ -297,33 +333,77 @@ public static partial class IlGenerator
                 GenerateInstructions(instruction, context, definition, locals, writeLine, blocks);
 
                 if (instruction.OpCode is OpCode.Jump or OpCode.ConditionalJump)
-                    branches.Add((instructions[^1], instruction.Operands[0]));
+                    branches.Add((block, instructions[^1], instruction.Operands[0]));
             }
 
-            if (instructions.Count > start && instructions[^1].OpCode.FlowControl is
-                    CilFlowControl.Branch or CilFlowControl.Return or CilFlowControl.Throw)
-                continue;
-
-            var successor = block.Successors.FirstOrDefault();
-            if (block.Instructions.LastOrDefault() is { OpCode: OpCode.ConditionalJump } conditional)
+            if (instructions.Count == start || instructions[^1].OpCode.FlowControl is not (
+                    CilFlowControl.Branch or CilFlowControl.Return or CilFlowControl.Throw))
             {
-                var taken = conditional.Operands[0] switch
+                var successor = block.Successors.FirstOrDefault();
+                if (block.Instructions.LastOrDefault() is { OpCode: OpCode.ConditionalJump } conditional)
                 {
-                    Block target => target,
-                    Instruction target => cfg.FindBlockByInstruction(target),
-                    _ => null
-                };
-                // If both arms reach the same successor, it can appear only once in the CFG.
-                // A distinct ExitBlock is a real false edge, however.
-                successor = block.Successors.FirstOrDefault(candidate => candidate != taken) ?? successor;
+                    var taken = conditional.Operands[0] switch
+                    {
+                        Block target => target,
+                        Instruction target => cfg.FindBlockByInstruction(target),
+                        _ => null
+                    };
+                    // If both arms reach the same successor, it can appear only once in the CFG.
+                    // A distinct ExitBlock is a real false edge, however.
+                    successor = block.Successors.FirstOrDefault(candidate => candidate != taken) ?? successor;
+                }
+
+                branches.Add((block, instructions.Add(CilOpCodes.Br, new CilInstructionLabel()), successor ?? cfg.ExitBlock));
             }
 
-            branches.Add((instructions.Add(CilOpCodes.Br, new CilInstructionLabel()), successor ?? cfg.ExitBlock));
+            if (finallyPlan != null && ReferenceEquals(block, lastTryBlock))
+            {
+                // Keep a single `leave afterFinally` trampoline at the end of the try region for
+                // conditional branches that exit the try block to the inlined finally.
+                tryLeaveTrampoline = instructions.Add(CilOpCodes.Leave, new CilInstructionLabel());
+                branches.Add((block, tryLeaveTrampoline, finallyPlan.AfterFinally));
+            }
+            else if (finallyPlan != null && ReferenceEquals(block, lastFinallyBlock))
+            {
+                endFinallyTrampoline = instructions.Add(CilOpCodes.Endfinally);
+            }
         }
 
         var exitBranches = new List<CilInstruction>();
-        foreach (var (branch, target) in branches)
+        foreach (var (owner, branch, target) in branches)
         {
+            if (finallyPlan != null && !ReferenceEquals(branch, tryLeaveTrampoline))
+            {
+                var targetBlock = target as Block ?? (target is Instruction ti ? cfg.FindBlockByInstruction(ti) : null);
+                if (finallyPlan.TryBlocks.Contains(owner) && ReferenceEquals(targetBlock, finallyPlan.FinallyEntry))
+                {
+                    if (branch.OpCode.Code is CilCode.Br or CilCode.Br_S)
+                    {
+                        branch.OpCode = CilOpCodes.Leave;
+                        branch.Operand = new CilInstructionLabel(instructions[blockEntries[finallyPlan.AfterFinally]]);
+                    }
+                    else
+                    {
+                        branch.Operand = new CilInstructionLabel(tryLeaveTrampoline!);
+                    }
+                    continue;
+                }
+
+                if (finallyPlan.FinallyBlocks.Contains(owner) && ReferenceEquals(targetBlock, finallyPlan.AfterFinally))
+                {
+                    if (branch.OpCode.Code is CilCode.Br or CilCode.Br_S)
+                    {
+                        branch.OpCode = CilOpCodes.Endfinally;
+                        branch.Operand = null;
+                    }
+                    else
+                    {
+                        branch.Operand = new CilInstructionLabel(endFinallyTrampoline!);
+                    }
+                    continue;
+                }
+            }
+
             int index;
             if ((target is Block block && blockEntries.TryGetValue(block, out index))
                 || (target is Instruction instruction && instructionEntries.TryGetValue(instruction, out index)))
@@ -336,6 +416,18 @@ public static partial class IlGenerator
                     context.AddWarning($"Unable to resolve branch target: {target}");
                 exitBranches.Add(branch);
             }
+        }
+
+        if (finallyPlan != null)
+        {
+            body.ExceptionHandlers.Add(new CilExceptionHandler
+            {
+                HandlerType = CilExceptionHandlerType.Finally,
+                TryStart = new CilInstructionLabel(instructions[blockEntries[finallyPlan.TryEntry]]),
+                TryEnd = new CilInstructionLabel(instructions[blockEntries[finallyPlan.FinallyEntry]]),
+                HandlerStart = new CilInstructionLabel(instructions[blockEntries[finallyPlan.FinallyEntry]]),
+                HandlerEnd = new CilInstructionLabel(instructions[blockEntries[finallyPlan.AfterFinally]]),
+            });
         }
 
         if (exitBranches.Count == 0 && context.AnalysisWarnings.Count == 0)

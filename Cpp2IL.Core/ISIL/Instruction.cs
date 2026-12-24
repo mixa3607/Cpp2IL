@@ -11,6 +11,7 @@ namespace Cpp2IL.Core.ISIL;
 public class Instruction : IOperand
 {
     public int Index;
+    public ulong NativeAddress;
 
     public OpCode OpCode
     {

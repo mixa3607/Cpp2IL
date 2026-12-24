@@ -314,7 +314,8 @@ public static partial class MetadataResolver
                 ?? MatchAllocatedConstructor(instruction, candidates, definitions)
                 ?? MatchSharedGenericCall(method, instruction, candidates, definitions)
                 ?? (AreInterchangeable(candidates) ? PreferredOf(candidates) : MatchReceiver(method, instruction, candidates, definitions))
-                ?? MatchReturnType(method, instruction, candidates, definitions);
+                ?? MatchReturnType(method, instruction, candidates, definitions)
+                ?? MatchIcfIdenticalStatic(method, instruction, candidates, definitions);
             if (match == null || !instruction.TrySelectFloatingCallResult(match))
                 continue;
 
@@ -377,6 +378,62 @@ public static partial class MetadataResolver
         var compatible = candidates.Where(c => IsSameType(c.ReturnType, result)
             && CompatibleCall(call, c, ManagedCallArguments(call, c), definitions)).ToList();
         return compatible.Count > 0 && AreInterchangeable(compatible) ? PreferredOf(compatible) : null;
+    }
+
+    // MSVC /OPT:ICF merges identical static helper bodies from different types (e.g.
+    // `CoreUtils.SetKeyword`, `InternalMaterialUtils.SetKeyword`, `MaterialExtensions.SetKeyword`)
+    // into a single VA. When every candidate at that VA is static with the exact same signature
+    // and compatible with the call site, all of them execute identical machine code; prefer the
+    // unique candidate from the caller's own declaring type, namespace, or assembly.
+    private static MethodAnalysisContext? MatchIcfIdenticalStatic(
+        MethodAnalysisContext caller,
+        Instruction call,
+        List<MethodAnalysisContext> candidates,
+        Dictionary<LocalVariable, Instruction> definitions)
+    {
+        static bool IsNonGenericStatic(MethodAnalysisContext m) =>
+            m.IsStatic
+            && m.GenericParameters.Count == 0
+            && m is not ConcreteGenericMethodAnalysisContext
+            && m.DeclaringType is not null
+            && m.DeclaringType.GenericParameters.Count == 0
+            && m.DeclaringType is not GenericInstanceTypeAnalysisContext;
+
+        var first = candidates[0];
+        if (!IsNonGenericStatic(first)
+            || !candidates.All(c => IsNonGenericStatic(c)
+                && IsSameType(c.ReturnType, first.ReturnType)
+                && c.Parameters.Count == first.Parameters.Count
+                && SameParameterTypes(c, first)))
+            return null;
+
+        var compatible = candidates
+            .Where(c => CompatibleCall(call, c, ManagedCallArguments(call, c), definitions))
+            .ToList();
+        if (compatible.Count == 0)
+            return null;
+
+        var sameType = compatible.Where(c => IsSameType(c.DeclaringType, caller.DeclaringType)).ToList();
+        if (sameType.Count == 1)
+            return sameType[0];
+
+        var callerNs = caller.DeclaringType?.Namespace;
+        if (!string.IsNullOrEmpty(callerNs))
+        {
+            var sameNs = compatible.Where(c => c.DeclaringType?.Namespace == callerNs).ToList();
+            if (sameNs.Count == 1)
+                return sameNs[0];
+        }
+
+        var callerAsm = caller.DeclaringType?.DeclaringAssembly;
+        if (callerAsm != null)
+        {
+            var sameAsm = compatible.Where(c => ReferenceEquals(c.DeclaringType?.DeclaringAssembly, callerAsm)).ToList();
+            if (sameAsm.Count == 1)
+                return sameAsm[0];
+        }
+
+        return null;
     }
 
     private static bool AreInterchangeable(List<MethodAnalysisContext> candidates)

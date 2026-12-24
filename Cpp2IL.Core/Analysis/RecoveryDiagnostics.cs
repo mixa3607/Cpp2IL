@@ -66,6 +66,10 @@ public static class RecoveryDiagnostics
             return "CoalescedMultiFieldStore";
         if (message.StartsWith("Native exception handler", StringComparison.Ordinal))
             return "NativeExceptionHandler";
+        if (message.StartsWith("Native finally handler", StringComparison.Ordinal))
+            return "NativeFinallyOnly";
+        if (message.StartsWith("Native catch handler", StringComparison.Ordinal))
+            return "NativeCatchHandler";
         if (message.StartsWith("Stack imbalance", StringComparison.Ordinal))
             return "StackImbalance";
         if (message.StartsWith("Shared generic", StringComparison.Ordinal))

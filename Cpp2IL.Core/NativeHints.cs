@@ -23,6 +23,7 @@ public sealed record NativeEhFuncletHint(
 public sealed record NativeEhHint(
     string Format,
     bool IsFinallyOnly,
+    bool IsNoOpFinally,
     int CatchCount,
     IReadOnlyList<(ulong Start, ulong End)> TryRanges,
     IReadOnlyList<ulong> Continuations,
@@ -331,6 +332,7 @@ public sealed class NativeHints
             var format = v.TryGetProperty("format", out var fmtEl) && fmtEl.ValueKind == JsonValueKind.String
                 ? fmtEl.GetString()! : "fh4";
             var isFinallyOnly = v.TryGetProperty("isFinallyOnly", out var finEl) && finEl.ValueKind == JsonValueKind.True;
+            var isNoOpFinally = v.TryGetProperty("isNoOpFinally", out var noopEl) && noopEl.ValueKind == JsonValueKind.True;
             var catchCount = v.TryGetProperty("catchCount", out var ccEl) && ccEl.TryGetInt32(out var cc) ? cc : 0;
 
             var tryRanges = new List<(ulong Start, ulong End)>();
@@ -377,7 +379,7 @@ public sealed class NativeHints
                 }
             }
 
-            dest[funcVa] = new NativeEhHint(format, isFinallyOnly, catchCount, tryRanges, continuations, funclets);
+            dest[funcVa] = new NativeEhHint(format, isFinallyOnly, isNoOpFinally, catchCount, tryRanges, continuations, funclets);
         }
     }
 

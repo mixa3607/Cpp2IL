@@ -72,6 +72,18 @@ public static partial class IlGenerator
         entryStacks[0] = [];
         worklist.Enqueue(0);
 
+        foreach (var handler in body.ExceptionHandlers)
+        {
+            if (handler.HandlerType == CilExceptionHandlerType.Finally
+                && handler.HandlerStart != null
+                && indexByOffset.TryGetValue(handler.HandlerStart.Offset, out var hIdx)
+                && !entryStacks.ContainsKey(hIdx))
+            {
+                entryStacks[hIdx] = [];
+                worklist.Enqueue(hIdx);
+            }
+        }
+
         var visits = new int[instructions.Count];
         const int maxVisitsPerBlock = 4;
 
@@ -204,9 +216,16 @@ public static partial class IlGenerator
             case CilCode.Unaligned:
             case CilCode.Br:
             case CilCode.Br_S:
+                return true;
+
             case CilCode.Leave:
             case CilCode.Leave_S:
+                stack.Clear();
                 return true;
+
+            case CilCode.Endfinally:
+                stack.Clear();
+                return false;
 
             case CilCode.Pop:
                 Pop();

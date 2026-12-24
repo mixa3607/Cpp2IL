@@ -159,6 +159,9 @@ public static class WriteBarrierRecovery
         if (appContext.InstructionSet is not X86InstructionSet)
             return 0;
 
+        if (appContext.NativeHints?.Globals.TryGetValue("gcIncrementalFlag", out var hintedFlag) == true && hintedFlag != 0)
+            return hintedFlag;
+
         var barrier = appContext.GetOrCreateKeyFunctionAddresses().il2cpp_codegen_write_barrier;
         var flag = Il2CppApiFunctions.X86KeyFunctionAddresses.TryFindZeroCompareFlagAddress(appContext, barrier);
         if (flag != 0)

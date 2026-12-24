@@ -29,6 +29,7 @@ public class NativeHintsTests
             "0x180006000": {
               "format": "fh4",
               "isFinallyOnly": true,
+              "isNoOpFinally": true,
               "catchCount": 0,
               "tryRanges": [["0x180006010", "0x180006040"]],
               "continuations": ["0x180006050"],
@@ -64,6 +65,7 @@ public class NativeHintsTests
             Assert.That(hints.IcallThunks[0x180004000UL], Is.EqualTo("UnityEngine.Time::get_time()"));
             Assert.That(hints.Symbols[0x180005000UL], Is.EqualTo("powf"));
             Assert.That(hints.Eh[0x180006000UL].IsFinallyOnly, Is.True);
+            Assert.That(hints.Eh[0x180006000UL].IsNoOpFinally, Is.True);
             Assert.That(hints.Eh[0x180006000UL].Continuations, Is.EqualTo(new[] { 0x180006050UL }));
             Assert.That(hints.OutlinedHelpers[0x180007000UL].Kind, Is.EqualTo("gcBarrierIdentity"));
             Assert.That(hints.OutlinedHelpers[0x180007100UL].Stores.Count, Is.EqualTo(1));

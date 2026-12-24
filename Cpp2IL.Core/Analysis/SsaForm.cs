@@ -46,6 +46,8 @@ public class SsaForm
 
     private void FindClobberingAddressTakes(ISILControlFlowGraph graph)
     {
+        HashSet<int>? readOrEscapedRegs = null;
+
         foreach (var block in graph.Blocks)
         {
             for (var i = 0; i < block.Instructions.Count; i++)
@@ -55,10 +57,208 @@ public class SsaForm
                 foreach (var operand in instruction.Operands)
                 {
                     if (operand is AddressOf { Target: Register addressed } && IsReadAfter(block, i, addressed))
+                    {
+                        if (instruction is { OpCode: OpCode.Move, Operands: [Register ptrReg, AddressOf] }
+                            && ptrReg.Number != addressed.Number)
+                        {
+                            readOrEscapedRegs ??= CollectReadOrEscapedRegisters(graph);
+                            if (IsReadOnlyAddressCapture(block, i, ptrReg, addressed, readOrEscapedRegs))
+                                continue;
+                        }
+
                         _clobbering.Add(instruction);
+                    }
                 }
             }
         }
+    }
+
+    private static int DestinationOperandIndex(Instruction instruction)
+    {
+        if (instruction.Destination == null)
+            return -1;
+        return instruction.OpCode is OpCode.Call or OpCode.IndirectCall ? 1 : 0;
+    }
+
+    private static HashSet<int> CollectReadOrEscapedRegisters(ISILControlFlowGraph graph)
+    {
+        var used = new HashSet<int>();
+        foreach (var block in graph.Blocks)
+        {
+            foreach (var instruction in block.Instructions)
+            {
+                var destIndex = DestinationOperandIndex(instruction);
+                for (var k = 0; k < instruction.Operands.Count; k++)
+                {
+                    var op = instruction.Operands[k];
+                    if (k == destIndex)
+                    {
+                        if (op is MemoryOperand destMem)
+                        {
+                            if (destMem.Base is Register mb) used.Add(mb.Number);
+                            if (destMem.Index is Register mi) used.Add(mi.Number);
+                        }
+                        continue;
+                    }
+
+                    switch (op)
+                    {
+                        case Register r:
+                            used.Add(r.Number);
+                            break;
+                        case AddressOf { Target: Register ar }:
+                            used.Add(ar.Number);
+                            break;
+                        case MemoryOperand mem:
+                            if (mem.Base is Register mb) used.Add(mb.Number);
+                            if (mem.Index is Register mi) used.Add(mi.Number);
+                            break;
+                    }
+                }
+            }
+        }
+        return used;
+    }
+
+    // Checks whether `Move(ptrReg, AddressOf(addressed))` is a read-only pointer capture
+    // (e.g. an IL2CPP MSVC FH4 FinallyGuard storing `&enumerator` into an unread guard slot
+    // and/or reading `[ptrReg]` in the inlined finally path without ever writing through `ptrReg`
+    // or passing `ptrReg` to a call).
+    private static bool IsReadOnlyAddressCapture(
+        Block startBlock,
+        int startIndex,
+        Register ptrReg,
+        Register addressed,
+        HashSet<int> readOrEscapedRegs)
+    {
+        var sawDeref = false;
+        var visited = new HashSet<Block>();
+        var queue = new Queue<(Block Block, int FromIndex)>();
+        queue.Enqueue((startBlock, startIndex + 1));
+
+        while (queue.Count > 0)
+        {
+            var (block, from) = queue.Dequeue();
+            var redefined = false;
+
+            for (var i = from; i < block.Instructions.Count; i++)
+            {
+                var insn = block.Instructions[i];
+                var dest = insn.Destination;
+                var destIndex = DestinationOperandIndex(insn);
+
+                // Check all non-destination uses of ptrReg first (by index, because boxed Register
+                // operands can be reference-shared between destination and source in e.g. `Add r, r, 8`).
+                var usesPtr = false;
+                var safeUse = true;
+                for (var k = 0; k < insn.Operands.Count; k++)
+                {
+                    var op = insn.Operands[k];
+                    if (k == destIndex)
+                    {
+                        if (op is MemoryOperand destMem
+                            && ((destMem.Base is Register db && db.Number == ptrReg.Number)
+                                || (destMem.Index is Register di && di.Number == ptrReg.Number)))
+                        {
+                            // Store through `[ptrReg + ...]` mutates the addressed slot.
+                            return false;
+                        }
+                        continue;
+                    }
+
+                    if (op is Register r && r.Number == ptrReg.Number)
+                    {
+                        usesPtr = true;
+                        // Storing `ptrReg` into a dead slot (never read or address-taken anywhere,
+                        // such as a FinallyGuard field whose only reader was the unreachable EH funclet)
+                        // cannot mutate `addressed`.
+                        if (insn is { OpCode: OpCode.Move, Operands: [Register dstReg, Register srcReg] }
+                            && srcReg.Number == ptrReg.Number
+                            && dstReg.Number != ptrReg.Number
+                            && !readOrEscapedRegs.Contains(dstReg.Number))
+                        {
+                            continue;
+                        }
+                        safeUse = false;
+                        break;
+                    }
+
+                    if (op is AddressOf { Target: Register ar } && ar.Number == ptrReg.Number)
+                        return false;
+
+                    if (op is MemoryOperand mem
+                        && ((mem.Base is Register mb && mb.Number == ptrReg.Number)
+                            || (mem.Index is Register mi && mi.Number == ptrReg.Number)))
+                    {
+                        usesPtr = true;
+                        if (insn.OpCode == OpCode.Move || insn.OpCode.IsComparison())
+                        {
+                            sawDeref = true;
+                            continue;
+                        }
+                        safeUse = false;
+                        break;
+                    }
+                }
+
+                if (usesPtr && !safeUse)
+                    return false;
+
+                if (dest is Register defReg && defReg.Number == ptrReg.Number)
+                {
+                    redefined = true;
+                    break;
+                }
+            }
+
+            if (!redefined)
+            {
+                foreach (var succ in block.Successors)
+                {
+                    if (visited.Add(succ))
+                        queue.Enqueue((succ, 0));
+                }
+            }
+        }
+
+        // If `ptrReg` is dereferenced for reading, ensure `addressed` is never overwritten
+        // on any path after the capture (otherwise the dereference would observe a newer value).
+        if (sawDeref && IsWrittenAfter(startBlock, startIndex, addressed))
+            return false;
+
+        return true;
+    }
+
+    private static bool IsWrittenAfter(Block startBlock, int startIndex, Register register)
+    {
+        var visited = new HashSet<Block>();
+        var queue = new Queue<(Block Block, int FromIndex)>();
+        queue.Enqueue((startBlock, startIndex + 1));
+
+        while (queue.Count > 0)
+        {
+            var (block, from) = queue.Dequeue();
+            for (var i = from; i < block.Instructions.Count; i++)
+            {
+                var insn = block.Instructions[i];
+                if (insn.Destination is Register def && def.Number == register.Number)
+                    return true;
+                if (insn.ImplicitDefinition is { } imp && imp.Number == register.Number)
+                    return true;
+                foreach (var op in insn.Operands)
+                {
+                    if (op is AddressOf { Target: Register ar } && ar.Number == register.Number)
+                        return true;
+                }
+            }
+            foreach (var succ in block.Successors)
+            {
+                if (visited.Add(succ))
+                    queue.Enqueue((succ, 0));
+            }
+        }
+
+        return false;
     }
 
     private static bool IsReadAfter(Block block, int index, Register register)

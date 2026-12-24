@@ -168,19 +168,56 @@ internal static class NativeHelperRecovery
         var cfg = method.ControlFlowGraph!;
         foreach (var call in cfg.Instructions)
         {
-            if (call is not { OpCode: OpCode.Call, IsTerminalCall: false, Operands: [Immediate address, LocalVariable result,
-                    AddressOf { Target: LocalVariable destination }, AddressOf { Target: LocalVariable source }, Immediate length, ..] }
-                || !NativeHintMethodResolver.IsMemcpySymbol(method.AppContext, address.UnsignedValue)
-                || destination.Register.Name == source.Register.Name
-                || destination.Type is not { IsValueType: true, Definition: not null } type
-                || !ReferenceEquals(source.Type, type)
-                || length.Value <= 0 || TypeSizes.UnboxedSize(type, 8) != length.Value
+            if (call is not { OpCode: OpCode.Call, IsTerminalCall: false, Operands: [Immediate address, LocalVariable result, var dstOp, var arg1Op, Immediate length, ..] }
+                || length.Value <= 0
                 || cfg.Instructions.Any(other => !ReferenceEquals(other, call)
                     && other.Operands.Any(operand => References(operand, result))))
                 continue;
 
-            call.OpCode = OpCode.Move;
-            call.SetOperands(destination, source);
+            var sym = NativeHintMethodResolver.GetNormalizedSymbol(method.AppContext, address.UnsignedValue);
+            if (sym is "memcpy" or "memmove")
+            {
+                if (dstOp is AddressOf { Target: LocalVariable destination }
+                    && arg1Op is AddressOf { Target: LocalVariable source }
+                    && destination.Register.Name != source.Register.Name
+                    && destination.Type is { IsValueType: true, Definition: not null } type
+                    && ReferenceEquals(source.Type, type)
+                    && TypeSizes.UnboxedSize(type, 8) == length.Value)
+                {
+                    call.OpCode = OpCode.Move;
+                    call.SetOperands(destination, source);
+                    call.ImplicitDefinition = null;
+                }
+                else if (dstOp is AddressOf { Target: LocalVariable dstLocal }
+                    && arg1Op is LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { IsValueType: true, Definition: not null } srcElem } } srcPtr
+                    && ReferenceEquals(dstLocal.Type, srcElem)
+                    && TypeSizes.UnboxedSize(srcElem, 8) == length.Value)
+                {
+                    call.OpCode = OpCode.Move;
+                    call.SetOperands(dstLocal, new MemoryOperand(srcPtr));
+                    call.ImplicitDefinition = null;
+                }
+                else if (dstOp is LocalVariable { Type: ByRefTypeAnalysisContext { ElementType: { IsValueType: true, Definition: not null } dstElem } } dstPtr
+                    && arg1Op is AddressOf { Target: LocalVariable srcLocal }
+                    && ReferenceEquals(srcLocal.Type, dstElem)
+                    && TypeSizes.UnboxedSize(dstElem, 8) == length.Value)
+                {
+                    call.OpCode = OpCode.Move;
+                    call.SetOperands(new MemoryOperand(dstPtr), srcLocal);
+                    call.ImplicitDefinition = null;
+                }
+            }
+            else if (sym == "memset"
+                && dstOp is AddressOf { Target: LocalVariable zeroDst }
+                && arg1Op is Immediate { Value: 0 }
+                && zeroDst.Type is { IsValueType: true, Definition: not null } zeroType
+                && !zeroType.HasAnyGenericParameters()
+                && TypeSizes.UnboxedSize(zeroType, 8) == length.Value)
+            {
+                call.OpCode = OpCode.Newobj;
+                call.SetOperands(zeroDst, zeroType);
+                call.ImplicitDefinition = null;
+            }
         }
     }
 

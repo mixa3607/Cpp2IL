@@ -71,6 +71,13 @@ public static partial class InvokerRecovery
                 continue;
             }
 
+            if (app.NativeHints?.OutlinedHelpers.TryGetValue(target.UnsignedValue, out var outlinedHint) == true
+                && TryRecoverHintedOutlinedHelper(method, cfg, instruction, outlinedHint, defs, callingConventions, late))
+            {
+                changed = true;
+                continue;
+            }
+
             var kind = Classify(app, target.UnsignedValue);
             if (kind == WrapperKind.None)
                 continue;
