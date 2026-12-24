@@ -120,6 +120,12 @@ public class SsaForm
         return used;
     }
 
+    private static bool IsImplicitCallArgRegister(string name) => name is
+        "rcx" or "rdx" or "r8" or "r9" or "rdi" or "rsi" or
+        "ecx" or "edx" or "r8d" or "r9d" or "edi" or "esi" or
+        "x0" or "x1" or "x2" or "x3" or "x4" or "x5" or "x6" or "x7" or "x8" or
+        "r0" or "r1" or "r2" or "r3";
+
     // Checks whether `Move(ptrReg, AddressOf(addressed))` is a read-only pointer capture
     // (e.g. an IL2CPP MSVC FH4 FinallyGuard storing `&enumerator` into an unread guard slot
     // and/or reading `[ptrReg]` in the inlined finally path without ever writing through `ptrReg`
@@ -132,6 +138,8 @@ public class SsaForm
         HashSet<int> readOrEscapedRegs)
     {
         var sawDeref = false;
+        var sawSafeUse = false;
+        var isCallArgReg = IsImplicitCallArgRegister(ptrReg.Name);
         var visited = new HashSet<Block>();
         var queue = new Queue<(Block Block, int FromIndex)>();
         queue.Enqueue((startBlock, startIndex + 1));
@@ -146,6 +154,12 @@ public class SsaForm
                 var insn = block.Instructions[i];
                 var dest = insn.Destination;
                 var destIndex = DestinationOperandIndex(insn);
+
+                // A call reached while an ABI argument / hidden-return-buffer register is still
+                // live can implicitly consume it (e.g. Win64 `rcx` hidden struct return buffer,
+                // which Call omits from its explicit operand list) and write through `[ptrReg]`.
+                if (insn.IsCall && isCallArgReg)
+                    return false;
 
                 // Check all non-destination uses of ptrReg first (by index, because boxed Register
                 // operands can be reference-shared between destination and source in e.g. `Add r, r, 8`).
@@ -177,6 +191,7 @@ public class SsaForm
                             && dstReg.Number != ptrReg.Number
                             && !readOrEscapedRegs.Contains(dstReg.Number))
                         {
+                            sawSafeUse = true;
                             continue;
                         }
                         safeUse = false;
@@ -194,6 +209,7 @@ public class SsaForm
                         if (insn.OpCode == OpCode.Move || insn.OpCode.IsComparison())
                         {
                             sawDeref = true;
+                            sawSafeUse = true;
                             continue;
                         }
                         safeUse = false;
@@ -220,6 +236,11 @@ public class SsaForm
                 }
             }
         }
+
+        // Never treat an address capture with zero observed safe uses as read-only: if nothing in
+        // explicit ISIL read `ptrReg`, an implicit ABI consumer (e.g. hidden return buffer) likely did.
+        if (!sawSafeUse)
+            return false;
 
         // If `ptrReg` is dereferenced for reading, ensure `addressed` is never overwritten
         // on any path after the capture (otherwise the dereference would observe a newer value).

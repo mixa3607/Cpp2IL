@@ -147,7 +147,7 @@ public static class X86Utils
             if (SliceTerminatesControlFlow(rawBinary.Slice((int)rawAddr, (int)(candidateEnd - ptr)), ptr, binary.is32Bit, hints))
                 return candidateEnd;
 
-            // Control flow falls through past candidateEnd. Follow a contiguous non-managed IDA
+            // Control flow falls through past candidateEnd. Follow a contiguous non-managed hinted
             // function if one starts right there, stopping before the next known managed method.
             if ((virtStartNextFunc == 0 || candidateEnd < virtStartNextFunc)
                 && hints.Functions.TryGetValue(candidateEnd, out var nextEnd)
@@ -157,7 +157,7 @@ public static class X86Utils
                 continue;
             }
 
-            // Still falls through with no continuation in IDA hints: let the managed boundary win.
+            // Still falls through with no continuation in native hints: let the managed boundary win.
             return virtStartNextFunc > ptr ? 0 : candidateEnd;
         }
 

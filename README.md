@@ -19,8 +19,8 @@ Three companion components ship alongside the core decompiler:
   `--output-as dll_il_recovery`, with per-assembly summaries and per-method diagnostic issue lists.
 - **Offline native-hints sidecar** (`--native-hints <native-hints.json>`) —
   feeds static analysis facts (function extents, `noreturn` throw helpers, jump tables, icall thunks, CRT math symbols,
-  MSVC FH4/FH3 EH metadata, outlined GC/interface helpers, runtime globals) from Kuna or another disassembler into
-  Cpp2IL. See [`docs/Utilities.md`](docs/Utilities.md).
+  MSVC FH4/FH3 EH metadata, outlined GC/interface helpers, runtime globals) from [`kuna-il2cpp`](https://github.com/mixa3607/kuna-il2cpp)
+  or another disassembler into Cpp2IL. See [`docs/Utilities.md`](docs/Utilities.md).
 - **Cross-version IL2CPP canary benchmark** in [`TestProject/`](TestProject/README.md) — MIT + Apache-2.0 Unity torture
   project with committed deterministic baselines across Unity `2020.3` (`v27`) through `6000.7` (`v112`), verified via
   `python3 TestProject/scripts/run_canary_baselines.py --strict` against the `canary-blobs-v1` GitHub Release.

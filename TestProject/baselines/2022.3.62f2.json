@@ -4,8 +4,8 @@
   "metadataVersion": 31,
   "summary": {
     "totalMethods": 3042,
-    "cleanMethods": 1707,
-    "flaggedMethods": 1330,
+    "cleanMethods": 1709,
+    "flaggedMethods": 1328,
     "emptyMethods": 5,
     "decompilerExceptions": 0,
     "crashes": 0,
@@ -14,7 +14,7 @@
     "issueCountsByCode": {
       "AnalysisWarning": 194,
       "CoalescedMultiFieldStore": 20,
-      "IndirectCall": 133,
+      "IndirectCall": 129,
       "IndirectJump": 22,
       "InvalidCtorCall": 128,
       "InvalidNewobjType": 3,
@@ -23,7 +23,7 @@
       "InvalidStackType": 56,
       "InvalidStoreType": 858,
       "InvalidValueTypeThis": 2,
-      "MethodNotFound": 3846,
+      "MethodNotFound": 3839,
       "NativeExceptionHandler": 138,
       "NotImplemented:addps": 1,
       "NotImplemented:imul": 5,
@@ -32,7 +32,7 @@
       "NotImplemented:unpcklps": 4,
       "Other": 101,
       "SharedGenericLeak": 25,
-      "UninitializedLocalRead": 6530,
+      "UninitializedLocalRead": 6480,
       "UnknownCallTarget": 252,
       "UnmanagedMemoryLoad": 3763,
       "UnmanagedMemoryStore": 119,
@@ -65,7 +65,7 @@
         "NotImplemented:shufps": 6,
         "NotImplemented:unpcklps": 4,
         "SharedGenericLeak": 6,
-        "UninitializedLocalRead": 333,
+        "UninitializedLocalRead": 331,
         "UnknownCallTarget": 1,
         "UnmanagedMemoryLoad": 154,
         "UnmanagedMemoryStore": 30
@@ -83,16 +83,16 @@
       "issueCountsByCode": {
         "AnalysisWarning": 20,
         "CoalescedMultiFieldStore": 4,
-        "IndirectCall": 19,
+        "IndirectCall": 15,
         "IndirectJump": 2,
         "InvalidCtorCall": 46,
         "InvalidOperandType": 62,
         "InvalidStackType": 8,
         "InvalidStoreType": 139,
-        "MethodNotFound": 773,
+        "MethodNotFound": 768,
         "NativeExceptionHandler": 40,
         "NotImplemented:mul": 3,
-        "UninitializedLocalRead": 1384,
+        "UninitializedLocalRead": 1367,
         "UnknownCallTarget": 10,
         "UnmanagedMemoryLoad": 593,
         "UnmanagedMemoryStore": 16
@@ -100,8 +100,8 @@
     },
     "Newtonsoft.Json.dll": {
       "totalMethods": 2242,
-      "cleanMethods": 1277,
-      "flaggedMethods": 964,
+      "cleanMethods": 1279,
+      "flaggedMethods": 962,
       "emptyMethods": 1,
       "decompilerExceptions": 0,
       "crashes": 0,
@@ -119,13 +119,13 @@
         "InvalidStackType": 33,
         "InvalidStoreType": 657,
         "InvalidValueTypeThis": 1,
-        "MethodNotFound": 2890,
+        "MethodNotFound": 2888,
         "NativeExceptionHandler": 85,
         "NotImplemented:imul": 5,
         "NotImplemented:mul": 2,
         "Other": 101,
         "SharedGenericLeak": 19,
-        "UninitializedLocalRead": 4813,
+        "UninitializedLocalRead": 4782,
         "UnknownCallTarget": 241,
         "UnmanagedMemoryLoad": 3016,
         "UnmanagedMemoryStore": 73,
@@ -812,8 +812,7 @@
       "status": "ok",
       "hasNativeEhHandler": true,
       "issues": {
-        "NativeExceptionHandler": 1,
-        "UninitializedLocalRead": 1
+        "NativeExceptionHandler": 1
       }
     },
     "System.Void UOP1.StateMachine.ScriptableObjects.TransitionTableSO::ProcessConditionUsages(UOP1.StateMachine.StateMachine stateMachine, ConditionUsage[] conditionUsages, System.Collections.Generic.Dictionary`2<UnityEngine.ScriptableObject, System.Object> createdInstances, UOP1.StateMachine.StateCondition[]& conditions, System.Int32[]& resultGroups)": {
@@ -932,7 +931,7 @@
         "InvalidStoreType": 1,
         "MethodNotFound": 9,
         "NativeExceptionHandler": 1,
-        "UninitializedLocalRead": 14,
+        "UninitializedLocalRead": 13,
         "UnmanagedMemoryLoad": 3
       }
     },

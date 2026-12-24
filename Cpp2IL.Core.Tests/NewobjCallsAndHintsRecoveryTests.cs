@@ -247,4 +247,38 @@ public class NewobjCallsAndHintsRecoveryTests
                 Assert.That(result, Is.SameAs(expectedException), $"Round {round}: concurrent lookup observed transient null or wrong exception");
         }
     }
+
+    [Test]
+    public void SsaFormTreatsHiddenReturnBufferAddressCaptureBeforeCallAsClobbering()
+    {
+        // Reproduces Win64 hidden struct return buffer (`lea rcx, [rsp+0x20]; call GetEnumerator`)
+        // where `Call` omits `rcx` from its explicit operands: SsaForm must still treat
+        // `Move rcx, &slot` as clobbering `slot`, not connect the post-call read back to an earlier
+        // write of `slot`.
+        var rdi = new Register(1, "rdi");
+        var rcx = new Register(2, "rcx");
+        var rax = new Register(3, "rax");
+        var rdx = new Register(4, "rdx");
+        var slot = new Register(5, "stack_-B8");
+        var xmm0 = new Register(6, "xmm0");
+
+        var instructions = new System.Collections.Generic.List<Instruction>
+        {
+            new(0, OpCode.Move, rdi, new Immediate(0)),
+            new(1, OpCode.Move, slot, rdi),
+            new(2, OpCode.Move, rcx, new AddressOf(slot)),
+            new(3, OpCode.Call, new Immediate(0x1804308F0), rax, rdx),
+            new(4, OpCode.Move, xmm0, slot),
+            new(5, OpCode.Return, xmm0),
+        };
+
+        var cfg = new Cpp2IL.Core.Graphs.ISILControlFlowGraph(instructions);
+        var dom = new Cpp2IL.Core.Graphs.DominatorInfo(cfg);
+        SsaForm.Build(cfg, dom);
+
+        var preCallDef = (Register)instructions[1].Operands[0];
+        var postCallRead = (Register)instructions[4].Operands[1];
+        Assert.That(postCallRead.Version, Is.Not.EqualTo(preCallDef.Version),
+            "post-call read of hidden return buffer slot must not alias pre-call write");
+    }
 }

@@ -4,7 +4,7 @@ This fork ships built-in `recovery-report.json` telemetry inside `dll_il_recover
 
 | Component | Role |
 |:--|:--|
-| `native-hints.json` (`--native-hints`) | Tool-agnostic static-analysis sidecar (schema v2) consumed by `Cpp2IL --native-hints` (produced by `kuna il2cpp hints` or any compatible analyzer). |
+| `native-hints.json` (`--native-hints`) | Tool-agnostic static-analysis sidecar (schema v2) consumed by `Cpp2IL --native-hints` (produced by [`kuna-il2cpp`](https://github.com/mixa3607/kuna-il2cpp) `kuna il2cpp hints` or any compatible analyzer). |
 | `recovery-report.json` | Structured per-assembly and per-method quality report emitted automatically by `Cpp2IL --output-as dll_il_recovery`. |
 | [`TestProject/scripts/run_canary_baselines.py`](../TestProject/scripts/run_canary_baselines.py) | Downloads verified prebuilt IL2CPP canary blobs across Unity `2020.3`–`6000.7` and checks `recovery-report.json` against committed baselines. |
 
@@ -44,6 +44,7 @@ missing sections are treated as empty, and all addresses are virtual addresses (
     "0x180040000": {
       "format": "fh4",
       "isFinallyOnly": true,
+      "isNoOpFinally": false,
       "catchCount": 0,
       "tryRanges": [["0x180040040", "0x1800400c0"]],
       "continuations": ["0x1800400d0"],
@@ -68,7 +69,7 @@ missing sections are treated as empty, and all addresses are virtual addresses (
 | `switches` | `{ "0xJumpInsnVA": { "start", "default", "reg", "cases" } }` | Decoded jump-table switches. When `default` is `null`, Cpp2IL requires a single `ja`/`jae` bounds guard between `start` and the jump. |
 | `icallThunks` | `{ "0xThunkVA": "Namespace.Type::Method(Signature)" }` | Compiler-outlined `il2cpp_resolve_icall` lazy-resolution wrappers mapped to managed internal calls. `NativeHintMethodResolver` validates parameter arity. |
 | `symbols` | `{ "0xFuncVA": "powf" }` | Non-managed CRT math, memory (`memcpy`/`memmove`/`memset`), and runtime helper symbols. |
-| `eh` | `{ "0xFuncVA": { "format", "isFinallyOnly", "catchCount", "tryRanges", "continuations", "funclets" } }` | Decoded MSVC x64 FH4/FH3 exception-handling metadata per managed function. |
+| `eh` | `{ "0xFuncVA": { "format", "isFinallyOnly", "isNoOpFinally", "catchCount", "tryRanges", "continuations", "funclets" } }` | Decoded MSVC x64 FH4/FH3 exception-handling metadata per managed function (enables ECMA-335 `try`/`finally` recovery and distinguishes `NativeFinallyOnly` vs `NativeCatchHandler`). |
 | `outlinedHelpers` | `{ "0xHelperVA": { "kind": ... } }` | Structurally classified non-managed IL2CPP helpers (`gcBarrierIdentity`, `gcBarrierStores`, `interfaceInvoker`). |
 | `globals` | `{ "name": "0xVA" }` | Structurally recovered IL2CPP runtime data globals (`gcIncrementalFlag`, `gcCardTable`). |
 
@@ -102,7 +103,7 @@ Notable issue codes surfaced instead of silent corruption:
 - `UninitializedLocalRead`: an SSA local was read before any defining write on that path.
 - `MissingCallArgument` / `MissingReturnValue`: a call argument or non-void return value fell back to a default placeholder.
 - `CoalescedMultiFieldStore`: a non-constant wide store spanned multiple fields without exact recovery.
-- `NativeExceptionHandler`: PE `.pdata` `UNW_FLAG_EHANDLER` is present, indicating `try`/`catch`/`finally` handlers omitted from CIL.
+- `NativeExceptionHandler` / `NativeFinallyOnly` / `NativeCatchHandler`: PE `.pdata` `UNW_FLAG_EHANDLER` is present, indicating `try`/`catch`/`finally` handlers omitted from CIL (when `eh` hints are supplied, unrecovered handlers split into `NativeFinallyOnly` vs `NativeCatchHandler`, while recovered or no-op `finally` handlers clear the flag).
 - `NotImplemented:<mnemonic>`: an unsupported native instruction (including unconsumed packed SIMD `unpcklps`/`unpcklpd`/`shufps`).
 - `UnmanagedMemoryLoad` / `UnmanagedMemoryStore`, `IndirectCall` / `IndirectJump`, `MethodNotFound`, `UnknownCallTarget`, `UnresolvedNewobj`, `DecompilerException`.
 
