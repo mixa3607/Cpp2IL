@@ -69,10 +69,10 @@ public static class X86Utils
             return BinarySlice.Empty;
 
         var virtStartNextFunc = appContext.GetAddressOfNextFunctionStart(ptr);
-        if (appContext.IdaHints?.Functions.TryGetValue(ptr, out var idaEnd) == true && idaEnd > ptr)
+        if (appContext.NativeHints?.Functions.TryGetValue(ptr, out var hintEnd) == true && hintEnd > ptr)
         {
             var rawBinaryForHint = binary.GetRawBinaryContent();
-            var resolvedEnd = ResolveIdaFunctionEnd(rawBinaryForHint, rawAddr, ptr, idaEnd, virtStartNextFunc, appContext);
+            var resolvedEnd = ResolveHintedFunctionEnd(rawBinaryForHint, rawAddr, ptr, hintEnd, virtStartNextFunc, appContext);
             if (resolvedEnd > ptr)
                 virtStartNextFunc = resolvedEnd;
         }
@@ -128,16 +128,15 @@ public static class X86Utils
         return new BinarySlice(binary, (int)rawAddr, span.Length);
     }
 
-    // IDA FLIRT can split a managed getter that starts with a 2-byte hotpatch NOP (`66 90`)
-    // from its contiguous body (e.g., `mov rax, [rcx+28h]; ret` matched as a CRT helper), leaving
-    // a fall-through function chunk. Follow contiguous non-managed IDA functions while control flow
-    // falls through, and refuse to clamp a managed function to a non-terminating IDA boundary.
-    internal static ulong ResolveIdaFunctionEnd(ReadOnlySpan<byte> rawBinary, long rawAddr, ulong ptr,
-        ulong idaEnd, ulong virtStartNextFunc, ApplicationAnalysisContext appContext)
+    // Follow contiguous non-managed hinted functions while control flow falls through
+    // (e.g. a 2-byte hotpatch NOP `66 90` split from its body), and refuse to clamp a
+    // managed function to a non-terminating hinted boundary.
+    internal static ulong ResolveHintedFunctionEnd(ReadOnlySpan<byte> rawBinary, long rawAddr, ulong ptr,
+        ulong hintEnd, ulong virtStartNextFunc, ApplicationAnalysisContext appContext)
     {
         var binary = appContext.Binary;
-        var hints = appContext.IdaHints!;
-        var candidateEnd = virtStartNextFunc > ptr ? Math.Min(virtStartNextFunc, idaEnd) : idaEnd;
+        var hints = appContext.NativeHints!;
+        var candidateEnd = virtStartNextFunc > ptr ? Math.Min(virtStartNextFunc, hintEnd) : hintEnd;
 
         for (var hops = 0; hops < 4; hops++)
         {
@@ -165,7 +164,7 @@ public static class X86Utils
         return virtStartNextFunc > ptr ? 0 : candidateEnd;
     }
 
-    internal static bool SliceTerminatesControlFlow(ReadOnlySpan<byte> slice, ulong startVa, bool is32Bit, IdaHints hints)
+    internal static bool SliceTerminatesControlFlow(ReadOnlySpan<byte> slice, ulong startVa, bool is32Bit, NativeHints hints)
     {
         if (slice.Length == 0)
             return false;

@@ -59,8 +59,8 @@ public class CommandLineArgs
     [Option("wasm-framework-file", HelpText = "Path to the wasm *.framework.js file. Only needed if your binary is a WASM file. If provided, it can be used to remap obfuscated dynCall function names in order to correct method pointers.")]
     public string? WasmFrameworkFilePath { get; set; }
 
-    [Option("ida-hints", HelpText = "Optional path to an offline IDA Pro hints JSON sidecar (ida-hints.json).")]
-    public string? IdaHintsPath { get; set; }
+    [Option("native-hints", HelpText = "Optional path to an offline Kuna native hints JSON sidecar (native-hints.json).")]
+    public string? NativeHintsPath { get; set; }
 
     internal bool AreForceOptionsValid
     {

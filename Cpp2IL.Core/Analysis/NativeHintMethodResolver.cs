@@ -6,7 +6,7 @@ using Cpp2IL.Core.Model.Contexts;
 
 namespace Cpp2IL.Core.Analysis;
 
-public static class IdaHintMethodResolver
+public static class NativeHintMethodResolver
 {
     private static readonly ConcurrentDictionary<ApplicationAnalysisContext, ConcurrentDictionary<ulong, MethodAnalysisContext?>> CallCache = new();
     private static readonly ConcurrentDictionary<(ApplicationAnalysisContext App, string Symbol), MethodAnalysisContext?> MathCache = new();
@@ -48,11 +48,14 @@ public static class IdaHintMethodResolver
 
     public static string? GetNormalizedSymbol(ApplicationAnalysisContext app, ulong target)
     {
-        if (app.IdaHints?.Symbols.TryGetValue(target, out var sym) != true || string.IsNullOrWhiteSpace(sym))
+        if (app.NativeHints?.Symbols.TryGetValue(target, out var sym) != true || string.IsNullOrWhiteSpace(sym))
             return null;
 
         return sym.StartsWith("j_", StringComparison.Ordinal) ? sym[2..] : sym;
     }
+
+    public static bool IsMemcpySymbol(ApplicationAnalysisContext app, ulong target) =>
+        GetNormalizedSymbol(app, target) is "memcpy" or "memmove";
 
     public static bool IsFloatingModuloSymbol(ApplicationAnalysisContext app, ulong target, out bool isDouble)
     {
@@ -73,7 +76,7 @@ public static class IdaHintMethodResolver
 
     public static MethodAnalysisContext? ResolveHintedNativeCall(ApplicationAnalysisContext app, ulong target)
     {
-        if (app.IdaHints == null || app.MethodsByAddress.ContainsKey(target))
+        if (app.NativeHints == null || app.MethodsByAddress.ContainsKey(target))
             return null;
 
         var cache = CallCache.GetOrAdd(app, _ => new ConcurrentDictionary<ulong, MethodAnalysisContext?>());
@@ -82,7 +85,7 @@ public static class IdaHintMethodResolver
 
     private static MethodAnalysisContext? ResolveUncached(ApplicationAnalysisContext app, ulong target)
     {
-        var hints = app.IdaHints!;
+        var hints = app.NativeHints!;
 
         if (hints.IcallThunks.TryGetValue(target, out var icallName))
         {

@@ -214,7 +214,7 @@ public partial class X86InstructionSet
         private bool TryEmitMathCall(ulong ip, string symbol, ISIL.IOperand destination, ISIL.IOperand source)
         {
             if (context?.AppContext is not { } app
-                || Analysis.IdaHintMethodResolver.ResolveMathMethod(app, symbol) is not { } method)
+                || Analysis.NativeHintMethodResolver.ResolveMathMethod(app, symbol) is not { } method)
                 return false;
 
             var call = Add(ip, ISIL.OpCode.Call, method, destination, source);

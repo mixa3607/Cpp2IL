@@ -17,9 +17,10 @@ Three companion components ship alongside the core decompiler:
 
 - **Built-in `recovery-report.json` telemetry** — emitted automatically beside the recovered DLLs by
   `--output-as dll_il_recovery`, with per-assembly summaries and per-method diagnostic issue lists.
-- **Offline IDA Pro sidecar** (`--ida-hints <ida-hints.json>`) and [`utils/export_ida_hints.py`](utils/export_ida_hints.py) —
-  feeds static analysis facts (function extents, `noreturn` throw helpers, jump tables, icall thunks, CRT math symbols)
-  from an existing IDA database into Cpp2IL. See [`docs/Utilities.md`](docs/Utilities.md).
+- **Offline native-hints sidecar** (`--native-hints <native-hints.json>`) —
+  feeds static analysis facts (function extents, `noreturn` throw helpers, jump tables, icall thunks, CRT math symbols,
+  MSVC FH4/FH3 EH metadata, outlined GC/interface helpers, runtime globals) from Kuna or another disassembler into
+  Cpp2IL. See [`docs/Utilities.md`](docs/Utilities.md).
 - **Cross-version IL2CPP canary benchmark** in [`TestProject/`](TestProject/README.md) — MIT + Apache-2.0 Unity torture
   project with committed deterministic baselines across Unity `2020.3` (`v27`) through `6000.7` (`v112`), verified via
   `python3 TestProject/scripts/run_canary_baselines.py --strict` against the `canary-blobs-v1` GitHub Release.
@@ -30,9 +31,9 @@ Three companion components ship alongside the core decompiler:
 # Standalone semantic CIL recovery (also writes recovery-report.json)
 Cpp2IL --game-path /path/to/Game --output-as dll_il_recovery --output-to cpp2il_out
 
-# With offline IDA Pro static-analysis hints
+# With offline native static-analysis hints (e.g. from `kuna il2cpp hints`)
 Cpp2IL --game-path /path/to/Game --output-as dll_il_recovery \
-  --ida-hints ida-hints.json --output-to cpp2il_out
+  --native-hints native-hints.json --output-to cpp2il_out
 
 # Cross-version canary baseline check (downloads blobs from canary-blobs-v1 on demand)
 python3 TestProject/scripts/run_canary_baselines.py --strict
@@ -125,7 +126,7 @@ same argument as above but pass in the path to the APK, and cpp2il will extract 
 |      --output-as      |        dll_il_recovery        |                                                                          Specify the output format you wish to use.                                                                          |
 |      --output-to      |          cpp2il_out           |                     Root directory to output to. This path will be passed to the selected output format, which may then create subdirectories etc. within this location.                     |
 | --wasm-framework-file | C:\Path\To\webgl.framework.js | Only used in conjunction with WASM binaries. Some of these have obfuscated exports but they can be recovered via a framework.js file, which you can provide the path to using this argument. |
-|      --ida-hints      |    path/to/ida-hints.json     |                                         Optional path to an offline IDA Pro recovery hints JSON sidecar; see [docs/Utilities.md](docs/Utilities.md).                                         |
+|     --native-hints    |   path/to/native-hints.json   |                                         Optional path to an offline native recovery hints JSON sidecar; see [docs/Utilities.md](docs/Utilities.md).                                         |
 
 ## Release Structure
 

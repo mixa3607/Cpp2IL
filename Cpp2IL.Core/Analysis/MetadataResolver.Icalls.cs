@@ -20,7 +20,7 @@ public static partial class MetadataResolver
         var cache = IcallCache.GetOrCreateValue(app);
         var resolved = cache.GetOrAdd(target, address =>
         {
-            var name = app.IdaHints?.IcallThunks.TryGetValue(address, out var hint) == true
+            var name = app.NativeHints?.IcallThunks.TryGetValue(address, out var hint) == true
                 ? hint : ReadCachedIcallName(app, address);
             return name == null ? null : KeyFunctionRecovery.ResolveInternalCallName(app, name);
         });
@@ -44,7 +44,7 @@ public static partial class MetadataResolver
             return null;
 
         var length = Math.Min(maxThunkBytes, content.Length - raw);
-        var end = app.IdaHints?.Functions.TryGetValue(target, out var hintedEnd) == true
+        var end = app.NativeHints?.Functions.TryGetValue(target, out var hintedEnd) == true
             ? hintedEnd : app.GetAddressOfNextFunctionStart(target);
         if (end > target && end - target < (ulong)length)
             length = (long)(end - target);

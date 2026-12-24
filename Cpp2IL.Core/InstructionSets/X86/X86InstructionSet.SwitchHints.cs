@@ -8,10 +8,10 @@ namespace Cpp2IL.Core.InstructionSets;
 
 public partial class X86InstructionSet
 {
-    private static void ApplyIdaSwitchHints(
+    private static void ApplyNativeSwitchHints(
         List<Instruction> x86Insns,
         HashSet<ulong> validIps,
-        IReadOnlyDictionary<ulong, IdaSwitchHint> idaSwitches,
+        IReadOnlyDictionary<ulong, NativeSwitchHint> nativeSwitches,
         ref SwitchPlan? plan)
     {
         var ipToIndex = new Dictionary<ulong, int>(x86Insns.Count);
@@ -27,7 +27,7 @@ public partial class X86InstructionSet
             if (jmpInsn.Mnemonic != Mnemonic.Jmp || jmpInsn.Op0Kind != OpKind.Register)
                 continue;
 
-            if (!idaSwitches.TryGetValue(jmpInsn.IP, out var swHint) || swHint.Cases.Count == 0)
+            if (!nativeSwitches.TryGetValue(jmpInsn.IP, out var swHint) || swHint.Cases.Count == 0)
                 continue;
 
             if (!ipToIndex.TryGetValue(swHint.Start, out var startIdx) || startIdx > jmpIdx)
@@ -79,7 +79,7 @@ public partial class X86InstructionSet
             if (!allTargetsValid || pairs.Count == 0)
                 continue;
 
-            var switchReg = $"SWITCH_IDX_IDA_{jmpIdx}";
+            var switchReg = $"SWITCH_IDX_HINT_{jmpIdx}";
             plan ??= new SwitchPlan();
             if (!plan.PreCaptures.TryGetValue(startIdx, out var list))
                 plan.PreCaptures[startIdx] = list = [];

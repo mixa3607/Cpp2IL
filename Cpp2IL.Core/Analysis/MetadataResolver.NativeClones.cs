@@ -164,7 +164,7 @@ public static partial class MetadataResolver
     private static MethodAnalysisContext? MatchOutlinedStaticSetter(MethodAnalysisContext caller, ulong address)
     {
         var app = caller.AppContext;
-        if (!NativeHelperRecovery.IsWin64(app) || app.IdaHints?.Functions.TryGetValue(address, out var end) != true
+        if (!NativeHelperRecovery.IsWin64(app) || app.NativeHints?.Functions.TryGetValue(address, out var end) != true
             || end <= address || end - address > 0x100)
             return null;
 
@@ -539,7 +539,7 @@ public static partial class MetadataResolver
     private static MethodAnalysisContext? MatchEmbeddedMethodInfoBody(MethodAnalysisContext caller, Instruction call, ulong address)
     {
         var app = caller.AppContext;
-        if (!NativeHelperRecovery.IsWin64(app) || app.IdaHints?.Functions.TryGetValue(address, out var end) != true
+        if (!NativeHelperRecovery.IsWin64(app) || app.NativeHints?.Functions.TryGetValue(address, out var end) != true
             || end <= address || end - address > 0x200)
             return null;
 
@@ -590,7 +590,7 @@ public static partial class MetadataResolver
     // bounded body, including external call targets and metadata addresses.
     private static NativeInstruction[]? ReadClonedGenericBody(ApplicationAnalysisContext app, ulong start)
     {
-        if (app.IdaHints?.Functions.TryGetValue(start, out var end) != true || end <= start || end - start > 0x180)
+        if (app.NativeHints?.Functions.TryGetValue(start, out var end) != true || end <= start || end - start > 0x180)
             return null;
 
         var code = NativeHelperRecovery.ReadInstructions(app, start, (int)(end - start));

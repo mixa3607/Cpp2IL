@@ -167,8 +167,9 @@ public static class DelegateInvokeRecovery
     };
 
     private static bool IsMarshallingCopy(MethodAnalysisContext method, Immediate target) =>
-        method.AppContext.IdaHints != null
-        && IdaHintMethodResolver.GetNormalizedSymbol(method.AppContext, target.UnsignedValue) is "memcpy" or "memset";
+        method.AppContext.NativeHints != null
+        && (NativeHintMethodResolver.IsMemcpySymbol(method.AppContext, target.UnsignedValue)
+            || NativeHintMethodResolver.GetNormalizedSymbol(method.AppContext, target.UnsignedValue) == "memset");
 
     private static MethodAnalysisContext? ResolveInvoke(TypeAnalysisContext? type)
     {

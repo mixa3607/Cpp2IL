@@ -68,7 +68,7 @@ public static partial class MetadataResolver
                     continue;
                 }
 
-                if (IdaHintMethodResolver.ResolveHintedNativeCall(method.AppContext, target) is { } hintedMethod)
+                if (NativeHintMethodResolver.ResolveHintedNativeCall(method.AppContext, target) is { } hintedMethod)
                 {
                     if (callInstruction.TrySelectFloatingCallResult(hintedMethod))
                         callInstruction.SetOperand(0, hintedMethod);
@@ -104,9 +104,9 @@ public static partial class MetadataResolver
                     continue;
                 }
 
-                if (IdaHintMethodResolver.GetNormalizedSymbol(method.AppContext, target) is ("il2cpp_get_exception_argument_null" or "il2cpp_class_get_static_field_data") and var idaKeyFn)
+                if (NativeHintMethodResolver.GetNormalizedSymbol(method.AppContext, target) is ("il2cpp_get_exception_argument_null" or "il2cpp_class_get_static_field_data") and var hintedKeyFn)
                 {
-                    callInstruction.SetOperand(0, new StringLiteral(idaKeyFn));
+                    callInstruction.SetOperand(0, new StringLiteral(hintedKeyFn));
                     continue;
                 }
 

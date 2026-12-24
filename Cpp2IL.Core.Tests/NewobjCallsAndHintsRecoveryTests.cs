@@ -121,9 +121,9 @@ public class NewobjCallsAndHintsRecoveryTests
     }
 
     [Test]
-    public void IdaFunctionSliceCheckRejectsHotpatchNopFallthroughAndAcceptsRet()
+    public void HintedFunctionSliceCheckRejectsHotpatchNopFallthroughAndAcceptsRet()
     {
-        var hints = IdaHints.Parse("{}");
+        var hints = NativeHints.Parse("{}");
         // 66 90 = 2-byte hotpatch nop (falls through into next function!)
         var hotpatchOnly = Convert.FromHexString("6690");
         // 66 90 48 8B 41 28 C3 = CombinedDecalsGroup.get_References full body

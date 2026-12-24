@@ -19,7 +19,7 @@ public partial class X86InstructionSet
                 case Mnemonic.Call:
                     var target = instruction.NearBranchTarget;
                     var appContext = context?.AppContext;
-                    var isTerminalTarget = appContext?.IdaHints?.Noreturn.Contains(target) == true;
+                    var isTerminalTarget = appContext?.NativeHints?.Noreturn.Contains(target) == true;
 
                     if (instruction.Op0Kind is OpKind.Register or OpKind.Memory)
                     {
@@ -54,7 +54,7 @@ public partial class X86InstructionSet
                             call.IsTerminalCall = isTerminalTarget;
                         }
                     }
-                    else if (appContext != null && Analysis.IdaHintMethodResolver.IsFloatingModuloSymbol(appContext, target, out var isDoubleMod))
+                    else if (appContext != null && Analysis.NativeHintMethodResolver.IsFloatingModuloSymbol(appContext, target, out var isDoubleMod))
                     {
                         var mod = Add(instruction.IP, ISIL.OpCode.Modulo,
                             new ISIL.Register(null, "xmm0"),
@@ -67,7 +67,7 @@ public partial class X86InstructionSet
                             break;
                         }
                     }
-                    else if (appContext != null && Analysis.IdaHintMethodResolver.ResolveHintedNativeCall(appContext, target) is { } hintedMethod)
+                    else if (appContext != null && Analysis.NativeHintMethodResolver.ResolveHintedNativeCall(appContext, target) is { } hintedMethod)
                     {
                         ISIL.Instruction call;
                         if (hintedMethod.IsVoid)
@@ -151,7 +151,7 @@ public partial class X86InstructionSet
             => instruction.Mnemonic == Mnemonic.Call
                && instruction.Op0Kind == OpKind.NearBranch64
                && context?.AppContext is { } app
-               && Analysis.IdaHintMethodResolver.GetNormalizedSymbol(app, instruction.NearBranchTarget)
+               && Analysis.NativeHintMethodResolver.GetNormalizedSymbol(app, instruction.NearBranchTarget)
                     is "__alloca_probe" or "__chkstk" or "___chkstk_ms";
 
         private bool TryLiftProbedStackAllocation(List<Instruction> native, int index, HashSet<ulong> branchTargets)

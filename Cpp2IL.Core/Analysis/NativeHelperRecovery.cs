@@ -170,7 +170,7 @@ internal static class NativeHelperRecovery
         {
             if (call is not { OpCode: OpCode.Call, IsTerminalCall: false, Operands: [Immediate address, LocalVariable result,
                     AddressOf { Target: LocalVariable destination }, AddressOf { Target: LocalVariable source }, Immediate length, ..] }
-                || IdaHintMethodResolver.GetNormalizedSymbol(method.AppContext, address.UnsignedValue) != "memcpy"
+                || !NativeHintMethodResolver.IsMemcpySymbol(method.AppContext, address.UnsignedValue)
                 || destination.Register.Name == source.Register.Name
                 || destination.Type is not { IsValueType: true, Definition: not null } type
                 || !ReferenceEquals(source.Type, type)

@@ -147,7 +147,7 @@ public class X86LifterTests
     [Test]
     public void StackProbePreservesAccumulatorAndProducesLiteralStackShift()
     {
-        var hints = IdaHints.Parse("""{"symbols":{"0x1010":"__alloca_probe"}}""");
+        var hints = NativeHints.Parse("""{"symbols":{"0x1010":"__alloca_probe"}}""");
         // mov eax,2000h; call 1010h; sub rsp,rax; ret
         var instructions = LiftMethod("b800200000e8060000004829c4c3", hints);
         Assert.That(instructions.Select(i => i.OpCode), Is.EqualTo(new[] { OpCode.Move, OpCode.Nop, OpCode.ShiftStack, OpCode.Return }));
@@ -166,11 +166,11 @@ public class X86LifterTests
         Assert.That(call.Operands[2], Is.EqualTo(new Register(null, "xmm1")));
     }
 
-    private static List<Instruction> LiftMethod(string bytes, IdaHints? hints = null)
+    private static List<Instruction> LiftMethod(string bytes, NativeHints? hints = null)
     {
         Cpp2IlApi.ResetInternalState();
         var app = TestGameLoader.LoadSimple2019Game();
-        app.IdaHints = hints;
+        app.NativeHints = hints;
         var method = new SyntheticMethod(app) { RawBytes = new BinarySlice(Convert.FromHexString(bytes)) };
         return new X86InstructionSet().GetIsilFromMethod(method);
     }

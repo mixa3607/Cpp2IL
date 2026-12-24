@@ -236,8 +236,8 @@ public partial class X86InstructionSet
             plan.JmpCascades[jmpIdx] = (switchReg, defaultTarget, pairs);
         }
 
-        if (context.AppContext.IdaHints?.Switches is { Count: > 0 } idaSwitches)
-            ApplyIdaSwitchHints(x86Insns, validIps, idaSwitches, ref plan);
+        if (context.AppContext.NativeHints?.Switches is { Count: > 0 } nativeSwitches)
+            ApplyNativeSwitchHints(x86Insns, validIps, nativeSwitches, ref plan);
 
         return plan;
     }

@@ -117,7 +117,7 @@ public class X64CallingConventionResolver : BaseCallingConventionResolver
 
     private static bool CallsMemcpy(MethodAnalysisContext method, List<Instruction> instructions) =>
         instructions.Any(instruction => instruction.IsCall && instruction.Operands[0] is Immediate target
-            && IdaHintMethodResolver.GetNormalizedSymbol(method.AppContext, target.UnsignedValue) == "memcpy");
+            && NativeHintMethodResolver.IsMemcpySymbol(method.AppContext, target.UnsignedValue));
 
     private enum RgctxBase
     {
