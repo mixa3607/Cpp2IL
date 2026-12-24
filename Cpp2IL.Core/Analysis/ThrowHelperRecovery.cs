@@ -18,7 +18,7 @@ public static class ThrowHelperRecovery
 
     public static TypeAnalysisContext? GetThrownException(ApplicationAnalysisContext appContext, ulong address)
     {
-        var name = ResolveName(appContext, address, 0);
+        var name = ResolveName(appContext, address, 0, []);
 
         if (name == null)
             return null;
@@ -66,16 +66,16 @@ public static class ThrowHelperRecovery
         return callTargets.Any(target => ReachesCall(appContext, target, wanted, depth + 1, visited));
     }
 
-    private static string? ResolveName(ApplicationAnalysisContext appContext, ulong address, int depth)
+    private static string? ResolveName(ApplicationAnalysisContext appContext, ulong address, int depth, HashSet<ulong> visiting)
     {
+        if (address == 0)
+            return null;
+
         if (appContext.ThrowHelperNamesByAddress.TryGetValue(address, out var cached))
             return cached;
 
-        if (address == 0 || depth >= MaxDepth)
+        if (depth >= MaxDepth || !visiting.Add(address))
             return null;
-
-        // Insert before recursing so a cycle terminates
-        appContext.ThrowHelperNamesByAddress[address] = null;
 
         var (dataReferences, callTargets) = appContext.InstructionSet.InspectPotentialThrowHelper(appContext, address);
 
@@ -85,14 +85,21 @@ public static class ThrowHelperRecovery
         {
             foreach (var target in callTargets)
             {
-                name = ResolveName(appContext, target, depth + 1);
+                name = ResolveName(appContext, target, depth + 1, visiting);
 
                 if (name != null)
                     break;
             }
         }
 
-        appContext.ThrowHelperNamesByAddress[address] = name;
+        visiting.Remove(address);
+
+        // Cache positive matches at any depth, and negative results only from a top-level
+        // (depth == 0) traversal so a depth-truncated or cycle-broken sub-call never poisons
+        // the shared cache with a false null, and never publish a temporary null mid-recursion.
+        if (name != null || depth == 0)
+            appContext.ThrowHelperNamesByAddress[address] = name;
+
         return name;
     }
 

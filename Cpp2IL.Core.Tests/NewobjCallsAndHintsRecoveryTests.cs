@@ -194,4 +194,57 @@ public class NewobjCallsAndHintsRecoveryTests
         Assert.That(call.OpCode, Is.EqualTo(OpCode.Call));
         Assert.That(call.Operands[0], Is.SameAs(findEntry));
     }
+
+    [Test]
+    public void ThrowHelperRecoveryIsDeterministicUnderConcurrentLookups()
+    {
+        // Locate a real throw helper call target in the loaded Simple2022 binary (e.g. from System.Array).
+        var arrayType = FindType(_app, "System.Array");
+        ulong throwHelperAddr = 0;
+        TypeAnalysisContext? expectedException = null;
+
+        foreach (var method in arrayType.Methods)
+        {
+            if (method.UnderlyingPointer == 0)
+                continue;
+
+            var (_, callTargets) = _app.InstructionSet.InspectPotentialThrowHelper(_app, method.UnderlyingPointer);
+            foreach (var target in callTargets)
+            {
+                if (target == 0 || _app.MethodsByAddress.ContainsKey(target))
+                    continue;
+
+                var thrown = ThrowHelperRecovery.GetThrownException(_app, target);
+                if (thrown != null)
+                {
+                    throwHelperAddr = target;
+                    expectedException = thrown;
+                    break;
+                }
+            }
+
+            if (expectedException != null)
+                break;
+        }
+
+        Assert.That(throwHelperAddr, Is.Not.EqualTo(0UL), "Simple2022 System.Array should call at least one native throw helper");
+        Assert.That(expectedException, Is.Not.Null);
+
+        // Hammer the real entry point concurrently after clearing the cache to reproduce the old
+        // transient-null cycle-guard race in ThrowHelperNamesByAddress.
+        const int rounds = 40;
+        const int workers = 8;
+        for (var round = 0; round < rounds; round++)
+        {
+            _app.ThrowHelperNamesByAddress.Clear();
+            var results = new TypeAnalysisContext?[workers];
+            System.Threading.Tasks.Parallel.For(0, workers, i =>
+            {
+                results[i] = ThrowHelperRecovery.GetThrownException(_app, throwHelperAddr);
+            });
+
+            foreach (var result in results)
+                Assert.That(result, Is.SameAs(expectedException), $"Round {round}: concurrent lookup observed transient null or wrong exception");
+        }
+    }
 }
